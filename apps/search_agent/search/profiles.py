@@ -1,0 +1,46 @@
+"""Reusable edge constraints for normal and collide game analysis.
+
+Collide excludes the function-word POS tags forbidden by the web game. These
+profiles describe graph edges; start/target validation remains the web service's
+responsibility. Both modes can use user-selected lexical fields.
+"""
+
+from search_agent.db import SelectableLexicalKey, WinkPosTag
+from search_agent.search.contracts import EdgeConstraints
+
+# Function words provide shortcuts that collide games deliberately exclude.
+COLLIDE_FORBIDDEN_POS = frozenset(
+    {
+        WinkPosTag.ADP,
+        WinkPosTag.AUX,
+        WinkPosTag.CCONJ,
+        WinkPosTag.DET,
+        WinkPosTag.PART,
+        WinkPosTag.PRON,
+        WinkPosTag.SCONJ,
+    }
+)
+ALL_POS = frozenset(WinkPosTag)
+COLLIDE_AVAILABLE_POS = ALL_POS.difference(COLLIDE_FORBIDDEN_POS)
+GLOSSES_ONLY = frozenset({SelectableLexicalKey.GLOSSES})
+ALL_LEXICAL_FIELDS = frozenset(SelectableLexicalKey)
+
+
+def game_profiles() -> dict[str, EdgeConstraints]:
+    """Return lemma/raw and gloss/all-field variants of both game modes."""
+    return {
+        f"{mode}-{fields}-{form}": EdgeConstraints(
+            lemmatized=lemmatized,
+            available_lexical_fields=lexical_fields,
+            available_pos=available_pos,
+        )
+        for mode, available_pos in (
+            ("normal", ALL_POS),
+            ("collide", COLLIDE_AVAILABLE_POS),
+        )
+        for fields, lexical_fields in (
+            ("glosses", GLOSSES_ONLY),
+            ("all", ALL_LEXICAL_FIELDS),
+        )
+        for form, lemmatized in (("lemma", True), ("raw", False))
+    }

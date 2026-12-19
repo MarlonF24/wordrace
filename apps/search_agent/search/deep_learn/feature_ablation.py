@@ -1,86 +1,91 @@
+"""Measure feature-group sensitivity of trained distance/reachability outputs.
 
-if __name__ == "__main__":
-    from captum.attr import FeatureAblation
+Captum assigns one repeated attribution to every column in an ablated group.
+Keep one column per group, not the sum over its width. Zero ablation can create
+unrealistic masks or embeddings; this measures model sensitivity rather than
+causal importance or the value of removing a feature and retraining.
+"""
 
-    from search_agent.search.deep_learn.cost_model import CostApproximation, COST_FEATURE_COUNT, EMBEDDING_DIMENSION, NUM_SELECTABLE_LEXICAL_KEYS, NUM_WINK_POS_TAGS
-    import torch
-    import numpy as np
+from collections.abc import Iterable
 
-    import torch
+import polars as pl
+import torch
+from captum.attr import FeatureAblation
+from torch import Tensor, nn
 
-    # Define the sizes based on your code
-    EMB_DIM = EMBEDDING_DIMENSION
-    COST_FEATURE_COUNT = EMB_DIM * 4 + 3 + 1 + NUM_SELECTABLE_LEXICAL_KEYS + NUM_WINK_POS_TAGS
-
-    # Initialize mask
-    feature_mask = torch.zeros((1, COST_FEATURE_COUNT), dtype=torch.long)
-    offset = 0
-    group_id = 0
-
-    # 1. Raw Endpoints
-    feature_mask[:, offset : offset + EMB_DIM] = group_id # current_embedding
-    offset += EMB_DIM; group_id += 1
-
-    feature_mask[:, offset : offset + EMB_DIM] = group_id # target_embedding
-    offset += EMB_DIM; group_id += 1
-
-    # 2. Pair Interactions (Vector)
-    feature_mask[:, offset : offset + EMB_DIM] = group_id # difference vector
-    offset += EMB_DIM; group_id += 1
-
-    feature_mask[:, offset : offset + EMB_DIM] = group_id # product vector
-    offset += EMB_DIM; group_id += 1
-
-    # 3. Pair Interactions (Scalar)
-    feature_mask[:, offset] = group_id # cosine similarity
-    offset += 1; group_id += 1
-
-    feature_mask[:, offset] = group_id # euclidean distance
-    offset += 1; group_id += 1
-
-    feature_mask[:, offset] = group_id # dot product
-    offset += 1; group_id += 1
-
-    # 4. Graph & Search Constraints
-    feature_mask[:, offset] = group_id # lemmatized
-    offset += 1; group_id += 1
-
-    feature_mask[:, offset : offset + NUM_SELECTABLE_LEXICAL_KEYS] = group_id # lexical_field_mask
-    offset += NUM_SELECTABLE_LEXICAL_KEYS; group_id += 1
-
-    feature_mask[:, offset:] = group_id # pos_mask
+from search_agent.search.deep_learn.cost_model import (
+    COST_FEATURE_COUNT,
+    COST_FEATURE_SLICES,
+    CostApproximation,
+)
 
 
-    model = CostApproximation()
-    ablator = FeatureAblation(model)
+class PredictionHeads(nn.Module):
+    """Expose the two named prediction heads as Captum's two output columns."""
 
-    test_batch = torch.randn((1, COST_FEATURE_COUNT), dtype=torch.float32)
+    def __init__(self, model: CostApproximation) -> None:
+        """Store the already-trained model without changing its parameters."""
+        super().__init__()
+        self.model = model
 
-    cost_attributions = ablator.attribute(
-        test_batch,
-        feature_mask=feature_mask,
-        target=0,  
-    )
-
-    reachability_attributions = ablator.attribute(
-        test_batch,
-        feature_mask=feature_mask,
-        target=1,  
-    )
-
-    group_names = [
-        "current_embedding", "target_embedding", 
-        "difference_vector", "product_vector", 
-        "cosine_similarity", "euclidean_distance", "dot_product",
-        "lemmatized", "lexical_field_mask", "pos_mask"
-    ]
-
-    for i, name in enumerate(group_names):
-        start_idx = (feature_mask[0] == i).nonzero(as_tuple=True)[0][0].item()
-        
-        cost_score = cost_attributions[0, start_idx].item()
-        reach_score = reachability_attributions[0, start_idx].item()
-        
-        print(f"{name:20s} | Cost: {cost_score:>8.4f} | Reachability: {reach_score:>8.4f}")
+    def forward(self, features: Tensor) -> Tensor:
+        """Return distance in column zero and reachability logits in column one."""
+        prediction = self.model(features)
+        return torch.stack(prediction, dim=1)
 
 
+def feature_attributions(
+    model: CostApproximation,
+    batches: Iterable[tuple[Tensor, Tensor]],
+    device: torch.device,
+) -> pl.DataFrame:
+    """Summarize absolute feature-group attributions over every supplied row.
+
+    Args:
+        model: Trained baseline whose weights are being inspected.
+        batches: Usually the validation partition, yielding features and labels.
+        device: Device for model execution and Captum perturbations.
+
+    Returns:
+        One row per head/group, with row count, mean absolute attribution, and
+        population standard deviation. Storage is rows × groups rather than
+        rows × feature columns. Empty input raises ValueError.
+    """
+    # Use the same column boundaries as dataset creation and model inference.
+    mask = torch.empty((1, COST_FEATURE_COUNT), dtype=torch.long, device=device)
+    for group_index, columns in enumerate(COST_FEATURE_SLICES.values()):
+        mask[:, columns] = group_index
+    first_columns = [columns.start for columns in COST_FEATURE_SLICES.values()]
+    model.to(device).eval()
+    ablator = FeatureAblation(PredictionHeads(model))
+    attributes: dict[str, list[Tensor]] = {"cost": [], "reachability_logit": []}
+
+    # Append each batch once; unequal final batches retain their correct row weight.
+    for features, _ in batches:
+        for head_index, values in enumerate(attributes.values()):
+            attributed = ablator.attribute(
+                features.to(device), feature_mask=mask, target=head_index
+            )
+            values.append(attributed[:, first_columns].detach().abs().cpu())
+    if not attributes["cost"]:
+        raise ValueError("Feature attribution requires at least one batch.")
+
+    # Each retained column represents one complete ablated feature group.
+    rows = []
+    for head, values in attributes.items():
+        combined = torch.cat(values)
+        for name, mean, std in zip(
+            COST_FEATURE_SLICES,
+            combined.mean(0).tolist(),
+            combined.std(0, correction=0).tolist(),
+        ):
+            rows.append(
+                {
+                    "head": head,
+                    "group": name,
+                    "rows": len(combined),
+                    "mean_absolute_attribution": mean,
+                    "standard_deviation": std,
+                }
+            )
+    return pl.DataFrame(rows)

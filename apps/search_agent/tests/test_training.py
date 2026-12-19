@@ -1,0 +1,177 @@
+"""Regression tests for data partitioning, complete-set metrics, and artifacts."""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from pydantic import ValidationError
+
+from search_agent.search.deep_learn.cost_apprx import MapCostDataset
+from search_agent.search.deep_learn.cost_model import (
+    COST_FEATURE_COUNT,
+    TARGET_EMBEDDING_COLUMNS,
+    CostApproximation,
+    CostPrediction,
+)
+from search_agent.search.deep_learn.training import (
+    GRAPH_SETTING_COLUMNS,
+    CostMetrics,
+    CostTask,
+    DataSettings,
+    ExperimentIdentity,
+    ExperimentSettings,
+    TrainingSettings,
+    run,
+    split_indices,
+)
+
+
+def test_group_splits_are_disjoint_complete_and_reproducible() -> None:
+    """Repeated targets/configurations stay together, independent of input order."""
+    # Give every group repeated rows so row splitting would leak group identity.
+    features = torch.zeros(60, COST_FEATURE_COUNT)
+    groups = torch.arange(20).repeat_interleave(3).float()
+    features[:, TARGET_EMBEDDING_COLUMNS] = groups[:, None]
+    features[:, GRAPH_SETTING_COLUMNS] = groups[:, None]
+    for split_by, columns in (
+        ("target", TARGET_EMBEDDING_COLUMNS),
+        ("configuration", GRAPH_SETTING_COLUMNS),
+    ):
+        settings = DataSettings.model_validate({"split_by": split_by})
+        partitions = split_indices(features, settings, 42)
+        repeat = split_indices(features, settings, 42)
+        assert all(torch.equal(left, right) for left, right in zip(partitions, repeat))
+        assert torch.equal(torch.cat(partitions).sort().values, torch.arange(60))
+        identities = [
+            set(features[indices, columns.start].tolist()) for indices in partitions
+        ]
+        assert all(
+            identities[left].isdisjoint(identities[right])
+            for left, right in ((0, 1), (0, 2), (1, 2))
+        )
+
+
+def test_invalid_split_settings_fail_before_training() -> None:
+    """Reject exhausted training fractions and too few independent groups."""
+    with pytest.raises(ValidationError):
+        DataSettings(validation_fraction=0.5, test_fraction=0.5)
+    with pytest.raises(ValueError, match="three distinct groups"):
+        split_indices(torch.zeros(5, COST_FEATURE_COUNT), DataSettings(), 42)
+
+
+def test_metrics_use_all_rows_instead_of_averaging_batch_metrics() -> None:
+    """Unequal batches and an unreachable-only batch match direct calculations."""
+    # Positive labels have deliberately different means and unequal batch counts.
+    labels = torch.tensor([1.0, 2.0, -1.0, 5.0, 8.0, -1.0, -1.0])
+    costs = torch.tensor([2.0, 4.0, 99.0, 4.0, 10.0, 99.0, 99.0])
+    logits = torch.tensor([1.0, -1.0, 1.0, 1.0, 1.0, -1.0, -1.0])
+    metrics = CostMetrics()
+    for indices in (slice(0, 2), slice(2, 5), slice(5, 7)):
+        metrics.update(CostPrediction(costs[indices], logits[indices]), labels[indices])
+    result = metrics.compute()
+
+    # Compare against full-partition statistics, not third-party batch behavior.
+    reachable = labels >= 0
+    residuals = costs[reachable] - labels[reachable]
+    assert result["reachable_cost_mae"] == pytest.approx(residuals.abs().mean().item())
+    assert result["reachable_cost_residual_std"] == pytest.approx(
+        residuals.std(correction=0).item()
+    )
+    expected_r2 = (
+        1
+        - residuals.square().sum()
+        / (labels[reachable] - labels[reachable].mean()).square().sum()
+    )
+    assert result["reachable_cost_r2"] == pytest.approx(expected_r2.item())
+    assert result["reachability_precision"] == pytest.approx(3 / 4)
+    assert result["reachability_recall"] == pytest.approx(3 / 4)
+    assert result["reachability_specificity"] == pytest.approx(2 / 3)
+
+    # A pass with no reachable rows reports undefined regression explicitly.
+    metrics.reset()
+    metrics.update(CostPrediction(costs[-2:], logits[-2:]), labels[-2:])
+    assert torch.isnan(metrics.compute()["reachable_cost_mae"])
+    assert torch.isnan(metrics.compute()["reachable_cost_r2"])
+
+
+def test_training_export_evaluation_and_epoch_boundary_resume(tmp_path: Path) -> None:
+    """Exercise the complete owned workflow on synthetic data without a database."""
+    generator = torch.Generator().manual_seed(7)
+    features = torch.randn(60, COST_FEATURE_COUNT, generator=generator)
+    labels = (torch.arange(60) % 7).float()
+    labels[::4] = -1
+    dataset_path = tmp_path / "dataset.pt"
+    MapCostDataset(features, labels).save(dataset_path)
+    settings = ExperimentSettings(
+        data=DataSettings(path=dataset_path, batch_size=20),
+        training=TrainingSettings(epochs=1, accelerator="cpu"),
+        output_dir=tmp_path / "run",
+    )
+    results = run(settings)
+    assert np.isfinite(results[0]["test/reachable_cost_mae"])
+    assert (settings.output_dir / "split_indices.pt").is_file()
+    assert (settings.output_dir / "identity.json").is_file()
+    checkpoint = settings.output_dir / "checkpoints/last.ckpt"
+    state = torch.load(checkpoint, weights_only=False)
+    assert state["optimizer_states"] and state["lr_schedulers"]
+
+    # Exported weights load through the production interface, with no Lightning wrapper.
+    exported = CostApproximation.load_model(
+        settings.output_dir / "candidate_CostApproximation.pt", torch.device("cpu")
+    )
+    assert not exported.training
+    assert exported(features[:2]).cost.shape == (2,)
+    evaluated = run(
+        settings.model_copy(
+            update={
+                "mode": "evaluate",
+                "checkpoint": checkpoint,
+                "data": settings.data.model_copy(update={"batch_size": 17}),
+                "training": settings.training.model_copy(
+                    update={"accelerator": "auto"}
+                ),
+            }
+        )
+    )
+    assert np.isfinite(evaluated[0]["test/reachable_cost_mae"])
+    resumed = run(settings.model_copy(update={"checkpoint": checkpoint}))
+    assert np.isfinite(resumed[0]["test/reachable_cost_mae"])
+
+    # Dataset identity is checked before accepting checkpoint state.
+    task = CostTask(
+        settings.training,
+        ExperimentIdentity(
+            dataset_sha256="different", split_seed=42, data=settings.data
+        ),
+    )
+    with pytest.raises(ValueError, match="differs"):
+        task.on_load_checkpoint(state)
+
+
+def test_ablation_counts_every_row_once_and_uses_shared_groups() -> None:
+    """Unequal batches produce a complete summary with one value per group/head."""
+    from search_agent.search.deep_learn.cost_model import COST_FEATURE_SLICES
+    from search_agent.search.deep_learn.feature_ablation import feature_attributions
+
+    # Compare one group's summary to direct model output changes over every row.
+    torch.manual_seed(9)
+    model = CostApproximation().eval()
+    features = torch.randn(5, COST_FEATURE_COUNT)
+    batches = [(features[:2], torch.zeros(2)), (features[2:], torch.zeros(3))]
+    result = feature_attributions(model, batches, torch.device("cpu"))
+    assert result.height == 2 * len(COST_FEATURE_SLICES)
+    assert set(result["rows"].to_list()) == {5}
+    ablated = features.clone()
+    ablated[:, COST_FEATURE_SLICES["current_embedding"]] = 0
+    with torch.inference_mode():
+        expected = (model(features).cost - model(ablated).cost).abs()
+    row = result.filter(
+        (result["head"] == "cost") & (result["group"] == "current_embedding")
+    ).row(0, named=True)
+    assert row["mean_absolute_attribution"] == pytest.approx(
+        expected.mean().item(), abs=1e-7
+    )
+    assert row["standard_deviation"] == pytest.approx(
+        expected.std(correction=0).item(), abs=1e-7
+    )

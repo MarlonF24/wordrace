@@ -1,7 +1,6 @@
-"""Inference-safe cost-model architecture, features, loss, and metrics."""
+"""Inference-safe cost-model architecture, features, and joint training loss."""
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from itertools import accumulate
 from pathlib import Path
 from typing import NamedTuple
 
@@ -15,18 +14,33 @@ from search_agent.db import (
     NUM_SELECTABLE_LEXICAL_KEYS,
     NUM_WINK_POS_TAGS,
 )
-from search_agent.search.deep_learn.model import EvaluationMetrics, MyModel
 
-
-PAIR_INTERACTION_FEATURE_COUNT = 2 * EMBEDDING_DIMENSION + 3
-COST_FEATURE_COSINE_EPSILON = 1e-12
-COST_FEATURE_COUNT = (
-    2 * EMBEDDING_DIMENSION
-    + PAIR_INTERACTION_FEATURE_COUNT
-    + NUM_SELECTABLE_LEXICAL_KEYS
-    + NUM_WINK_POS_TAGS
-    + 1
+# Column order is the shared dataset, model, splitting, and ablation contract.
+COST_FEATURE_WIDTHS = {
+    "current_embedding": EMBEDDING_DIMENSION,
+    "target_embedding": EMBEDDING_DIMENSION,
+    "difference_vector": EMBEDDING_DIMENSION,
+    "product_vector": EMBEDDING_DIMENSION,
+    "cosine_similarity": 1,
+    "euclidean_distance": 1,
+    "dot_product": 1,
+    "lemmatized": 1,
+    "lexical_field_mask": NUM_SELECTABLE_LEXICAL_KEYS,
+    "pos_mask": NUM_WINK_POS_TAGS,
+}
+_feature_offsets = (0, *accumulate(COST_FEATURE_WIDTHS.values()))
+COST_FEATURE_SLICES = {
+    name: slice(start, stop)
+    for name, start, stop in zip(
+        COST_FEATURE_WIDTHS, _feature_offsets, _feature_offsets[1:]
+    )
+}
+COST_FEATURE_COUNT = sum(COST_FEATURE_WIDTHS.values())
+TARGET_EMBEDDING_COLUMNS = COST_FEATURE_SLICES["target_embedding"]
+GRAPH_SETTING_COLUMNS = slice(
+    COST_FEATURE_SLICES["lemmatized"].start, COST_FEATURE_COUNT
 )
+COST_FEATURE_COSINE_EPSILON = 1e-12
 
 UNREACHABLE_COST_LABEL = -1.0
 # Shortest-path costs are non-negative, so negative labels are reserved for
@@ -47,71 +61,40 @@ class CostPrediction(NamedTuple):
     cost: CostLabelBatch
     reachable_logit: CostLabelBatch
 
-   
-
-
-@dataclass(slots=True)
-class CostEvaluation(EvaluationMetrics):
-    """Validation metrics for reachable cost and binary reachability."""
-
-    reachable_cost_mae: float
-    reachable_cost_residual_std: float
-    reachable_cost_r2: float
-    reachability_precision: float
-    reachability_recall: float
-    reachability_specificity: float
-
-    @property
-    def eval_score(self) -> float:
-        """Use reachable-row cost error as the checkpoint score."""
-        return self.reachable_cost_mae
-
-
-type CostLossFn = Callable[[CostPrediction, CostLabelBatch], t.Tensor]
-type CostEvalFn = Callable[[CostPrediction, CostLabelBatch], CostEvaluation]
-
 
 def write_pair_interactions(
     features: Float[np.ndarray, "batch_size n_features"],
-    offset: int,
     left_embedding: Float[np.ndarray, f"batch_size {EMBEDDING_DIMENSION}"],
     right_embedding: Float[np.ndarray, f"batch_size {EMBEDDING_DIMENSION}"],
-) -> int:
-    """Append pair geometry to a caller-owned feature matrix.
+) -> None:
+    """Write pair geometry into the shared feature-group columns.
 
     Args:
-        features: Matrix whose columns after ``offset`` are writable.
-        offset: First free output column.
+        features: Matrix with columns matching the shared feature layout.
         left_embedding: Left endpoint embedding for every row.
         right_embedding: Right endpoint embedding for every row.
-
-    Returns:
-        First free column after the appended interaction features.
     """
     left = np.asarray(left_embedding, dtype=np.float32)
     right = np.asarray(right_embedding, dtype=np.float32)
 
     # Fill the caller-owned feature matrix in fixed-width blocks.
-    difference = features[:, offset : offset + EMBEDDING_DIMENSION]
+    difference = features[:, COST_FEATURE_SLICES["difference_vector"]]
     np.subtract(right, left, out=difference)
-    offset += EMBEDDING_DIMENSION
 
-    product = features[:, offset : offset + EMBEDDING_DIMENSION]
+    product = features[:, COST_FEATURE_SLICES["product_vector"]]
     np.multiply(left, right, out=product)
-    offset += EMBEDDING_DIMENSION
 
     # Scalar geometry complements the vector interactions above.
     dot_product = product.sum(axis=1)
-    features[:, offset] = dot_product / (
+    features[:, COST_FEATURE_SLICES["cosine_similarity"].start] = dot_product / (
         np.sqrt(np.einsum("ij,ij->i", left, left))
         * np.sqrt(np.einsum("ij,ij->i", right, right))
         + COST_FEATURE_COSINE_EPSILON
     )
-    offset += 1
-    features[:, offset] = np.sqrt(np.einsum("ij,ij->i", difference, difference))
-    offset += 1
-    features[:, offset] = dot_product
-    return offset + 1
+    features[:, COST_FEATURE_SLICES["euclidean_distance"].start] = np.sqrt(
+        np.einsum("ij,ij->i", difference, difference)
+    )
+    features[:, COST_FEATURE_SLICES["dot_product"].start] = dot_product
 
 
 def build_cost_features(
@@ -136,21 +119,13 @@ def build_cost_features(
     current = np.asarray(current_embedding, dtype=np.float32)
     target = np.asarray(target_embedding, dtype=np.float32)
     features = np.empty((current.shape[0], COST_FEATURE_COUNT), dtype=np.float32)
-    offset = 0
-
-    # Raw endpoints let the network learn absolute-position effects.
-    features[:, offset : offset + EMBEDDING_DIMENSION] = current
-    offset += EMBEDDING_DIMENSION
-    features[:, offset : offset + EMBEDDING_DIMENSION] = target
-    offset += EMBEDDING_DIMENSION
-
-    # Pair geometry and search constraints complete the training-time layout.
-    offset = write_pair_interactions(features, offset, current, target)
-    features[:, offset] = float(lemmatized)
-    offset += 1
-    features[:, offset : offset + NUM_SELECTABLE_LEXICAL_KEYS] = lexical_field_mask
-    offset += NUM_SELECTABLE_LEXICAL_KEYS
-    features[:, offset:] = pos_mask
+    # Fill named groups so generation, inference, and analysis share the layout.
+    features[:, COST_FEATURE_SLICES["current_embedding"]] = current
+    features[:, COST_FEATURE_SLICES["target_embedding"]] = target
+    write_pair_interactions(features, current, target)
+    features[:, COST_FEATURE_SLICES["lemmatized"]] = float(lemmatized)
+    features[:, COST_FEATURE_SLICES["lexical_field_mask"]] = lexical_field_mask
+    features[:, COST_FEATURE_SLICES["pos_mask"]] = pos_mask
     return t.from_numpy(features)
 
 
@@ -189,8 +164,8 @@ class CostApproximationLoss(nn.Module):
         # BCEWithLogitsLoss applies sigmoid internally using a stable formula.
         reachability_target = reachable.to(dtype=prediction.reachable_logit.dtype)
         reachable_examples = reachable.sum().to(dtype=prediction.reachable_logit.dtype)
-        unreachable_examples = (~reachable).sum().to(
-            dtype=prediction.reachable_logit.dtype
+        unreachable_examples = (
+            (~reachable).sum().to(dtype=prediction.reachable_logit.dtype)
         )
         pos_weight = (
             (unreachable_examples / reachable_examples.clamp_min(1)).clamp_min(1.0)
@@ -205,73 +180,8 @@ class CostApproximationLoss(nn.Module):
         return cost_loss + self.reachability_weight * reachability_loss
 
 
-class CostApproximationEval(nn.Module):
-    """Compute validation metrics for the model's two prediction heads."""
-
-    def __init__(self, reachability_threshold: float = 0.0):
-        """Configure the logit cutoff used for reachability metrics.
-
-        Args:
-            reachability_threshold: Logit treated as the reachable cutoff.
-        """
-        super().__init__()
-        self.reachability_threshold = reachability_threshold
-
-    def forward(
-        self, prediction: CostPrediction, labels: CostLabelBatch
-    ) -> CostEvaluation:
-        """Return cost and reachability metrics for one batch.
-
-        Args:
-            prediction: Cost estimates and raw reachability logits.
-            labels: Non-negative costs or the unreachable sentinel.
-
-        Returns:
-            Typed cost regression and reachability classification metrics.
-        """
-        reachable = labels >= REACHABLE_COST_LABEL_MIN
-        metric_dtype = prediction.reachable_logit.dtype
-        reachable_count = reachable.sum().clamp_min(1)
-        cost_residual = prediction.cost.sub(labels).masked_fill(~reachable, 0.0)
-        reachable_cost_mae = cost_residual.abs().sum() / reachable_count
-        reachable_cost_bias = cost_residual.sum() / reachable_count
-        reachable_cost_residual_variance = (
-            cost_residual.square().sum() / reachable_count
-            - reachable_cost_bias.square()
-        ).clamp_min(0.0)
-        reachable_cost_residual_std = reachable_cost_residual_variance.sqrt()
-
-        # A zero logit threshold is equivalent to sigmoid(logit) >= 0.5.
-        predicted_reachable = prediction.reachable_logit >= self.reachability_threshold
-        reachable_labels = labels.masked_select(reachable)
-        reachable_mean = reachable_labels.mean()
-        ss_tot = reachable_labels.sub(reachable_mean).square().sum().clamp_min(1e-6)
-        ss_res = cost_residual.square().sum()
-        reachable_cost_r2 = 1.0 - ss_res / ss_tot
-
-        true_positive = (
-            predicted_reachable.logical_and(reachable).sum().to(dtype=metric_dtype)
-        )
-        predicted_count = predicted_reachable.sum().clamp_min(1).to(dtype=metric_dtype)
-        true_negative = (
-            (~predicted_reachable).logical_and(~reachable).sum().to(dtype=metric_dtype)
-        )
-        unreachable_count = (~reachable).sum().clamp_min(1).to(dtype=metric_dtype)
-
-        return CostEvaluation(
-            reachable_cost_mae=float(reachable_cost_mae.detach()),
-            reachable_cost_residual_std=float(reachable_cost_residual_std.detach()),
-            reachable_cost_r2=float(reachable_cost_r2.detach()),
-            reachability_precision=float((true_positive / predicted_count).detach()),
-            reachability_recall=float((true_positive / reachable_count).detach()),
-            reachability_specificity=float((true_negative / unreachable_count).detach()),
-        )
-
-
-class CostApproximation(
-    MyModel[CostFeatureBatch, CostLabelBatch, CostPrediction, CostEvaluation]
-):
-    """Predict current-target reachability and reachable shortest-path cost."""
+class CostApproximation(nn.Module):
+    """Predict directed distance and reachability from the shared feature layout."""
 
     SHARED_WIDTH_FLOOR = 256
     HEAD_WIDTH_FLOOR = 64
@@ -280,21 +190,20 @@ class CostApproximation(
 
     @classmethod
     def load_model(cls, model_path: Path, device: t.device) -> "CostApproximation":
+        """Load exported tensor weights onto ``device`` and enable evaluation mode."""
         model = cls()
-        parameters = t.load(model_path, map_location=device)
+        parameters = t.load(model_path, map_location=device, weights_only=True)
         model.load_state_dict(parameters)
         model.to(device)
+        model.eval()
         return model
 
-    def __init__(self, loss_fn: CostLossFn = CostApproximationLoss(), eval_fn: CostEvalFn = CostApproximationEval()):
-        """Build the shared trunk and task-specific heads.
-
-        Args:
-            loss_fn: Joint loss used by the inherited training loop.
-            eval_fn: Metric calculator used by the inherited evaluation loop.
-        """
-        super().__init__(loss_fn=loss_fn, eval_fn=eval_fn)
-        shared_widths = self._halving_widths(COST_FEATURE_COUNT, self.SHARED_WIDTH_FLOOR)
+    def __init__(self) -> None:
+        """Build the shared trunk and independent distance and reachability heads."""
+        super().__init__()
+        shared_widths = self._halving_widths(
+            COST_FEATURE_COUNT, self.SHARED_WIDTH_FLOOR
+        )
         shared_output_width = shared_widths[-1]
         head_widths = self._halving_widths(shared_output_width, self.HEAD_WIDTH_FLOOR)
 
@@ -349,4 +258,3 @@ class CostApproximation(
             cost=self.cost_head(features).squeeze(-1),
             reachable_logit=self.reachable_head(features).squeeze(-1),
         )
-

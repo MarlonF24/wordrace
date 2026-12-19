@@ -213,3 +213,6 @@ __marimo__/
 *.graphml
 *.pt
 *.dump
+
+# Experiment configurations, metrics, and checkpoints are generated artifacts.
+search/deep_learn/runs/

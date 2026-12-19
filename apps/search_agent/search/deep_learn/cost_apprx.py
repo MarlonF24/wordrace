@@ -467,18 +467,3 @@ class MapCostDataset(MapTensorDataset[CostFeatureBatch, CostLabelBatch]):
             path=path,
             description="Generate cost dataset",
         )
-
-
-if __name__ == "__main__":
-    for i in range(4):
-        print(f"Generating cost dataset with source_sampling='random', run {i + 1}/4...")
-        MapCostDataset.generate(
-            n_examples=500_000,
-            path=Path(__file__).parent
-            / "data"
-            / f"cost_approx_random_sampling_dataset_{i + 1}.pt",
-            rng_seed=42 + i,
-            source_batch_size=32,
-            reachable_share=0.6,
-            source_sampling="random",
-        )

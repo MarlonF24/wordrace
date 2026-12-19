@@ -297,19 +297,107 @@ embeddings, pair interactions, the lemmatization flag, the lexical-field mask,
 and the 18-value Wink POS mask. Dataset generation and
 `LearnedCostHeuristic` share the same feature builder.
 
-Generate the default single-file, 500,000-row dataset from the repository
-parent:
+### Generate, train, and evaluate
+
+Install the development dependencies with `uv sync --project apps/search_agent`.
+Lightning, TorchMetrics, Captum, and notebook tools belong to the development
+dependency group; the inference model imports none of them. The existing model architecture,
+feature order, joint loss, and exported weight names remain the baseline.
+
+Run these commands from the repository root. Generation reads PostgreSQL
+embeddings and the local graph snapshot. It writes one tensor dataset and a JSON
+file containing its generation settings. Record the graph and embedding release
+identifiers when known; `unrecorded` explicitly means provenance is unavailable.
 
 ```bash
-uv run --directory apps --project search_agent python -m search_agent.search.deep_learn.cost_apprx
+# Generate exact distance/reachability labels without imposing an artificial class ratio.
+uv run --directory apps --project search_agent python -m search_agent.search.deep_learn.training \
+  --mode generate --data.graph-revision v1 --data.embeddings-revision unrecorded
+
+# Train a reproducible baseline and write a separate candidate artifact.
+uv run --directory apps --project search_agent python -m search_agent.search.deep_learn.training \
+  --mode train --data.graph-revision v1 --data.embeddings-revision unrecorded
+
+# Inspect all validated configuration options before starting an experiment.
+uv run --directory apps --project search_agent python -m search_agent.search.deep_learn.training --help
 ```
 
-This writes `search/deep_learn/data/cost_approx_dataset.pt` with seed 42,
-random-source sampling, and a 60% reachable share. The training notebook loads
-that `MapCostDataset` directly, uses its seeded 80/10/10 split, saves the best
-epoch as `candidate_CostApproximation.pt`, evaluates the candidate on the held
-out test split, and promotes it to `best_CostApproximation.pt` only when all
-test metrics are finite.
+Defaults use `search_agent/search/deep_learn/data/cost_approx_dataset.pt` and
+`search_agent/search/deep_learn/runs/baseline`, relative to the `apps` working
+directory selected by these commands. Pass `--data.path` and `--output-dir` to
+select other paths. Generation refuses to overwrite an existing dataset, and a
+fresh training run requires a fresh output directory. Set
+`--generation.reachable-share 0.6` only when intentionally changing the class
+prior. This changes how reachability probabilities should be interpreted.
+
+Pydantic Settings validates CLI values and environment variables prefixed with
+`WORDRACE_TRAIN_`. Nested environment names use two underscores, such as
+`WORDRACE_TRAIN_TRAINING__EPOCHS`; nested CLI names use dots, such as
+`--training.epochs`. CLI values take precedence. `deep_learn/train.ipynb` provides
+the same workflow through typed Python settings rather than a second training
+implementation.
+
+### Evaluation partitions and metrics
+
+`--data.split-by target` is the default. It keeps identical target embeddings
+in one partition, including embedding collisions, because existing tensor files
+do not retain word identifiers. Sources may still appear across partitions.
+`configuration` holds out complete lemma/lexical-field/POS combinations; `row`
+evaluates new pairs among potentially familiar endpoints and settings. The
+seeded 80/10/10 fractions apply to groups, so row fractions can differ. At least
+one group is reserved for each partition, and validation must contain reachable
+rows. These splits answer different questions and should use separate runs.
+
+TorchMetrics accumulates statistics over the entire validation/test partition.
+Distance MAE, residual population standard deviation, and R² include reachable
+rows only. Precision, recall, and specificity include both classes at a zero
+logit cutoff. Regression is undefined when there are no reachable rows; R² is
+also undefined with fewer than two. Undefined values are `null` in JSON reports.
+The best checkpoint minimizes validation MAE. Test results are a final assessment
+and must not drive iterative feature selection.
+
+### Training artifacts and resuming
+
+Each run stores the validated configuration, dataset SHA-256, supplied provenance,
+feature count, split indices, CSV metrics, and complete Lightning checkpoints.
+`checkpoints/last.ckpt` includes optimizer, scheduler, loop, callback, and loader
+shuffle state for epoch-boundary resumption. Pass `--checkpoint` with the same
+dataset content, split, training batch size, and optimization recipe; mismatches
+are rejected. Evaluation can use another device or batch size, and dataset files
+can be relocated when their contents remain identical.
+Changing the epoch horizon changes the cosine schedule and requires a new run.
+A file hash verifies dataset identity but cannot recover an unknown encoder's
+model revision, pooling, precision, or generation method.
+
+After training, `test_metrics.json` evaluates the best validation checkpoint and
+`candidate_CostApproximation.pt` exports its CPU model tensors. No artifact is
+automatically promoted to the production weight path. Keep the candidate's
+`identity.json` with the weights when publishing. For checkpoint evaluation use
+`--mode evaluate --checkpoint PATH` with the matching settings.
+
+`deep_learn/feature_ablation.ipynb` uses the validation partition and the shared
+feature-group boundaries. It reports mean absolute sensitivity and population
+standard deviation, with each row counted once. Zero ablation can produce
+unrealistic inputs; feature removal should be assessed through retraining and
+route-search evaluation as well.
+
+## Network Analysis
+
+Open `search/network_analysis.ipynb` using the development Python kernel. It
+reads local Parquets without querying PostgreSQL and compares normal/collide,
+gloss/all-field, and raw/lemma profiles. The notebook covers directed degree
+distributions, isolates and sinks, weak/strong components, reciprocity, degree
+assortativity, sampled normal/collide distances, and high-degree words. Optional
+bounded-neighborhood experiments cover clustering, Leiden communities,
+count-matched and degree-preserving null models, and Laplacian spectra.
+
+Parallel lexical relations are collapsed after filtering, and self-links are
+removed. Every exported vertex remains in component denominators. Route samples
+exclude isolates and identical endpoints, so they do not represent all exported
+pairs or human-chosen words. Undirected local projections and BFS neighborhood
+samples are explicitly labeled; neither describes global directed reachability.
+Expensive community, null-model, and spectral experiments are opt-in. The saved
+graph vocabulary and links can differ from live game displayability checks.
 
 ## DB Interface Synchronization
 

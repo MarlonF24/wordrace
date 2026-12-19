@@ -25,6 +25,12 @@ from search_agent.search.contracts import (
     RegularSearchResult,
 )
 from search_agent.search.igraph import IgraphSearch
+from search_agent.search.profiles import (
+    ALL_LEXICAL_FIELDS,
+    ALL_POS,
+    COLLIDE_AVAILABLE_POS,
+    GLOSSES_ONLY,
+)
 from search_agent.search.scoring import (
     AStarScorer,
     BreadthFirstScorer,
@@ -51,21 +57,6 @@ DEFAULT_TEST_CASES = (
     ("adventure", "boredom"),
     ("symphony", "noise"),
 )
-COLLIDE_FORBIDDEN_POS = frozenset(
-    {
-        WinkPosTag.ADP,
-        WinkPosTag.AUX,
-        WinkPosTag.CCONJ,
-        WinkPosTag.DET,
-        WinkPosTag.PART,
-        WinkPosTag.PRON,
-        WinkPosTag.SCONJ,
-    }
-)
-COLLIDE_AVAILABLE_POS = frozenset(WinkPosTag).difference(COLLIDE_FORBIDDEN_POS)
-GLOSSES_ONLY = frozenset({SelectableLexicalKey.GLOSSES})
-ALL_LEXICAL_FIELDS = frozenset(SelectableLexicalKey)
-ALL_POS = frozenset(WinkPosTag)
 BENCHMARK_OUTPUT_DIR = Path(__file__).parent / "benchmark_results"
 
 
