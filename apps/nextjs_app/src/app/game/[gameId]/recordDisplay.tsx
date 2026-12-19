@@ -14,8 +14,11 @@ import { LexicalFieldDisplay } from "./lexicalFieldDisplay";
 /**
  * Render the current word and its selected dictionary fields.
  *
- * Definitions are always available as the first tab. Entry-level lexical fields
- * appear as additional tabs only when the loaded record contains them.
+ * Always show the Definitions tab, even if the filtered record has no definition
+ * text. Add tabs for entry fields, such as synonyms, present in the record.
+ *
+ * The record must already be filtered to the game's selected fields. The side
+ * prop selects which move history receives clicks from any tab.
  */
 export function RecordDisplay(
   { word, record, side }: {

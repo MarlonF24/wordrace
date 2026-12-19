@@ -16,15 +16,16 @@ type SearchDifficultyResponse = {
     steps: number | null;
 };
 
-type MlSearchOutcome =
+type RouteSearchOutcome =
     | { kind: "reachable"; steps: number }
     | { kind: "no-route" }
     | { kind: "offline" };
 
 /**
- * Convert an ML path length into the compact temperature label used by the UI.
+ * Convert a route length into the distance category shown in the UI.
  *
- * @param steps - Estimated number of links between the current lane words.
+ * @param steps - Number of moves in the returned route, summed across both sides
+ * for a collide game. Initial words do not count as moves.
  * @returns The user-facing route difficulty category.
  */
 function categoryForSteps(steps: number): RouteHintCategory {
@@ -37,7 +38,10 @@ function categoryForSteps(steps: number): RouteHintCategory {
 
 
 /**
- * Execute the mode-specific ML operation and normalize transport outcomes.
+ * Request a route for the selected game mode and classify the response.
+ *
+ * A search-service 404 means no route was found. Timeouts, connection failures,
+ * and other responses without route data produce the UI's Offline state.
  *
  * @param mode - Current game mode.
  * @param payload - Search request derived from persisted game state.
@@ -46,7 +50,7 @@ function categoryForSteps(steps: number): RouteHintCategory {
 async function searchRoute(
     mode: "normal" | "collide",
     payload: SearchRequest
-): Promise<MlSearchOutcome> {
+): Promise<RouteSearchOutcome> {
     const timeoutMs = SETTINGS.mlSearchTimeoutSeconds * 1_000;
     const signal = AbortSignal.timeout(timeoutMs);
 
@@ -56,6 +60,7 @@ async function searchRoute(
             if (result.response?.status === 404) return { kind: "no-route" };
             if (!result.data) return { kind: "offline" };
 
+            // Each path includes its initial word; subtract both to count moves.
             return {
                 kind: "reachable",
                 steps: result.data.start_path.length + result.data.target_path.length - 2,
@@ -71,17 +76,21 @@ async function searchRoute(
             steps: result.data.start_path.length - 1,
         };
     } catch (error) {
-        console.error("ML search failed:", error);
+        console.error("Route search request failed:", error);
         return { kind: "offline" };
     }
 }
 
 /**
- * Return a route hint for the authenticated player's current game state.
+ * Return a route hint for the player identified by the browser cookie.
  *
- * The browser never contacts search_agent directly. This route verifies the
- * player-game link, derives every search constraint from persisted rules and
- * histories, and exposes only the compact status needed by the hint panel.
+ * The browser supplies a gameId, not the route endpoints or search rules.
+ * Check that the player has joined that game, then read its saved words and
+ * rules to build the search request. Return a distance category and move count.
+ *
+ * @param request - Request with a gameId query parameter and playerId cookie.
+ * @returns A hint response. Invalid requests use HTTP 400, 401, 404, or 409;
+ * completed lookups use HTTP 200, including No route and Offline results.
  */
 export async function GET(
     request: NextRequest
@@ -126,6 +135,7 @@ export async function GET(
     }
 
 
+    // Use saved state so the hint follows the same word and field rules as the game.
     const payload: SearchRequest = {
         start: startStep.word,
         target: targetStep.word,

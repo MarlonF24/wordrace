@@ -49,11 +49,17 @@ SPACE	Space: New line (\n), tab (\t), return (\r) or any combination of these ch
 */
 
 /**
- * Tokenize display text into strings and clickable rich tokens.
+ * Split source text into literal strings and word tokens for the game display.
  *
  * Whitespace and punctuation remain strings so rendering preserves prose
- * layout. Word-like tokens carry surface form, lemma, and Wink POS metadata for
- * game movement and search filtering.
+ * layout. Other tokens carry their displayed word, base form (lemma), and part
+ * of speech assigned by Wink NLP. For example, "eats" can carry the lemma "eat".
+ * Game rules determine which tokens can be clicked; this function does not
+ * check dictionary availability or combine words into selectable phrases.
+ *
+ * @param text - Source text from a dictionary field or game endpoint.
+ * @returns Display strings and word tokens in source order.
+ * @throws Error if Wink NLP returns an unrecognized part-of-speech tag.
  */
 export function tokenizeToRichText(text: string): RichText {
     const doc = nlp.readDoc(text);
@@ -77,7 +83,7 @@ export function tokenizeToRichText(text: string): RichText {
         } else {
             result.push({
                 w: token.out(its.value),
-                // @ts-expect-error: wink-nlp messed up typing again
+                // @ts-expect-error wink-nlp returns this value at runtime but omits it from its types.
                 l: token.out(its.lemma),
                 p: pos,
             });

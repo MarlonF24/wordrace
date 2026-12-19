@@ -20,7 +20,7 @@ This directory contains the Next.js app router pages, server actions, and game U
 - `recordDisplay.tsx`: tabbed display for definitions and selected entry-level lexical fields.
 - `senses.tsx`: recursive renderer for nested dictionary senses and their sense-level extra fields.
 - `rich-text-renderer.tsx`: renders allowed rich tokens as action buttons and disallowed Wink POS as plain text.
-- `route-hint-panel.tsx`: client badge that fetches the optional ML route hint after page load and displays hot/warm/cool/cold/offline states.
+- `route-hint-panel.tsx`: client badge that fetches the optional route-search result after page load and displays its distance category or an unavailable state.
 - `history.tsx`, `foundPopup.tsx`, `error-display.tsx`, `posBadge.tsx`, `lexicalFieldDisplay.tsx`: supporting display components.
 
 ## Rendering Rules
@@ -31,6 +31,6 @@ Collide games render two lanes and exclude `ADP`, `AUX`, `CCONJ`, `DET`,
 explicit lexical fields, and the server checks it again before updating a race.
 Dictionary records still show all Wiktionary entries for the current word.
 
-AI Route Hints are independent of mode. When enabled, the page shows
+Route hints are independent of mode. When enabled, the page shows
 `RouteHintPanel`, which calls the internal API route rather than the FastAPI
 service directly and forwards the persisted lexical-field and Wink POS sets.

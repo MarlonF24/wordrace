@@ -1,3 +1,9 @@
+/**
+ * Import source dictionary entries and rebuild the records used by the game.
+ *
+ * This file executes database imports at module load; it is a script rather
+ * than a library module. The calls at the bottom select which tables to rebuild.
+ */
 import pg from 'pg';
 import { from as copyFrom, to as copyTo } from 'pg-copy-streams';
 import { pipeline } from 'node:stream/promises';
@@ -15,7 +21,7 @@ import {
     SELECTABLE_SENSE_LEXICAL_KEYS,
     OBJECT_FIELDS_TO_PRINT,
     type RawEntry,
-    type ProcessedFlatObjectlexicalField,
+    type ProcessedFlatObjectLexicalField,
     type FlatObjectSelectableLexicalFields,
     type FlatObjectSelectableLexicalKey,
     type RichText,
@@ -43,6 +49,14 @@ const fullDictionaryName = getTableUniqueName(dictionary);
 const fullDictionaryRawName = getTableUniqueName(dictionaryRaw);
 const fullWordsName = getTableUniqueName(words);
 
+/**
+ * Replace the raw-entry table with entries streamed from a JSONL file.
+ *
+ * @param jsonlPath - Source file containing one dictionary entry per line.
+ * @param minRowsForAbort - Skip the import when the table already has at least
+ * this many rows. Otherwise, erase the existing raw entries before importing.
+ * @throws Error if no source path is configured or a file/database operation fails.
+ */
 async function loadRawData(
     jsonlPath: string | undefined = SETTINGS.seedDataPath,
     minRowsForAbort: number = EXPECTED_DICTIONARY_ROW_COUNT
@@ -78,6 +92,17 @@ async function loadRawData(
     console.log('Raw data loaded.');
 }
 
+/**
+ * Rebuild game dictionary records from raw entries grouped by lowercase word.
+ *
+ * Convert source text into clickable tokens and nested meanings, then stream
+ * the records into PostgreSQL. Log and skip any word that fails conversion.
+ *
+ * @param reseedWords - Also rebuild the word-key table. Clearing it uses CASCADE,
+ * which clears dependent tables such as embeddings.
+ * @param minRowsForAbort - Skip the rebuild at this row count or above.
+ * Otherwise, erase the processed dictionary before rebuilding it.
+ */
 async function hydrateWithProcessing(
     reseedWords: boolean = false,
     minRowsForAbort: number = EXPECTED_DICTIONARY_ROW_COUNT
@@ -104,7 +129,8 @@ async function hydrateWithProcessing(
     try {
         await Promise.all([readerClient.connect(), writerClient.connect()]);
 
-        // Quickly deactivate FKs and triggers for bulk load
+        // Clear dependent data when replacing the word keys, and temporarily
+        // disable dictionary triggers during the bulk import.
         if (reseedWords) {
             await writerClient.query(`ALTER TABLE ${fullDictionaryName} DISABLE TRIGGER ALL`);
             await writerClient.query(`TRUNCATE TABLE ${fullWordsName} RESTART IDENTITY CASCADE`);
@@ -112,6 +138,8 @@ async function hydrateWithProcessing(
 
         console.log('Processing and hydrating...');
 
+        // Group source entries by word so different meanings and parts of speech
+        // become one game record. Stream the rows to avoid loading the full dictionary.
         const exportStream = readerClient.query(
             copyTo(
                 `COPY (
@@ -175,7 +203,7 @@ async function hydrateWithProcessing(
             `);
         }
 
-        // Re-enable triggers and FKs
+        // Restore dictionary triggers after the bulk import.
         await writerClient.query(`ALTER TABLE ${fullDictionaryName} ENABLE TRIGGER ALL`);
 
     } finally {
@@ -188,8 +216,11 @@ async function hydrateWithProcessing(
 /**
  * Convert one raw Kaikki entry into the processed entry shape stored by the app.
  *
- * Entry-level lexical fields are copied when supported, while senses are
- * normalized into a nested gloss tree with rich-token text.
+ * Keep supported fields such as synonyms and examples. Split displayed strings
+ * into word tokens and arrange the entry's meanings into parent-child nodes.
+ *
+ * @param rawEntry - One source entry for a word and part of speech.
+ * @returns The entry shape used by the game and dictionary display.
  */
 export function processRawEntry(rawEntry: RawEntry): LexicalEntry {
     const entryLexicalFields = processObjectLexicalFields(rawEntry, SELECTABLE_ENTRY_LEXICAL_KEYS);
@@ -204,11 +235,14 @@ export function processRawEntry(rawEntry: RawEntry): LexicalEntry {
 }
 
 /**
- * Convert the selected object-valued lexical fields on one raw entry or sense.
+ * Convert selected fields that contain objects, such as synonyms or examples.
  *
- * The helper keeps the correlation between a lexical key and its value shape,
- * then delegates tokenization of printable object fields to
- * `processObjectLexicalField`.
+ * For example, a synonym contains a word property and an example contains a text
+ * property. Each field's display configuration selects which strings to tokenize.
+ *
+ * @param rawObj - Source fields from one entry or meaning.
+ * @param lexicalKeys - Fields to copy and convert.
+ * @returns The selected fields in their processed display shape.
  */
 function processObjectLexicalFields<T extends FlatObjectSelectableLexicalKey>(
     rawObj: Partial<Pick<RawLexicalFields, T>>,
@@ -238,7 +272,7 @@ function processObjectLexicalField<K extends FlatObjectSelectableLexicalKey>(
 ): SelectableLexicalFields[K] {
     if (!(lexicalKey in OBJECT_FIELDS_TO_PRINT))
         throw new Error(
-            `Extra key ${lexicalKey} does not map to object or object[] and is thus not in OBJECT_FIELDS_TO_PRINT, rn 'processObjectLexicalField' only supports lexical fields whose values are objects or arrays of objects. Gotta edit this function if you want to support non-object lexical fields like string or string[].`
+            `Lexical field "${lexicalKey}" has no display configuration. Add its object fields to OBJECT_FIELDS_TO_PRINT before processing it.`
         );
 
     const fieldsToPrint = OBJECT_FIELDS_TO_PRINT[lexicalKey];
@@ -256,7 +290,7 @@ function processObjectLexicalField<K extends FlatObjectSelectableLexicalKey>(
                 },
                 [] as [keyof FlatObjectSelectableLexicalFields[K], RichText][]
             )
-        ) as ProcessedFlatObjectlexicalField<K>;
+        ) as ProcessedFlatObjectLexicalField<K>;
 
         return processedItem;
     });
@@ -267,93 +301,88 @@ function processObjectLexicalField<K extends FlatObjectSelectableLexicalKey>(
 /**
  * Build a gloss tree from the ordered raw Wiktionary sense list.
  *
- * Raw child senses repeat their parent gloss path. The processed tree stores
- * shared gloss text on the highest common node and only keeps each child's
- * additional text/fields on that child.
+ * A gloss is the short definition text for one meaning. Each raw sense repeats
+ * the full path of definition text from its parent meaning. This function
+ * stores shared text once in a parent node and keeps only new text and fields
+ * on each child node.
+ * For example, paths ["animal"] and ["animal", "dog"] produce an "animal"
+ * parent with a child containing only "dog".
+ *
+ * @param senses - Meanings in source order, each with its full definition path.
+ * @returns Top-level meanings with child meanings attached and shared text stored once.
+ * @throws Error if a meaning has an empty gloss array.
  */
 export function processSenses(senses: RawSense[]): GlossNode[] {
-    /*
-     Senses are hierarchical, with glosses potentially being subdefinitions of previous glosses. However, each gloss stores the complete information of its gloss path. We convert that into a tree, removing the redundant information by storing each shared bit on the highest possible shared parent.
-    
-     NOTE: the senses are ordered such that each sense is a child of the sense with one less gloss that was most recently encountered:
-    
-        Glosses: [A] -> root level  
-        Glosses: [A, B] -> child of A  
-        Glosses: [A, B, C] -> child of B  
-        Glosses: [D] -> root level (new branch -> A, B and C are never encountered again)  
-        Glosses: [D, E] -> child of D  
-
-    returns an array of root level gloss nodes, each with a children property that contains its child glosses, and so on. If carrying a value, each of the specified fields will be an additional 
-    */
-
-    const rootLevel: GlossNode[] = [];
-    const lastEncountered: { glossNode: GlossNode; sense: RawSense }[] = []; // stores the last encountered gloss node for level i at [][i]
+    // Keep the most recent node at each depth so each source meaning attaches
+    // to the preceding meaning with one fewer definition in its path.
+    const rootNodes: GlossNode[] = [];
+    const latestSenseAtDepth: { node: GlossNode; sense: RawSense }[] = [];
 
     for (const sense of senses) {
-        const depth = sense.glosses ? sense.glosses.length : 1; // if no glosses, we consider it as a root level node with an empty gloss. There might be an edge case where a non-gloss sense has a non-gloss child and should technically go into a different depth but that would be too expensive to detect and too rare.
+        // A gloss path with one item starts at the root; longer paths extend
+        // the most recently seen meaning at the preceding depth.
+        const pathLength = sense.glosses ? sense.glosses.length : 1;
 
-        if (depth === 0)
+        if (pathLength === 0) {
             throw new Error(
-                'Sense with empty array ([]) of glosses encountered in processSenses. Expect at least one gloss in the array or no array at all.'
+                'A sense must contain at least one gloss when its gloss list is present.'
             );
+        }
 
-        // if not root level, grab parent
-        const parent = depth > 1 ? lastEncountered[depth - 1] : undefined;
-        const parentSense = parent?.sense;
-        const parentGlossNode = parent?.glossNode;
+        const parentAtPreviousDepth =
+            pathLength > 1 ? latestSenseAtDepth[pathLength - 1] : undefined;
+        const parentSense = parentAtPreviousDepth?.sense;
+        const parentNode = parentAtPreviousDepth?.node;
 
-        // initialise glossnode
-        const node: GlossNode = {
+        const glossNode: GlossNode = {
             children: [],
-            lexicalFields: {}, // grab last sense as thats always the diff
+            lexicalFields: {},
         };
 
-        // compute diff (even if no parent, cause it also filters to grab only object lexical fields)
+        // Keep only field values and definition text not already shown by the parent.
         const diffObjectSenseLexicalFields = getDiffObjectSenseLexicalFields(sense, parentSense);
 
-        // process lexical fields
-        node.lexicalFields = processObjectLexicalFields(
+        glossNode.lexicalFields = processObjectLexicalFields(
             diffObjectSenseLexicalFields,
             Object.keys(diffObjectSenseLexicalFields) as (keyof typeof diffObjectSenseLexicalFields)[]
         );
 
-        // set gloss (if theres a parent and it has glosses, cut those off the start)
         const parentGlossLength = parentSense?.glosses ? parentSense.glosses.length : 0;
-        node.lexicalFields.glosses = sense.glosses
+        glossNode.lexicalFields.glosses = sense.glosses
             ? tokenizeToRichText(sense.glosses.slice(parentGlossLength).join(' '))
             : undefined;
 
-        // attach to parent or root
-        if (parentGlossNode) {
-            parentGlossNode.children.push(node);
+        // A missing parent makes this a top-level meaning, even for a longer source path.
+        if (parentNode) {
+            parentNode.children.push(glossNode);
         } else {
-            // sometimes even with depth > 1 there is no parent
-            rootLevel.push(node);
+            rootNodes.push(glossNode);
         }
 
-        lastEncountered[depth] = { glossNode: node, sense };
+        latestSenseAtDepth[pathLength] = { node: glossNode, sense };
     }
 
-    return rootLevel;
+    return rootNodes;
 }
 
 /**
- * Return object-valued sense fields that are new relative to the parent sense.
+ * Keep a meaning's fields without repeating values already stored on its parent.
  *
- * Wiktionary child senses usually repeat parent lexical arrays. This function
- * removes those repeated prefixes so nested UI nodes only display new data.
+ * Source arrays are assumed to start with the parent's values in the same order.
+ * Remove that prefix by length; do not compare or deduplicate individual items.
+ * Definition text (glosses) is handled separately by processSenses.
+ *
+ * @param sense - Meaning whose field values are being processed.
+ * @param parentSense - Parent meaning, if one was found in the source order.
+ * @returns Supported fields with inherited array items removed.
  */
 function getDiffObjectSenseLexicalFields(sense: RawSense, parentSense?: RawSense) {
-    /* 
-    Extract object lexical fields. Given a parentSense, leave only the difference in those to the parent.
-    */
-
     const diffObjectSenseLexicalFields: Partial<
         Pick<RawSenseLexicalFields, Extract<SelectableSenseLexicalKey, FlatObjectSelectableLexicalKey>>
-    > = {}; // in the RawSense, children senses usually repeat everything in the parent sense, so we only want to keep the differences for every field
+    > = {};
 
     for (const senseLexicalKey of SELECTABLE_SENSE_LEXICAL_KEYS) {
-        if (senseLexicalKey === 'glosses') continue; // rn only non object selectable lexical sense key, might need to add more in the future
+        if (senseLexicalKey === 'glosses') continue;
 
         const val = sense[senseLexicalKey];
         if (val === undefined) continue;
@@ -361,7 +390,7 @@ function getDiffObjectSenseLexicalFields(sense: RawSense, parentSense?: RawSense
         const parentVal = parentSense ? parentSense[senseLexicalKey] : undefined;
 
         if (!parentVal) {
-            // if no parent sense or no parent value, just take whats there
+            // Without a parent value, the whole field belongs to this meaning.
             setCorrUnionField(diffObjectSenseLexicalFields, senseLexicalKey, val);
             continue;
         }
@@ -376,11 +405,11 @@ function getDiffObjectSenseLexicalFields(sense: RawSense, parentSense?: RawSense
         }
 
         if (Array.isArray(val) && Array.isArray(parentVal)) {
-            const diff = val.slice(parentVal.length); // we assume that the child always contains everything in the parent, so thats what we cut off at the start
+            // Source arrays repeat the parent's items before adding child-specific items.
+            const diff = val.slice(parentVal.length);
 
             if (diff.length > 0) setCorrUnionField(diffObjectSenseLexicalFields, senseLexicalKey, diff);
         } else if (JSON.stringify(parentVal) !== JSON.stringify(val)) {
-            // if only object
             setCorrUnionField(diffObjectSenseLexicalFields, senseLexicalKey, val);
         }
     }

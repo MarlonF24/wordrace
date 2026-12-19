@@ -26,9 +26,10 @@ export const playerTable = tableFunc("players", {
 
 export const gameMode = p.pgEnum("game_mode", GAME_MODE_VALUES);
 
-// JSONB objects store set-like collections without duplicate values.
+// Store a selected value as an object key with value true; omit unselected keys.
 export type SetLike<T extends string> = Partial<Record<T, true>>;
 
+/** Convert a JSONB set of enabled string keys to the array expected by APIs. */
 export function setLikeToArray<T extends string>(setlike: SetLike<T>): T[] {
   return Object.keys(setlike) as T[];
 }
@@ -39,8 +40,8 @@ export const gameTable = tableFunc("games", {
   startWord: p.text().notNull(),
   targetWord: p.text().notNull(),
   mode: gameMode().default("normal").notNull(),
-  lemmatise: p.boolean().default(true).notNull(), // whether to lemmatise words for dictionary lookups
-  aiHintsEnabled: p.boolean().default(false).notNull(), // whether to give hints for closeness to the target word using ML search
+  lemmatise: p.boolean().default(true).notNull(), // whether to use each word's lemma for dictionary lookups and route search
+  aiHintsEnabled: p.boolean().default(false).notNull(), // whether to show route-distance hints after moves
   createdAt: p.timestamp({withTimezone: true}).defaultNow().notNull(),
 
   availablePos: p.jsonb().$type<SetLike<WinkPosTag>>().default(Object.fromEntries(WINK_POS_TAGS.map((v) => [v, true]))).notNull(),
@@ -68,12 +69,16 @@ export const gameTable = tableFunc("games", {
 export type Game = typeof gameTable.$inferSelect;
 export type GameInsert = typeof gameTable.$inferInsert;
 
+/** A word saved in one side's move history, including its initial word. */
 export interface RaceStep {
   word: string;
+  /** Time the word was saved, in milliseconds since the Unix epoch. */
   timestamp: number;
 }
 
-// Player links store mutable race history and generated completion/stat fields.
+// Each player has two ordered move histories. Their first words are the game
+// endpoints; matching latest words completes the race. Initial words do not
+// count as moves when PostgreSQL calculates linkCount.
 export const gamePlayerLink = tableFunc("game_player_link", {
   gameId: p.uuid().references(() => gameTable.id).notNull(),
   playerId: p.uuid().references(() => playerTable.id).notNull(),

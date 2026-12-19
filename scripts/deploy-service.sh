@@ -18,6 +18,13 @@ case "$SERVICE_NAME" in
         ;;
 esac
 
+# Let the server environment file supply settings absent from GitHub variables.
+for setting in PLAYER_COOKIE_MAX_AGE_DAYS ML_SEARCH_TIMEOUT_SECONDS MAX_FILTERED_GRAPH_CACHE_SIZE; do
+    if [[ -z "${!setting:-}" ]]; then
+        unset "$setting"
+    fi
+done
+
 compose=(docker compose --env-file "$RUNTIME_ENV_FILE" --file docker-compose.yml)
 
 # Keep shared infrastructure alive while each application updates independently.

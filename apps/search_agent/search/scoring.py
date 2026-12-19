@@ -125,13 +125,16 @@ async def get_global_mean(
 
 
 class SearchNode(NamedTuple):
-    """Represent one discovered path version for a dictionary word.
+    """Store a word reached during search and the path used to reach it.
+
+    A new path to the same word creates another node. Following ``parent``
+    references reconstructs this particular path back to its initial word.
 
     Attributes:
-        word: Current dictionary vertex.
-        cost: Accumulated transition cost from the lane root.
-        depth: Number of links from the lane root.
-        parent: Previous node on this immutable path, or ``None`` at the root.
+        word: Dictionary word reached by this path.
+        cost: Sum of move costs from the initial word.
+        depth: Number of moves from the initial word.
+        parent: Previous node on this path, or ``None`` for the initial word.
     """
 
     word: str
@@ -151,7 +154,11 @@ class SearchNode(NamedTuple):
 
 
 class Scorer(ABC):
-    """Prepare batch node scoring for one fixed target."""
+    """Assign priorities that determine which candidate paths are searched first.
+
+    Lower scores are searched first. Bind the target once per search, then use
+    the returned callable to score groups of candidate nodes against that target.
+    """
 
     @abstractmethod
     async def bind_target(

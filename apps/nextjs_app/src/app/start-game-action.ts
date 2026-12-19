@@ -9,6 +9,10 @@ import { getPlayerId } from "@/lib/server/utils";
  *
  * `redirect` throws internally in Next.js, so game creation is isolated from the
  * redirect call. Creation errors are returned to the client form as plain state.
+ *
+ * @param gameData - Validated game options submitted by the client form.
+ * @returns An error message when creation fails; successful creation redirects
+ * to the new game page.
  */
 export const startGameAction = async (
     gameData: DATA_DB.GameInsert,

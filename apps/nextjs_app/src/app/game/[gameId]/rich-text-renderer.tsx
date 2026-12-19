@@ -5,10 +5,12 @@ import { useGame, usePlayer, useError, usePending } from "@/components/context";
 import { type RichText, type RichToken } from "@/lib/db/dictionary/types";
 
 /**
- * Render rich text as literal strings plus clickable word tokens.
+ * Show stored dictionary text and make words clickable when their parts of speech are allowed.
  *
- * The game's Wink POS availability applies uniformly to prose and explicit
- * lexical fields.
+ * Literal strings preserve punctuation and spacing. Tokens carry the part of
+ * speech assigned by Wink NLP; the same game rule applies in definitions,
+ * examples, and related-word fields. Dictionary availability is checked after
+ * a click. The side prop selects which move history receives the word.
  */
 export function RichTextRenderer({
     tokens,
@@ -43,10 +45,11 @@ export function RichTextRenderer({
 }
 
 /**
- * Submit one clicked rich token as the next race step.
+ * Submit a displayed word as the next move on the specified side of the race.
  *
- * The server action normalizes the token according to game settings and returns
- * an error when the target word is invalid for the selected lexical fields.
+ * Send the displayed form, base form, and part of speech so the server can apply
+ * the game's rules. Show returned dictionary lookup errors without saving a move.
+ * The shared pending state disables clicks while the action is running.
  */
 export function WordButton({
     token,

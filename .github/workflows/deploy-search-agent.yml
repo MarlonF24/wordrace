@@ -101,12 +101,13 @@ jobs:
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SERVICE_NAME: search_agent_app
+          MAX_FILTERED_GRAPH_CACHE_SIZE: ${{ vars.MAX_FILTERED_GRAPH_CACHE_SIZE }}
         with:
           host: ${{ secrets.ORACLE_HOST }}
           username: ${{ secrets.ORACLE_USER }}
           key: ${{ secrets.ORACLE_SSH_KEY }}
           fingerprint: ${{ secrets.ORACLE_HOST_FINGERPRINT }}
-          envs: REGISTRY,GHCR_USERNAME,GHCR_TOKEN,SERVICE_NAME
+          envs: REGISTRY,GHCR_USERNAME,GHCR_TOKEN,SERVICE_NAME,MAX_FILTERED_GRAPH_CACHE_SIZE
           command_timeout: 20m
           script: |
             set -eu

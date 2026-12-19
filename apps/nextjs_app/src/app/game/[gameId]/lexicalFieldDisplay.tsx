@@ -11,7 +11,8 @@ import { PosBadge } from "./posBadge";
 import { RichTextRenderer } from "./rich-text-renderer";
 
 
-export function LexicalFieldBadge({ 
+/** Show a dictionary field value as a badge whose words can extend the specified side. */
+export function LexicalFieldBadge({
     tokens, 
     side,
     className 
@@ -34,7 +35,14 @@ export function LexicalFieldBadge({
     );
 }
 
-export function LexicalFieldDisplay({ 
+/**
+ * Show one field, such as synonyms, across a word's source entries.
+ *
+ * Read the field's display configuration to select strings such as a synonym's
+ * word or a category's name. Entries without the field are skipped. The side
+ * prop selects which move history receives clicks on the rendered words.
+ */
+export function LexicalFieldDisplay({
     lexicalKey, 
     record,
     side

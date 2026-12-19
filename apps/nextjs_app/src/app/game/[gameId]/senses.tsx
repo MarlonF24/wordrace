@@ -11,7 +11,11 @@ import { LexicalFieldBadge } from './lexicalFieldDisplay';
 import { PosBadge } from './posBadge';
 
 /**
- * Render the nested sense tree for one dictionary record.
+ * Show a word's meanings, grouped by source entry and part of speech.
+ *
+ * A sense is one dictionary meaning. More specific meanings appear as nested
+ * items under their parent. The record is already filtered to the game's fields.
+ * The side prop selects which move history receives clicks on displayed words.
  */
 export function SensesDisplay({
     record,
@@ -57,7 +61,10 @@ export function SensesDisplay({
 }
 
 /**
- * Render one gloss node and recursively render its child senses.
+ * Show one meaning's definition, additional fields, and child meanings.
+ *
+ * The node stores only text not already shown by its parent. Index is the
+ * zero-based position among siblings; depth controls numbering and indentation.
  */
 function RenderGlossNode({
     node,
@@ -72,6 +79,7 @@ function RenderGlossNode({
 }) {
     const isTopLevel = depth === 0;
 
+    // Number top-level meanings, letter their children, and use bullets below that.
     let marker = '';
     if (depth === 0) marker = `${index + 1}.`;
     else if (depth === 1) marker = `${String.fromCharCode(97 + (index % 26))}.`;

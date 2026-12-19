@@ -42,7 +42,7 @@ async function fetchRouteHint(gameId: string, signal: AbortSignal): Promise<Rout
 }
 
 /**
- * Show a compact ML route estimate for the current game state.
+ * Show the route-search result for the current game state.
  *
  * @param gameId - Active game ID used by the internal API route.
  * @param startStep - Current start-lane step, included to refetch after moves.
@@ -90,7 +90,7 @@ export function RouteHintPanel({
 
     return (
         <div className="flex flex-col items-center gap-1 text-center">
-            <span className="text-[10px] uppercase font-bold text-muted-foreground tracking-widest">AI Route Hint</span>
+            <span className="text-[10px] uppercase font-bold text-muted-foreground tracking-widest">Route Hint</span>
             <Badge className={loading ? "bg-muted text-muted-foreground" : CATEGORY_STYLES[hint?.category ?? "Offline"]}>
                 {category}
             </Badge>

@@ -137,35 +137,42 @@ export const SELECTABLE_LEXICAL_KEYS = [
 ] as const;
 export type SelectableLexicalKey = (typeof SELECTABLE_LEXICAL_KEYS)[number];
 
+/** A word in display text, with the information used to resolve a click. */
 export type RichToken = {
-    l: string; // lemma
-    p: WinkPosTag; // Wink NLP part of speech used by game and search rules
-    w: string; // original word
+    /** Base form assigned by the language model, such as "eat" for "eats". */
+    l: string;
+    /** Part of speech assigned in the surrounding text, such as NOUN or VERB. */
+    p: WinkPosTag;
+    /** Word as it appears in the source text, including its letter case. */
+    w: string;
 };
 
-// RichText is an array of RichTokens (clickable) and strings (non-clickable/punctuation/spaces).
+/** Display text made of clickable word tokens and literal text such as spaces or punctuation. */
 export type RichText = (RichToken | string)[];
 
-export type Flatten<T> = T extends (infer U)[] ? NonNullable<U> : NonNullable<T>;
+/** Remove one array layer so object-valued fields can share one field shape. */
+type FlattenOneLevel<T> = T extends (infer Item)[] ? NonNullable<Item> : NonNullable<T>;
 
 type RawSelectableLexicalFields = Pick<RawLexicalFields, SelectableLexicalKey>;
 
-// flattened version of each selecatble lexical field value
+// Object fields are described once whether the source stores one object or an array of objects.
 type FlatSelectableLexicalFields = {
-    [K in keyof RawSelectableLexicalFields]: Flatten<RawSelectableLexicalFields[K]>;
+    [K in keyof RawSelectableLexicalFields]: FlattenOneLevel<RawSelectableLexicalFields[K]>;
 };
+
+/** Keys whose selected values are objects or arrays of objects. */
 export type FlatObjectSelectableLexicalKey = {
     [K in SelectableLexicalKey]: FlatSelectableLexicalFields[K] extends object ? K : never;
 }[SelectableLexicalKey];
 
-// all lexical keys that map to an object or object[]
+/** Object values for the selectable fields that contain displayable strings. */
 export type FlatObjectSelectableLexicalFields = Pick<FlatSelectableLexicalFields, FlatObjectSelectableLexicalKey>;
 
 type KeysOfValue<T, V> = {
     [K in keyof T]-?: T[K] extends V ? K : never;
 }[keyof T];
 
-// which fields to print out of the
+/** String properties from each object that should appear in the game display. */
 export const OBJECT_FIELDS_TO_PRINT: {
     [K in keyof FlatObjectSelectableLexicalFields]: readonly KeysOfValue<
         FlatObjectSelectableLexicalFields[K],
@@ -185,6 +192,7 @@ export const OBJECT_FIELDS_TO_PRINT: {
     coordinate_terms: ['word'],
 } as const;
 
+/** Replace source strings with tokenized display text while preserving the data shape. */
 type WithRichText<T> = T extends string
     ? RichText
     : T extends string[]
@@ -193,36 +201,41 @@ type WithRichText<T> = T extends string
         ? { [K in keyof T]: WithRichText<T[K]> }
         : never;
 
-export type ProcessedFlatObjectlexicalField<K extends FlatObjectSelectableLexicalKey> = {
+/** Display shape for one configured object-valued dictionary field. */
+export type ProcessedFlatObjectLexicalField<K extends FlatObjectSelectableLexicalKey> = {
     [P in (typeof OBJECT_FIELDS_TO_PRINT)[K][number]]: RichText;
 };
 
-export type ProcessedlexicalField<K extends SelectableLexicalKey> = K extends FlatObjectSelectableLexicalKey // if linking to object or object[]
-    ? RawLexicalFields[K] extends unknown[] // if linking to object[]
-        ? ProcessedFlatObjectlexicalField<K>[]
-        : ProcessedFlatObjectlexicalField<K>
+/** Processed display shape for one selectable dictionary field. */
+export type ProcessedLexicalField<K extends SelectableLexicalKey> = K extends FlatObjectSelectableLexicalKey
+    ? RawLexicalFields[K] extends unknown[]
+        ? ProcessedFlatObjectLexicalField<K>[]
+        : ProcessedFlatObjectLexicalField<K>
     : K extends 'glosses'
-      ? RichText // glosses are an exception where after processing the last element of the string[] becomes a RichText
+      ? RichText // A meaning's definition path becomes one text, excluding text kept on its parent.
       : WithRichText<RawLexicalFields[K]>;
 
 export type SelectableSenseLexicalFields = {
-    [K in SelectableSenseLexicalKey]: ProcessedlexicalField<K>;
+    [K in SelectableSenseLexicalKey]: ProcessedLexicalField<K>;
 };
 
+/** One meaning in the definition tree. Fields shared with its parent are omitted. */
 export type GlossNode = {
     children: GlossNode[];
     lexicalFields: Partial<SelectableSenseLexicalFields>;
 };
 
 export type EntryLexicalFields = {
-    [K in SelectableEntryLexicalKey]: ProcessedlexicalField<K>;
+    [K in SelectableEntryLexicalKey]: ProcessedLexicalField<K>;
 };
 
+/** A source entry for one part of speech, with its meanings and related fields. */
 export type LexicalEntry = {
     pos: WiktionaryPosTag;
     senses: GlossNode[];
 } & Partial<EntryLexicalFields>;
 
+/** All processed entries grouped under one lowercase dictionary key. */
 export type WordRecord = {
     word: string;
     lexicalEntries: LexicalEntry[];

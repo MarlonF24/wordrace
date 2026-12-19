@@ -314,9 +314,9 @@ export default function StartGameForm() {
                                         onCheckedChange={(checked) => setAiHintsEnabled(!!checked)}
                                     />
                                     <div className="space-y-1 leading-none">
-                                        <span className="font-semibold text-sm">AI Route Hints</span>
+                                        <span className="font-semibold text-sm">Route Hints</span>
                                         <p className="text-xs text-muted-foreground max-w-[220px]">
-                                            Ask the local ML agent for a hot/cold route estimate after each move.
+                                            Show a route-distance hint after each move.
                                         </p>
                                     </div>
                                 </label>

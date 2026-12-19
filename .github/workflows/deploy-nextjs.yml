@@ -74,12 +74,14 @@ jobs:
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SERVICE_NAME: nextjs_app
+          PLAYER_COOKIE_MAX_AGE_DAYS: ${{ vars.PLAYER_COOKIE_MAX_AGE_DAYS }}
+          ML_SEARCH_TIMEOUT_SECONDS: ${{ vars.ML_SEARCH_TIMEOUT_SECONDS }}
         with:
           host: ${{ secrets.ORACLE_HOST }}
           username: ${{ secrets.ORACLE_USER }}
           key: ${{ secrets.ORACLE_SSH_KEY }}
           fingerprint: ${{ secrets.ORACLE_HOST_FINGERPRINT }}
-          envs: REGISTRY,GHCR_USERNAME,GHCR_TOKEN,SERVICE_NAME
+          envs: REGISTRY,GHCR_USERNAME,GHCR_TOKEN,SERVICE_NAME,PLAYER_COOKIE_MAX_AGE_DAYS,ML_SEARCH_TIMEOUT_SECONDS
           command_timeout: 20m
           script: |
             set -eu

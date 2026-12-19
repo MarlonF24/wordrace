@@ -1,3 +1,5 @@
+-- Build all_links from displayed tokens: word form (w/l) -> field -> POS -> words.
+-- Read only the supplied JSON; target words are not checked against dictionary rows.
 CREATE OR REPLACE FUNCTION dictionary.flatten_lexical_blob_mapped(input_data jsonb, filter_keys text[])
 RETURNS jsonb AS $$
 DECLARE

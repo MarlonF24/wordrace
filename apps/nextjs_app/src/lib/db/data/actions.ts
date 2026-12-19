@@ -7,10 +7,20 @@ export type AddRaceStepActionResult =
     | { success: true }
     | { success: false; error: string };
 
-export const createPlayerAction = async (playerID: string) => {
-    return service.createPlayer(playerID);
+export const createPlayerAction = async (playerId: string) => {
+    return service.createPlayer(playerId);
 };
 
+/**
+ * Save a clicked word and return lookup failures as messages for the game UI.
+ *
+ * @param gameId - Game whose rules apply to the move.
+ * @param playerId - Player whose history is extended.
+ * @param token - Clicked word with its displayed form, base form, and part of speech.
+ * @param side - End of the race to extend.
+ * @returns Success after saving the move, or a message if the dictionary lookup fails.
+ * Other failures are thrown so they reach the caller's error handler.
+ */
 export async function addRaceStepAction(
     gameId: string,
     playerId: string,

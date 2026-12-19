@@ -1,13 +1,13 @@
 # WordRace
 
-WordRace is a monorepo for a multiplayer word-link game and its learned route-hint service. Players click words embedded in definitions and lexical fields to move from a start word toward a target word. Collide mode gives each player two lanes, one from each end, and ends when both lanes meet.
+WordRace is a monorepo for a multiplayer word-link game and its route-hint service. Players click words embedded in definitions and lexical fields to move from a start word toward a target word. Collide mode gives each player two lanes, one from each end, and ends when both lanes meet.
 
 ## Mental Model
 
 The repository contains two independently deployable applications:
 
 - `apps/nextjs_app`: Next.js routes, game UI, Drizzle schemas, migrations, and dictionary ingestion.
-- `apps/search_agent`: FastAPI search endpoints, graph snapshots, learned-cost inference, and ML-schema migrations.
+- `apps/search_agent`: FastAPI search endpoints, exact graph search, optional learned-cost inference, and search-data migrations.
 
 PostgreSQL is shared by both applications. Caddy exposes only Next.js; the web container calls the search agent over the private Compose network.
 
@@ -44,7 +44,7 @@ type RichToken = {
 
 `LexicalEntry.pos` deliberately remains the lowercase Wiktionary vocabulary from
 the source data. `RichToken.p`, race history, game availability, graph edges, and
-ML search constraints use Wink POS. These are different facts and are not
+route-search constraints use Wink POS. These are different facts and are not
 converted into one another.
 
 `RichTextRenderer` applies `game.availablePos` to every rich token, whether it
@@ -65,8 +65,8 @@ The dictionary seed pipeline lives in `src/lib/db/dictionary/seed.ts`.
 
 The generated `all_links` column is shaped for graph/search consumers as
 `w|l -> lexical key -> POS -> words`. Search selects the `w` or `l` root once,
-then applies lexical-field and POS constraints used by game rules and ML route
-hints.
+then applies dictionary-section and part-of-speech constraints used by game
+rules and route hints.
 
 ```json
 {
@@ -81,7 +81,7 @@ hints.
 }
 ```
 
-After changing rich-token shape, dictionary processing, or `all_links`, reseed processed dictionary JSON and regenerate the ML graph parquet files.
+After changing rich-token shape, dictionary processing, or `all_links`, reseed processed dictionary JSON and regenerate the search graph Parquet files.
 
 ## Commands
 
@@ -258,6 +258,8 @@ The two path-filtered workflows build ARM64 images in GHCR and update only their
 
 - `deploy-nextjs.yml` reacts to `apps/nextjs_app`, runs web migrations, replaces `nextjs_app`, and reconciles Caddy.
 - `deploy-search-agent.yml` reacts to `apps/search_agent`, runs Alembic, and replaces only `search_agent_app`.
+
+The GitHub `production` environment can override `PLAYER_COOKIE_MAX_AGE_DAYS` and `ML_SEARCH_TIMEOUT_SECONDS` for the Next.js deployment, and `MAX_FILTERED_GRAPH_CACHE_SIZE` for the search-agent deployment. Edit these environment variables in GitHub Settings → Environments → production → Environment variables, then run the corresponding deployment workflow manually. Nonempty GitHub values override `.env.production` during that deployment; absent or empty values use the server environment file and then the Compose defaults. These overrides are not written to `.env.production`, so direct server deployments continue to use that file.
 
 Provision Docker with the Compose plugin on the Oracle instance, then create `~/wordrace/.env.production` from `.env.example`. Point `NEXTJS_APP_IMAGE` and `SEARCH_AGENT_APP_IMAGE` at this repository's GHCR `main` tags. `SEARCH_ALGORITHM` defaults to `igraph`; set it to `learned` in `.env.production` to switch implementations, then deploy the search-agent service. Deploy Next.js once before the first search-agent deployment so the referenced dictionary schema exists.
 

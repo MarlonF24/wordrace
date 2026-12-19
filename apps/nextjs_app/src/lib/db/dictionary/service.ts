@@ -17,12 +17,20 @@ type TrueJSON<T extends string> = {
 };
 
 /**
- * Load one processed dictionary record and filter it to the lexical fields selected for a game.
+ * Load a word record and keep only the dictionary sections selected for a game.
  *
- * The stored dictionary row keeps all processed fields. This function builds the
- * entry-level and sense-level field selections, removes unselected fields from
- * the returned copy, and throws when the selected fields have nothing
- * displayable for the requested word.
+ * A word can have several entries, each with a part of speech and a list of
+ * meanings (senses). Filter fields such as synonyms or examples from both
+ * levels. Keep the entry metadata and nested meanings in the returned record.
+ * The stored record is unchanged.
+ *
+ * @param word - Dictionary key to look up; matching ignores letter case.
+ * @param sharedLexicalFields - Sections shown on both entries and meanings.
+ * @param exclusiveSenseLexicalFields - Sections shown only on meanings.
+ * @param exclusiveEntryLexicalFields - Sections shown only on entries.
+ * @returns The word record with unselected sections removed.
+ * @throws DictionaryRecordError when the word is missing or none of the selected
+ * fields are present. This checks field presence, not whether its value is empty.
  */
 export async function getWordRecord(
     word: string,
@@ -48,12 +56,15 @@ export async function getWordRecord(
         );
     }
 
+    // Shared fields, such as synonyms, can appear on an entry or a single meaning.
+    // Include them at both levels alongside the fields specific to each level.
     const selectedEntryLexicalFields = { ...sharedLexicalFields, ...exclusiveEntryLexicalFields };
     const selectedSenseLexicalFields = { ...sharedLexicalFields, ...exclusiveSenseLexicalFields };
 
     let noEntryLexicalFieldsFound = true;
     let noSenseLexicalFieldsFound = true;
 
+    // Keep metadata such as part of speech even when its entry has no selected fields.
     const processedData = result.lexicalEntries.map((entry) => {
         const { senses, ...rest } = entry;
 
@@ -80,7 +91,7 @@ export async function getWordRecord(
     });
 
 
-    // A record must expose at least one selected field to be playable/displayable.
+    // Reject a record if no selected field was found anywhere in its entries or meanings.
     if (noEntryLexicalFieldsFound && noSenseLexicalFieldsFound) {
         throw new DictionaryRecordError(
             `Word "${queryWord}" has no content for the selected dictionary fields. Choose another word.`
@@ -90,11 +101,15 @@ export async function getWordRecord(
     return { word: result.word, lexicalEntries: processedData };
 }
 /**
- * Remove unselected sense-level fields from a gloss tree.
+ * Remove unselected fields from nested dictionary meanings.
  *
- * The seed step has already built nested gloss nodes. Query-time filtering keeps
- * that tree shape and tracks whether any requested sense field was present so
- * callers can reject empty records.
+ * Keep the parent-child structure even if a meaning loses all of its fields.
+ * A child can still contain a selected field, such as an example sentence.
+ *
+ * @param rootNodes - Top-level meanings from the freshly loaded record. Their
+ * fields and their children's fields are modified in place.
+ * @param senseLexicalFields - Fields to keep on each meaning.
+ * @returns The same root nodes and the selected field names found anywhere below them.
  */
 function processGlossNodes(
     rootNodes: GlossNode[],
@@ -103,7 +118,7 @@ function processGlossNodes(
     const nodesToProcess = [...rootNodes];
     const foundSenseLexicalFields = new Set<SelectableSenseLexicalKey>();
 
-    // DFS mutates the returned record copy so nested gloss nodes keep only selected fields.
+    // Visit every nested meaning; a selected field can occur at any depth.
     while (nodesToProcess.length > 0) {
         const node = nodesToProcess.pop()!;
 
@@ -122,6 +137,3 @@ function processGlossNodes(
 
     return { rootNodes, foundSenseLexicalFields };
 }
-// entries[0].senses[0].
-// entries[0].senses[0].examples;
-// console.log(entries);

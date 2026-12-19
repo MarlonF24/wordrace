@@ -31,7 +31,12 @@ REQUIRED_EDGE_COLUMNS = frozenset(
 
 
 class IgraphSearch:
-    """Search the complete exported word graph with exact igraph operations."""
+    """Find routes with the fewest moves in an exported dictionary graph.
+
+    Load the graph files on the first search for each word/base-form setting.
+    Instances share the loaded graphs and a bounded cache of graphs filtered
+    by dictionary fields and parts of speech. Each link has cost one.
+    """
 
     _graphs: dict[bool, ig.Graph] = {}
     _filtered_graphs: dict[
@@ -50,7 +55,11 @@ class IgraphSearch:
     }
 
     def _load_graph(self, lemmatized: bool) -> None:
-        """Load one raw-word or lemma graph from the exported parquet files."""
+        """Load and cache links for displayed words or their dictionary base forms.
+
+        Missing files are logged and leave the graph unavailable. Files with
+        missing columns or invalid part-of-speech tags raise ValueError.
+        """
         nodes_path = GRAPH_DATA_DIR / GRAPH_NODES_FILENAME
         edges_path = GRAPH_DATA_DIR / GRAPH_EDGES_FILENAME
         if not nodes_path.exists() or not edges_path.exists():
@@ -114,7 +123,11 @@ class IgraphSearch:
             )
 
     def _get_graph(self, edge_constraints: EdgeConstraints) -> ig.Graph | None:
-        """Return the base graph or a cached graph filtered by stable constraints."""
+        """Get a graph containing only links allowed by the supplied game rules.
+
+        Return None if graph files are missing or no fields or parts of speech
+        are allowed. Cached filtered graphs retain the original word IDs.
+        """
         search_type = type(self)
         if edge_constraints.lemmatized not in search_type._graphs:
             self._load_graph(edge_constraints.lemmatized)
@@ -141,6 +154,7 @@ class IgraphSearch:
             edge_constraints.available_pos,
         )
         if cache_key in search_type._filtered_graphs:
+            # Move this entry to the end so cache eviction removes the least recently used graph.
             cached_graph = search_type._filtered_graphs.pop(cache_key)
             search_type._filtered_graphs[cache_key] = cached_graph
             return cached_graph
@@ -163,6 +177,7 @@ class IgraphSearch:
             {field.value for field in edge_constraints.available_lexical_fields},
             allowed_pos,
         )
+        # Preserve word IDs even when filtering removes every link for a word.
         filtered_graph = graph.subgraph_edges(
             selected_edges.indices,
             delete_vertices=False,
@@ -176,7 +191,18 @@ class IgraphSearch:
         target: str,
         edge_constraints: EdgeConstraints = EdgeConstraints(),
     ) -> RegularSearchResult | None:
-        """Return the exact directed shortest path between two words."""
+        """Return a route with the fewest moves from start to target.
+
+        Args:
+            start: Word from which to follow outgoing links. Matching ignores case.
+            target: Word to reach. Matching ignores case.
+            edge_constraints: Allowed link forms, dictionary fields, and parts of speech.
+
+        Returns:
+            A path including both endpoints, or None if either word or the graph
+            is unavailable, or no allowed route exists. Identical endpoints
+            return a one-word path without checking the graph.
+        """
         start = start.lower()
         target = target.lower()
         if start == target:
@@ -209,7 +235,18 @@ class IgraphSearch:
         target: str,
         edge_constraints: EdgeConstraints = EdgeConstraints(),
     ) -> CollideSearchResult | None:
-        """Return the shortest pair of outgoing paths that meet at one word."""
+        """Find meeting paths with the fewest moves across both sides combined.
+
+        Args:
+            start: Initial word for the first side. Matching ignores case.
+            target: Initial word for the second side. Matching ignores case.
+            edge_constraints: Allowed links, applied equally to both sides.
+
+        Returns:
+            Two paths including their initial and meeting words, or None if a
+            word or graph is unavailable, or no common word is reachable.
+            Identical endpoints return two one-word paths without checking the graph.
+        """
         start = start.lower()
         target = target.lower()
         if start == target:
@@ -221,8 +258,8 @@ class IgraphSearch:
         if graph is None or start_id is None or target_id is None:
             return None
 
-        # Both lanes follow outgoing edges, so the best meeting vertex minimizes
-        # the sum of independently directed distances from the two endpoints.
+        # Both sides follow outgoing links. Calculate the moves from each
+        # endpoint to every word so we can choose the smallest combined count.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             distances = np.asarray(
@@ -230,6 +267,7 @@ class IgraphSearch:
                 dtype=np.float32,
             )
 
+        # An infinite distance means one side cannot reach that word; exclude it.
         combined_distances = distances[0] + distances[1]
         reachable_vertices = np.flatnonzero(np.isfinite(combined_distances))
         if reachable_vertices.size == 0:

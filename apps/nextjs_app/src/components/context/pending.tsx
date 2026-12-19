@@ -9,6 +9,12 @@ type PendingContextType = {
 
 const PendingContext = createContext<PendingContextType | undefined>(undefined);
 
+/**
+ * Share a pending state while a game action runs in a React transition.
+ *
+ * Calls to startTransition through usePending disable interaction with the
+ * provider's children and display a spinner until the transition finishes.
+ */
 export function PendingProvider({ children }: { children: ReactNode }) {
     const [isPending, startTransition] = useTransition();
 

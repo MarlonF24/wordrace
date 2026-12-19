@@ -37,7 +37,7 @@ app = FastAPI()
 
 
 class HealthResponse(BaseModel):
-    """Report that the API process is ready to receive requests."""
+    """Report that the HTTP process can respond to a request."""
 
     status: Literal["ok"] = "ok"
 
@@ -52,7 +52,7 @@ class SearchRequest(BaseModel):
 
 @app.get("/health", include_in_schema=False)
 def health() -> HealthResponse:
-    """Return process readiness for container health checks."""
+    """Report HTTP process status without loading graphs or checking the database."""
     return HealthResponse()
 
 
@@ -63,7 +63,18 @@ def health() -> HealthResponse:
     responses={404: {"description": "No legal regular route was found."}},
 )
 async def search(request: SearchRequest) -> RegularSearchResult:
-    """Return a regular route or HTTP 404 when no legal route is found."""
+    """Find a route that follows the request's game constraints.
+
+    Args:
+        request: Start and target words, allowed dictionary sections, and
+            allowed parts of speech.
+
+    Returns:
+        The ordered words from the start through the target.
+
+    Raises:
+        HTTPException: Status 404 when the configured search finds no route.
+    """
     result = await search_algorithm.search_regular(
         request.start,
         request.target,
@@ -91,7 +102,19 @@ async def search(request: SearchRequest) -> RegularSearchResult:
     responses={404: {"description": "No legal collide route was found."}},
 )
 async def collide_search(request: SearchRequest) -> CollideSearchResult:
-    """Return two meeting routes or HTTP 404 when no collision is found."""
+    """Find two legal routes that meet at the same word.
+
+    Args:
+        request: Both endpoint words, plus the dictionary sections and parts of
+            speech allowed for both sides.
+
+    Returns:
+        The ordered words for the start and target lanes, ending at their
+        shared meeting word.
+
+    Raises:
+        HTTPException: Status 404 when the configured search finds no meeting paths.
+    """
     result = await search_algorithm.search_collide(
         request.start,
         request.target,

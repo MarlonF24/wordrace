@@ -48,47 +48,53 @@ type LinkReader = Callable[
 
 
 async def get_links(
-    words: set[str],
+    source_words: set[str],
     session: AsyncSession,
     edge_constraints: EdgeConstraints,
 ) -> LinkBatch:
-    """Read legal outgoing dictionary edges for a batch of source words.
+    """Read allowed dictionary links for a group of words.
 
     Args:
-        words: Unique source words whose stored links are read. Their order has
-            no effect on the returned source-keyed mapping.
+        source_words: Words whose links are read. Their order does not affect
+            the returned mapping.
         session: Database session used for the dictionary query.
-        edge_constraints: Link representation, lexical fields, and target POS
-            buckets admitted by the traversal.
+        edge_constraints: Whether to use word forms or base forms, which
+            dictionary sections to include, and which parts of speech to allow.
 
     Returns:
-        Found source words mapped to lowercase, deduplicated, target-sorted,
-        unit-cost edges. Missing dictionary words are omitted.
+        Found source words mapped to sorted, lowercase target words. Repeated
+        targets appear once, and each target represents one move. Words with no
+        dictionary row are omitted.
     """
-    if not words:
+    if not source_words:
         return {}
 
     db_result = await session.execute(
-        select(Dictionary.word, Dictionary.all_links).where(Dictionary.word.in_(words))
+        select(Dictionary.word, Dictionary.all_links).where(
+            Dictionary.word.in_(source_words)
+        )
     )
     links_by_word: LinkBatch = {}
 
     # Extract each source independently while the database query remains batched.
-    for word, all_links in db_result.tuples():
-        links: set[str] = set()
+    for source_word, all_links in db_result.tuples():
+        target_words: set[str] = set()
         lexical_fields: dict[str, dict[str, tuple[str, ...]]] = (all_links or {}).get(
             edge_constraints.link_field, {}
         )
         for lexical_field in edge_constraints.available_lexical_fields:
             pos_links = lexical_fields.get(lexical_field.value, {})
-            for pos in edge_constraints.available_pos:
+            for target_pos in edge_constraints.available_pos:
                 # Resolve display-oriented surface forms to canonical vertices
                 # before deduplication and later dictionary lookups.
-                links.update(
-                    target.lower() for target in pos_links.get(pos.value, ())
+                target_words.update(
+                    target.lower()
+                    for target in pos_links.get(target_pos.value, ())
                 )
 
-        links_by_word[word] = tuple(SearchEdge(target) for target in sorted(links))
+        links_by_word[source_word] = tuple(
+            SearchEdge(target_word) for target_word in sorted(target_words)
+        )
 
     return links_by_word
 
@@ -159,14 +165,18 @@ class NodePair(NamedTuple):
 
 @dataclass(slots=True, eq=False)
 class Frontier:
-    """Track one lane's cheapest discovered paths and exact OPEN set.
+    """Track discovered paths and words waiting to be searched from one endpoint.
 
-    ``best_by_word`` retains the cheapest discovered node for each word,
-    including expanded and beam-trimmed words. ``_open`` is an indexed priority
-    queue containing each currently expandable word at most once.
+    Expanding a word means reading its outgoing dictionary links. ``_open``
+    (the OPEN set) queues words for expansion; lower scores are searched first.
+    Each word appears in the queue at most once.
+
+    ``best_by_word`` keeps the cheapest path found to each word, even after it
+    leaves the queue. A cheaper path can put that word back in the queue. Merely
+    finding it again at the same or a higher cost does not repeat the search.
 
     Attributes:
-        root: Zero-cost root node for this search lane.
+        root: Initial word for this side, with cost zero and no previous node.
         best_by_word: Cheapest discovered node keyed by word.
     """
 
@@ -216,8 +226,8 @@ class Frontier:
             if previous_batch_node is None or node.cost < previous_batch_node.cost:
                 cheapest_batch_nodes[node.word] = node
 
-        # Persistent state changes only on strict improvement, which makes cost
-        # dominance independent from heap lifetime and beam trimming.
+        # Compare against every path previously found, including words removed
+        # from the queue. Only a lower cost justifies searching the word again.
         admitted: list[SearchNode] = []
         for node in cheapest_batch_nodes.values():
             previous = self.best_by_word.get(node.word)
@@ -225,8 +235,8 @@ class Frontier:
                 continue
             self.best_by_word[node.word] = node
 
-            # Replacing the best label invalidates any queued priority for the
-            # prior label. The improved label is scored explicitly afterward.
+            # A queued score belongs to the old path. Remove it so enqueue can
+            # score the cheaper path before putting this word back in the queue.
             if node.word in self._open:
                 del self._open[node.word]
             admitted.append(node)
@@ -347,8 +357,8 @@ class Frontier:
                 continue
             retained.append((word, priority))
 
-        # Beam trimming is destructive only to OPEN; discovered best labels
-        # remain available for dominance and later strict-cost re-entry.
+        # Discard only queued work. Keep the known paths so later visits must
+        # still improve their costs before a word can enter the queue again.
         self._open = pqdict(retained)
 
 
@@ -364,7 +374,15 @@ class CollideFrontiers(NamedTuple):
 
 
 class GeneralizedShortestPathSearch:
-    """Finds the cheapest path between two words in a directed graph. By using a priority queue with arbitrary scoring and node reopening for cost improvements."""
+    """Search dictionary links in the order chosen by a scoring strategy.
+
+    Keep the cheapest path found to each word and search it again if a cheaper
+    path appears later. Regular mode searches toward a fixed target; collide
+    mode searches from both endpoints for a shared word.
+
+    Cost, queue size, and expansion limits can stop work before every route has
+    been considered. Results are the best routes found within those limits.
+    """
 
     def __init__(
         self,
@@ -766,7 +784,7 @@ class GeneralizedShortestPathSearch:
         edge_constraints: EdgeConstraints = EdgeConstraints(),
         max_expansions: int = 1000,
     ) -> CollideSearchResult | None:
-        """Search two outgoing lanes for a shared descendant.
+        """Follow links from both endpoints to find a word both sides can reach.
 
         Args:
             start: First root word, normalized to lowercase.

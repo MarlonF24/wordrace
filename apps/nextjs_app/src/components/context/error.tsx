@@ -9,6 +9,7 @@ type ErrorContextType = {
 
 const ErrorContext = createContext<ErrorContextType | undefined>(undefined);
 
+/** Share one game error message; consumers clear it by calling setError(null). */
 export function ErrorProvider({ children }: { children: ReactNode }) {
     const [error, setError] = useState<string | null>(null);
 

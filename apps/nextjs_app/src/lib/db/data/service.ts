@@ -43,7 +43,7 @@ const AVAILABLE_POS_BY_MODE: Record<GameMode, SetLike<WinkPosTag>> = {
 };
 
 /**
- * Ensure both immutable lane roots satisfy the selected game's POS rules.
+ * Reject start or target words whose parts of speech are disabled for the game.
  */
 function assertAvailableRootTokens(
     mode: GameMode,
@@ -68,12 +68,15 @@ function assertAvailableRootTokens(
  *
  * The caller supplies the UUID so the browser cookie and database row stay
  * aligned. Existing players are expected to be loaded before this is called.
+ *
+ * @param playerId - UUID stored in the browser's player cookie.
+ * @returns The newly inserted player row.
  */
-export async function createPlayer(playerID: string) {
+export async function createPlayer(playerId: string) {
     const [player] = await db
         .insert(playerTable)
         .values({
-            id: playerID,
+            id: playerId,
             createdAt: new Date(),
         })
         .returning();
@@ -81,10 +84,14 @@ export async function createPlayer(playerID: string) {
 }
 
 /**
- * Load the race state for one player inside one game.
+ * Load one player's saved moves for a game.
  *
- * The returned row contains both lanes and derived completion fields. It does
- * not include the joined game; route-level loaders add that when needed.
+ * The row includes moves from both endpoints and whether their latest words match.
+ * It does not include the game settings; page loaders request those separately.
+ *
+ * @param gameId - Game whose race state is requested.
+ * @param playerId - Player whose race state is requested.
+ * @returns The player's game row, or `undefined` if the player has not joined.
  */
 export async function getGamePlayerLink(gameId: string, playerId: string) {
     return db.query.gamePlayerLink.findFirst({
@@ -98,11 +105,19 @@ export async function getGamePlayerLink(gameId: string, playerId: string) {
 /**
  * Validate and create a game, then join the creating player as admin.
  *
- * Start and target words are tokenized once, normalized according to the
- * lemmatization option, checked against selected dictionary fields, and rejected
- * when collide mode would start from a function-word shortcut.
+ * Use the first token from each endpoint, optionally replacing it with its
+ * dictionary base form (for example, "eats" becomes "eat"). Check that both
+ * words have selected dictionary fields. Collide games also reject endpoint
+ * words whose parts of speech are disabled.
+ *
+ * @param playerId - Player who creates and joins the game.
+ * @param gameData - Game settings submitted by the start-game form.
+ * @returns The persisted game after the creating player has joined it.
+ * @throws Error when no dictionary section is selected, an endpoint is invalid,
+ * both endpoints resolve to the same word, or a collide endpoint has a
+ * restricted part of speech.
  */
-export async function createGame(playerID: string, gameData: GameInsert) {
+export async function createGame(playerId: string, gameData: GameInsert) {
     const selectedFieldCount =
         Object.keys(gameData.sharedLexicalFields ?? {}).length +
         Object.keys(gameData.exclusiveSenseLexicalFields ?? {}).length +
@@ -148,16 +163,20 @@ export async function createGame(playerID: string, gameData: GameInsert) {
         .values(insert)
         .returning();
 
-    await joinGame(playerID, game, true);
+    await joinGame(playerId, game, true);
 
     return game;
 }
 
 /**
- * Add a player to a game and initialize both race lanes at the game endpoints.
+ * Add a player to a game and set the initial word for each end of the race.
  *
- * Normal mode only renders the start lane, but the target lane is still
- * initialized so collide-mode and derived completion fields share one shape.
+ * Normal mode shows only the start side, but both move histories are initialized
+ * so the same saved game shape supports collide mode and completion checks.
+ *
+ * @param playerId - Player who joins the game.
+ * @param game - Persisted game whose endpoints initialize the lane histories.
+ * @param admin - Whether the player can administer the game.
  */
 export async function joinGame(playerId: string, game: Game, admin: boolean = false) {
     const time = Date.now();
@@ -171,13 +190,18 @@ export async function joinGame(playerId: string, game: Game, admin: boolean = fa
     });
 }
 
+/**
+ * Load a word with only the dictionary fields selected for the game.
+ *
+ * Calls with the same game object and word share a result during one React
+ * server request. This avoids repeat reads when both sides show the same word.
+ *
+ * @param game - Dictionary fields selected for this game.
+ * @param word - Word to look up, already reduced to its base form if required.
+ * @returns The word record with unselected fields removed.
+ * @throws DictionaryRecordError if the word is missing or has no selected fields.
+ */
 export const getRecordForGame = cache(
-    /**
-     * Load the dictionary record for a word using one game's selected fields.
-     *
-     * React caches this per request so both collide lanes can ask for records
-     * without duplicated database work when the same word appears.
-     */
     async (
         game: Pick<GameInsert, 'sharedLexicalFields' | 'exclusiveSenseLexicalFields' | 'exclusiveEntryLexicalFields'>,
         word: string
@@ -192,17 +216,22 @@ export const getRecordForGame = cache(
 );
 
 /**
- * Append a clicked rich token to one side of the player's race history.
+ * Check a clicked word and append it to the player's history on one side.
  *
- * The clicked token is normalized according to the game lemmatization setting,
- * then resolved through `getRecordForGame`. That query is also the validation
- * step: invalid words or unavailable lexical fields throw before history is
- * updated.
+ * The clicked word is looked up as typed or as its dictionary base form,
+ * depending on the game setting. The lookup rejects missing words and words
+ * without content in the selected dictionary sections before saving the move.
+ *
+ * @param gameId - Game that supplies the rules for the move.
+ * @param playerId - Player whose history is updated.
+ * @param token - Clicked word with its displayed form, base form, and part of speech.
+ * @param side - End of the race to extend. Defaults to the start side.
+ * @returns The loaded dictionary record, appended step, and completion state.
  */
 export async function addRaceStep(
     gameId: string,
     playerId: string,
-    word: RichToken,
+    token: RichToken,
     side: 'start' | 'target' = 'start'
 ) {
     const game = await db.query.gameTable.findFirst({
@@ -214,29 +243,29 @@ export async function addRaceStep(
         throw new Error('Game not found');
     }
 
-    if (!game.availablePos[word.p]) {
-        throw new Error(`POS "${word.p}" is unavailable in this game`);
+    if (!game.availablePos[token.p]) {
+        throw new Error(`POS "${token.p}" is unavailable in this game`);
     }
 
-    const queryWord = game.lemmatise ? word.l : word.w;
+    const dictionaryWord = game.lemmatise ? token.l : token.w;
 
     // Loading the record validates the clicked token before appending history.
-    const entry = await getRecordForGame(game, queryWord);
+    const record = await getRecordForGame(game, dictionaryWord);
 
     const newStep: RaceStep = {
-        word: queryWord,
+        word: dictionaryWord,
         timestamp: Date.now(),
     };
 
-    const linkField = side === 'start' ? 'startLinks' : 'targetLinks';
+    const historyColumn = side === 'start' ? 'startLinks' : 'targetLinks';
 
-    const [updatedLink] = await db
+    const [updatedPlayerGame] = await db
         .update(gamePlayerLink)
         .set({
-            [linkField]: sql`${gamePlayerLink[linkField]} || ${JSON.stringify([newStep])}::jsonb`,
+            [historyColumn]: sql`${gamePlayerLink[historyColumn]} || ${JSON.stringify([newStep])}::jsonb`,
         })
         .where(and(eq(gamePlayerLink.gameId, gameId), eq(gamePlayerLink.playerId, playerId)))
         .returning();
 
-    return { entry, newStep, found: updatedLink.found };
+    return { record, newStep, found: updatedPlayerGame.found };
 }
