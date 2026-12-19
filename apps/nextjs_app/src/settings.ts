@@ -14,6 +14,8 @@ const settingsSchema = Settings({
     dbPassword: Settings.String({ default: '12345678', minLength: 1 }),
     dataSchema: Settings.String({ default: 'public', minLength: 1 }),
     dictSchema: Settings.String({ default: 'dictionary', minLength: 1 }),
+    playerCookieMaxAgeDays: Settings.Number({ default: 400, minimum: 1 }),
+    mlSearchTimeoutSeconds: Settings.Number({ default: 10, minimum: 1 }),
     searchAgentUrl: Settings.String({
         default: 'http://localhost:8000',
         minLength: 1,

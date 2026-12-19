@@ -50,6 +50,8 @@ services:
       <<: *nextjs-environment
       HOSTNAME: 0.0.0.0
       PORT: 3000
+      PLAYER_COOKIE_MAX_AGE_DAYS: ${PLAYER_COOKIE_MAX_AGE_DAYS:-400}
+      ML_SEARCH_TIMEOUT_SECONDS: ${ML_SEARCH_TIMEOUT_SECONDS:-10}
       SEARCH_AGENT_URL: http://search_agent_app:${SEARCH_AGENT_PORT:-8000}
     depends_on:
       nextjs_migrate:
@@ -84,6 +86,7 @@ services:
       API_HOST: 0.0.0.0
       API_PORT: ${SEARCH_AGENT_PORT:-8000}
       SEARCH_ALGORITHM: ${SEARCH_ALGORITHM:-igraph}
+      MAX_FILTERED_GRAPH_CACHE_SIZE: ${MAX_FILTERED_GRAPH_CACHE_SIZE:-4}
     depends_on:
       search_agent_migrate:
         condition: service_completed_successfully

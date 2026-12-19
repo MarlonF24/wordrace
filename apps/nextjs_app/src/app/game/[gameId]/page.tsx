@@ -96,7 +96,7 @@ export default async function GamePage({ params }: { params: Promise<{ gameId: s
         <div className="flex flex-col h-[calc(100vh-3.5rem)]">
             <ErrorDisplay />
             {gamePlayerLink.found && <FoundPopup game={game} gamePlayerLink={gamePlayerLink} />}
-            <header className="flex-none bg-muted/30 border-b-2 border-border p-4 flex items-center justify-between gap-8 h-20">
+            <header className="flex-none bg-muted/30 border-b-2 border-border p-4 grid grid-cols-2 lg:grid-cols-[minmax(260px,1fr)_minmax(0,2fr)_minmax(260px,1fr)] items-center gap-4 lg:gap-8 h-20">
                 <div className="flex flex-col">
                     <span className="text-xs uppercase font-bold text-muted-foreground tracking-widest">
                         Start Word
@@ -109,32 +109,34 @@ export default async function GamePage({ params }: { params: Promise<{ gameId: s
                     </span>
                 </div>
 
-                <div className="flex-1 h-px bg-border max-w-md mx-auto relative hidden md:block">
+                <div className="col-start-2 h-px w-full bg-border max-w-md mx-auto relative hidden lg:block">
                     <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-background px-2 text-xs text-muted-foreground font-mono uppercase">
                         {game.mode === 'collide' ? 'COLLIDE' : 'TO'}
                     </span>
                 </div>
 
-                {game.aiHintsEnabled && (
-                    <RouteHintPanel
-                        key={`${currStartStep.word}:${currTargetStep.word}`}
-                        gameId={game.id}    
-                        startStep={currStartStep}
-                        targetStep={currTargetStep}
-                        mode={game.mode}
-                    />
-                )}
+                <div className="col-start-2 lg:col-start-3 flex items-center justify-end gap-4 lg:gap-8 min-w-0">
+                    {game.aiHintsEnabled && (
+                        <RouteHintPanel
+                            key={`${currStartStep.word}:${currTargetStep.word}`}
+                            gameId={game.id}
+                            startStep={currStartStep}
+                            targetStep={currTargetStep}
+                            mode={game.mode}
+                        />
+                    )}
 
-                <div className="flex flex-col items-end text-right">
-                    <span className="text-xs uppercase font-bold text-muted-foreground tracking-widest">
-                        Target Word
-                    </span>
-                    <span
-                        className="text-lg font-black uppercase tracking-tight truncate max-w-[200px]"
-                        title={game.targetWord}
-                    >
-                        {game.targetWord}
-                    </span>
+                    <div className="flex flex-col items-end text-right min-w-0">
+                        <span className="text-xs uppercase font-bold text-muted-foreground tracking-widest">
+                            Target Word
+                        </span>
+                        <span
+                            className="text-lg font-black uppercase tracking-tight truncate max-w-[200px]"
+                            title={game.targetWord}
+                        >
+                            {game.targetWord}
+                        </span>
+                    </div>
                 </div>
             </header>
 

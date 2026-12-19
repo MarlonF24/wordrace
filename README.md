@@ -117,6 +117,9 @@ The Next.js server resolves database, schema, seed, and search-service values th
 - `SEED_DATA_PATH`: JSONL source path used by the dictionary seed script.
 - `SEARCH_AGENT_URL`: base URL for the optional FastAPI `search_agent` route-hint service.
 - `SEARCH_AGENT_PORT`: internal and optional local host port for the search API, defaulting to `8000`.
+- `PLAYER_COOKIE_MAX_AGE_DAYS`: lifetime of the anonymous player cookie, defaulting to `400` days.
+- `ML_SEARCH_TIMEOUT_SECONDS`: maximum time to wait for a route hint, defaulting to `10` seconds.
+- `MAX_FILTERED_GRAPH_CACHE_SIZE`: maximum number of filtered igraphs retained in memory, defaulting to `4`.
 
 ## Containers
 

@@ -1,7 +1,6 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
-
-const PLAYER_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 400;
+import { SETTINGS } from './settings';
 
 /**
  * Ensure every page request has a stable anonymous player identity.
@@ -13,12 +12,13 @@ export function proxy(request: NextRequest) {
   const existingId = request.cookies.get('playerId')?.value;
   
   const playerId = existingId || crypto.randomUUID();
+  const maxAgeSeconds = SETTINGS.playerCookieMaxAgeDays * 24 * 60 * 60;
 
   const response = NextResponse.next();
 
   response.cookies.set('playerId', playerId, {
     path: '/',
-    maxAge: PLAYER_COOKIE_MAX_AGE_SECONDS,
+    maxAge: maxAgeSeconds,
     httpOnly: true,            
     sameSite: 'lax',            
     // secure: process.env.NODE_ENV === 'production', // Only send over HTTPS in prod

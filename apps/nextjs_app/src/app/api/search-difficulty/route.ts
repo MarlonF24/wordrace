@@ -7,6 +7,7 @@ import {
 } from "@/api-clients/search_agent";
 import { DATA_DB } from "@/lib/db";
 import { setLikeToArray } from "@/lib/db/data";
+import { SETTINGS } from "@/settings";
 
 type RouteHintCategory = "Hot" | "Warm" | "Cool" | "Cold" | "No route" | "Offline";
 
@@ -19,10 +20,6 @@ type MlSearchOutcome =
     | { kind: "reachable"; steps: number }
     | { kind: "no-route" }
     | { kind: "offline" };
-
-const ML_SEARCH_TIMEOUT_MS = 8_000;
-
-
 
 /**
  * Convert an ML path length into the compact temperature label used by the UI.
@@ -50,7 +47,8 @@ async function searchRoute(
     mode: "normal" | "collide",
     payload: SearchRequest
 ): Promise<MlSearchOutcome> {
-    const signal = AbortSignal.timeout(ML_SEARCH_TIMEOUT_MS);
+    const timeoutMs = SETTINGS.mlSearchTimeoutSeconds * 1_000;
+    const signal = AbortSignal.timeout(timeoutMs);
 
     try {
         if (mode === "collide") {

@@ -12,6 +12,7 @@ import numpy as np
 import polars as pl
 
 from search_agent.db import SelectableLexicalKey, WinkPosTag
+from search_agent.ENV import ENV
 from search_agent.logger import logger
 from search_agent.search.contracts import (
     CollideSearchResult,
@@ -31,8 +32,6 @@ REQUIRED_EDGE_COLUMNS = frozenset(
 
 class IgraphSearch:
     """Search the complete exported word graph with exact igraph operations."""
-
-    MAX_FILTERED_GRAPH_CACHE_SIZE = 4
 
     _graphs: dict[bool, ig.Graph] = {}
     _filtered_graphs: dict[
@@ -146,7 +145,7 @@ class IgraphSearch:
             search_type._filtered_graphs[cache_key] = cached_graph
             return cached_graph
 
-        if len(search_type._filtered_graphs) >= self.MAX_FILTERED_GRAPH_CACHE_SIZE:
+        if len(search_type._filtered_graphs) >= ENV.max_filtered_graph_cache_size:
             del search_type._filtered_graphs[next(iter(search_type._filtered_graphs))]
 
         allowed_edge_types = {

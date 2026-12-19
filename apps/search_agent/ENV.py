@@ -2,6 +2,7 @@
 
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
@@ -17,6 +18,7 @@ class Settings(BaseSettings):
     api_host: str = "127.0.0.1"
     api_port: int = 8000
     search_algorithm: Literal["igraph", "learned"] = "igraph"
+    max_filtered_graph_cache_size: int = Field(default=4, ge=1) # Maximum number of filtered graphs to cache in memory for igraph searches.
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
