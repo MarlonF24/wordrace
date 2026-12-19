@@ -5,3 +5,9 @@ modes.txt
 .env.*
 !.env.example
 *.dump
+
+# Generated deployment overrides are stored on the runner and production server.
+.runtime/
+
+# Python deployment helpers and tests generate bytecode caches.
+__pycache__/

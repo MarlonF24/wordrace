@@ -26,7 +26,7 @@ from search_agent.search.deep_learn.cost_model import (
     build_cost_features,
 )
 from search_agent.search.contracts import EdgeConstraints
-from search_agent.search.igraph import IgraphSearch
+from search_agent.search.igraph_search import IgraphSearch
 
 type SamplingStrategy = Literal["random", "neighbors"]
 

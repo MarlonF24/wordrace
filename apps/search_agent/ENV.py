@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     db_password: str = "12345678"
     api_host: str = "127.0.0.1"
     api_port: int = 8000
-    search_algorithm: Literal["igraph", "learned"] = "igraph"
+    search_algorithm: Literal["igraph", "learned"] = "learned"
     max_filtered_graph_cache_size: int = Field(default=4, ge=1) # Maximum number of filtered graphs to cache in memory for igraph searches.
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

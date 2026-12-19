@@ -85,7 +85,7 @@ services:
       <<: *database-environment
       API_HOST: 0.0.0.0
       API_PORT: ${SEARCH_AGENT_PORT:-8000}
-      SEARCH_ALGORITHM: ${SEARCH_ALGORITHM:-igraph}
+      SEARCH_ALGORITHM: ${SEARCH_ALGORITHM:-learned}
       MAX_FILTERED_GRAPH_CACHE_SIZE: ${MAX_FILTERED_GRAPH_CACHE_SIZE:-4}
     depends_on:
       search_agent_migrate:

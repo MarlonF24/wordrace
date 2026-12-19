@@ -6,7 +6,7 @@ from search_agent.search.contracts import (
     RegularSearchResult,
     SearchAlgorithm,
 )
-from search_agent.search.igraph import IgraphSearch
+from search_agent.search.igraph_search import IgraphSearch
 from search_agent.search.scoring import (
     AStarScorer,
     BreadthFirstScorer,

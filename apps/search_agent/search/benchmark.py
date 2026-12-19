@@ -24,7 +24,7 @@ from search_agent.search.contracts import (
     EdgeConstraints,
     RegularSearchResult,
 )
-from search_agent.search.igraph import IgraphSearch
+from search_agent.search.igraph_search import IgraphSearch
 from search_agent.search.profiles import (
     ALL_LEXICAL_FIELDS,
     ALL_POS,

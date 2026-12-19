@@ -7,6 +7,7 @@ on:
       - apps/search_agent/**
       - docker-compose.yml
       - scripts/deploy-service.sh
+      - scripts/render-runtime-config.py
       - .github/workflows/deploy-search-agent.yml
   workflow_dispatch:
     inputs:
@@ -49,6 +50,14 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v6
 
+      - name: Prepare application runtime settings
+        id: runtime-config
+        env:
+          RUNTIME_ENV_JSON: ${{ vars.SEARCH_AGENT_RUNTIME_ENV }}
+        run: |
+          runtime_config_path=$(python3 scripts/render-runtime-config.py search_agent_app)
+          printf 'path=%s\n' "$runtime_config_path" >> "$GITHUB_OUTPUT"
+
       - name: Set image names
         run: |
           echo "IMAGE_NAME=${REGISTRY}/${GITHUB_REPOSITORY,,}/search-agent" >> "$GITHUB_ENV"
@@ -90,7 +99,7 @@ jobs:
           username: ${{ secrets.ORACLE_USER }}
           key: ${{ secrets.ORACLE_SSH_KEY }}
           fingerprint: ${{ secrets.ORACLE_HOST_FINGERPRINT }}
-          source: docker-compose.yml,Caddyfile,.env.example,scripts/deploy-service.sh
+          source: docker-compose.yml,Caddyfile,.env.example,scripts/deploy-service.sh,${{ steps.runtime-config.outputs.path }}
           target: ~/wordrace
           overwrite: true
 
@@ -101,13 +110,12 @@ jobs:
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SERVICE_NAME: search_agent_app
-          MAX_FILTERED_GRAPH_CACHE_SIZE: ${{ vars.MAX_FILTERED_GRAPH_CACHE_SIZE }}
         with:
           host: ${{ secrets.ORACLE_HOST }}
           username: ${{ secrets.ORACLE_USER }}
           key: ${{ secrets.ORACLE_SSH_KEY }}
           fingerprint: ${{ secrets.ORACLE_HOST_FINGERPRINT }}
-          envs: REGISTRY,GHCR_USERNAME,GHCR_TOKEN,SERVICE_NAME,MAX_FILTERED_GRAPH_CACHE_SIZE
+          envs: REGISTRY,GHCR_USERNAME,GHCR_TOKEN,SERVICE_NAME
           command_timeout: 20m
           script: |
             set -eu

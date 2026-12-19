@@ -16,7 +16,7 @@ from pydantic import BaseModel, PositiveInt
 
 from search_agent.db import SelectableLexicalKey
 from search_agent.search.contracts import EdgeConstraints
-from search_agent.search.igraph import (
+from search_agent.search.igraph_search import (
     GRAPH_DATA_DIR,
     GRAPH_EDGES_FILENAME,
     GRAPH_NODES_FILENAME,

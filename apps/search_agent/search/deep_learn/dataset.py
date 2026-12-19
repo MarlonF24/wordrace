@@ -33,7 +33,7 @@ from search_agent.db import (
     SelectableLexicalKey,
     WinkPosTag,
 )
-from search_agent.search.igraph import IgraphSearch
+from search_agent.search.igraph_search import IgraphSearch
 
 DATASET_FORMAT_VERSION = 2
 

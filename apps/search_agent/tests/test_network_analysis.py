@@ -8,7 +8,7 @@ import polars as pl
 
 from search_agent.db import SelectableLexicalKey, WinkPosTag
 from search_agent.search.contracts import EdgeConstraints
-from search_agent.search.igraph import GRAPH_EDGES_FILENAME, GRAPH_NODES_FILENAME
+from search_agent.search.igraph_search import GRAPH_EDGES_FILENAME, GRAPH_NODES_FILENAME
 from search_agent.search.network_analysis import (
     load_network,
     network_summary,

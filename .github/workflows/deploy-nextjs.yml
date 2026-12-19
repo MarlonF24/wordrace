@@ -8,6 +8,7 @@ on:
       - docker-compose.yml
       - Caddyfile
       - scripts/deploy-service.sh
+      - scripts/render-runtime-config.py
       - .github/workflows/deploy-nextjs.yml
   workflow_dispatch:
 
@@ -28,6 +29,14 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
+
+      - name: Prepare application runtime settings
+        id: runtime-config
+        env:
+          RUNTIME_ENV_JSON: ${{ vars.NEXTJS_RUNTIME_ENV }}
+        run: |
+          runtime_config_path=$(python3 scripts/render-runtime-config.py nextjs_app)
+          printf 'path=%s\n' "$runtime_config_path" >> "$GITHUB_OUTPUT"
 
       - name: Set image names
         run: |
@@ -63,7 +72,7 @@ jobs:
           username: ${{ secrets.ORACLE_USER }}
           key: ${{ secrets.ORACLE_SSH_KEY }}
           fingerprint: ${{ secrets.ORACLE_HOST_FINGERPRINT }}
-          source: docker-compose.yml,Caddyfile,.env.example,scripts/deploy-service.sh
+          source: docker-compose.yml,Caddyfile,.env.example,scripts/deploy-service.sh,${{ steps.runtime-config.outputs.path }}
           target: ~/wordrace
           overwrite: true
 
@@ -74,14 +83,12 @@ jobs:
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SERVICE_NAME: nextjs_app
-          PLAYER_COOKIE_MAX_AGE_DAYS: ${{ vars.PLAYER_COOKIE_MAX_AGE_DAYS }}
-          ML_SEARCH_TIMEOUT_SECONDS: ${{ vars.ML_SEARCH_TIMEOUT_SECONDS }}
         with:
           host: ${{ secrets.ORACLE_HOST }}
           username: ${{ secrets.ORACLE_USER }}
           key: ${{ secrets.ORACLE_SSH_KEY }}
           fingerprint: ${{ secrets.ORACLE_HOST_FINGERPRINT }}
-          envs: REGISTRY,GHCR_USERNAME,GHCR_TOKEN,SERVICE_NAME,PLAYER_COOKIE_MAX_AGE_DAYS,ML_SEARCH_TIMEOUT_SECONDS
+          envs: REGISTRY,GHCR_USERNAME,GHCR_TOKEN,SERVICE_NAME
           command_timeout: 20m
           script: |
             set -eu

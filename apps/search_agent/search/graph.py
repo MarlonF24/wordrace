@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from search_agent.ENV import ENV
 from search_agent.db.dictionary import Dictionary, DummyTable
 from search_agent.db.ML.schema import Embeddings
-from search_agent.search.igraph import (
+from search_agent.search.igraph_search import (
     GRAPH_DATA_DIR,
     GRAPH_EDGES_FILENAME,
     GRAPH_NODES_FILENAME,

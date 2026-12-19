@@ -18,14 +18,15 @@ case "$SERVICE_NAME" in
         ;;
 esac
 
-# Let the server environment file supply settings absent from GitHub variables.
-for setting in PLAYER_COOKIE_MAX_AGE_DAYS ML_SEARCH_TIMEOUT_SECONDS MAX_FILTERED_GRAPH_CACHE_SIZE; do
-    if [[ -z "${!setting:-}" ]]; then
-        unset "$setting"
+compose=(docker compose --env-file "$RUNTIME_ENV_FILE" --file docker-compose.yml)
+
+# Apply persisted GitHub settings to both workflow and direct server deployments.
+# Each workflow replaces only its application's override file.
+for runtime_config in .runtime/*.compose.json; do
+    if [[ -f "$runtime_config" ]]; then
+        compose+=(--file "$runtime_config")
     fi
 done
-
-compose=(docker compose --env-file "$RUNTIME_ENV_FILE" --file docker-compose.yml)
 
 # Keep shared infrastructure alive while each application updates independently.
 "${compose[@]}" up -d --wait db

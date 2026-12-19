@@ -259,9 +259,48 @@ The two path-filtered workflows build ARM64 images in GHCR and update only their
 - `deploy-nextjs.yml` reacts to `apps/nextjs_app`, runs web migrations, replaces `nextjs_app`, and reconciles Caddy.
 - `deploy-search-agent.yml` reacts to `apps/search_agent`, runs Alembic, and replaces only `search_agent_app`.
 
-The GitHub `production` environment can override `PLAYER_COOKIE_MAX_AGE_DAYS` and `ML_SEARCH_TIMEOUT_SECONDS` for the Next.js deployment, and `MAX_FILTERED_GRAPH_CACHE_SIZE` for the search-agent deployment. Edit these environment variables in GitHub Settings → Environments → production → Environment variables, then run the corresponding deployment workflow manually. Nonempty GitHub values override `.env.production` during that deployment; absent or empty values use the server environment file and then the Compose defaults. These overrides are not written to `.env.production`, so direct server deployments continue to use that file.
+Set application runtime settings in the GitHub `production` environment under Settings → Environments → production → Environment variables. Each application has one JSON map:
 
-Provision Docker with the Compose plugin on the Oracle instance, then create `~/wordrace/.env.production` from `.env.example`. Point `NEXTJS_APP_IMAGE` and `SEARCH_AGENT_APP_IMAGE` at this repository's GHCR `main` tags. `SEARCH_ALGORITHM` defaults to `igraph`; set it to `learned` in `.env.production` to switch implementations, then deploy the search-agent service. Deploy Next.js once before the first search-agent deployment so the referenced dictionary schema exists.
+| GitHub variable | Application |
+| --- | --- |
+| `NEXTJS_RUNTIME_ENV` | `nextjs_app` |
+| `SEARCH_AGENT_RUNTIME_ENV` | `search_agent_app` |
+
+For example, the search-agent map selects learned search explicitly:
+
+```json
+{
+  "SEARCH_ALGORITHM": "learned",
+  "MAX_FILTERED_GRAPH_CACHE_SIZE": 4
+}
+```
+
+The Next.js map can contain the cookie age and search timeout:
+
+```json
+{
+  "PLAYER_COOKIE_MAX_AGE_DAYS": 400,
+  "ML_SEARCH_TIMEOUT_SECONDS": 30
+}
+```
+
+String, numeric, and boolean values are accepted; use an empty string to pass an empty environment value. Nulls, arrays, nested objects, and invalid environment variable names are rejected before the image build. Application settings are validated by the application at startup. Keep credentials in GitHub secrets or the server environment file.
+
+The workflows render these maps as `.runtime/nextjs_app.compose.json` and `.runtime/search_agent_app.compose.json`, copy the selected application's file to the server, and apply the persisted overrides through `scripts/deploy-service.sh`. Settings override the base Compose service environment, including values interpolated from `.env.production`. Dollar signs and shell-like text are passed literally. Adding a supported application setting to its JSON map requires no workflow or Compose edits. Build arguments, image selection, published ports, and other deployment infrastructure remain configured separately.
+
+After editing a map, manually run the corresponding deployment workflow. Removing a key restores the base Compose value or application default on the next deployment; an empty map removes all GitHub overrides for that application. The complete file is replaced on each deployment, so deleted keys do not linger. Individual GitHub variables such as `ML_SEARCH_TIMEOUT_SECONDS` are not read by these workflows; place them inside the appropriate map.
+
+Overrides persist on the server and are included when `scripts/deploy-service.sh` is run directly. For manual Compose commands, include the relevant override explicitly:
+
+```bash
+# Recreate the search service using the same persisted runtime settings as GitHub deployments.
+docker compose --env-file .env.production --file docker-compose.yml \
+  --file .runtime/search_agent_app.compose.json up -d --no-deps search_agent_app
+```
+
+Before the first workflow deployment has created that file, omit the second `--file`. A plain Compose command without the override uses the base file and `.env.production` instead. For configuration-only changes, `up -d` recreates a changed container; `restart` retains the container's existing environment.
+
+Provision Docker with the Compose plugin on the Oracle instance, then create `~/wordrace/.env.production` from `.env.example`. Point `NEXTJS_APP_IMAGE` and `SEARCH_AGENT_APP_IMAGE` at this repository's GHCR `main` tags. `SEARCH_ALGORITHM` defaults to `learned`. To change it, edit `.env.production` or the GitHub runtime map, then recreate the search-agent service. A persisted GitHub override takes precedence when its Compose file is included. Deploy Next.js once before the first search-agent deployment so the referenced dictionary schema exists.
 
 PostgreSQL is bound to `127.0.0.1:${DB_HOST_PORT:-5432}` on the Oracle host. To inspect production from a local database client without exposing PostgreSQL to the internet, open an SSH tunnel:
 

@@ -1,6 +1,6 @@
 # WordRace Search Agent
 
-Search services for the WordRace dictionary graph. The API can use exact igraph search or learned-cost search, selected with `SEARCH_ALGORITHM`.
+Search services for the WordRace dictionary graph. The API can use exact igraph search or learned-cost search, selected with `SEARCH_ALGORITHM` (default: `learned`).
 
 ## Running the API
 
@@ -131,7 +131,7 @@ exact evaluation:
 - `scoring.py` defines **Search Nodes**, scorer preparation, and heuristic
   implementations.
 - `search.py` performs budgeted database traversal with **Frontiers**.
-- `igraph.py` provides exact traversal over exported parquet graph data.
+- `igraph_search.py` provides exact traversal over exported parquet graph data.
 
 `SearchAlgorithm` exposes regular and collide operations. The database-backed
 implementation reads constrained dictionary links, while `IgraphSearch`
