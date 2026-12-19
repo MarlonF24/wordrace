@@ -26,15 +26,16 @@ from search_agent.search.igraph_search import (
 class AnalysisSettings(BaseModel, extra="forbid", frozen=True):
     """Bound the exploratory work performed by the network analysis notebook.
 
-    Pair samples are uniform among vertices incident to an allowed edge. They
-    exclude isolated exported vertices and do not represent human-chosen words.
+    Endpoint samples can cover all exported vertices or a fixed eligible pool
+    from a reference profile. Reuse pairs across profiles for fair comparisons.
+    Neither sampling scheme represents human-chosen words.
     Community and null-model work uses a bounded BFS-induced neighborhood,
     which is deliberately local and is not an unbiased graph sample.
     """
 
     graph_dir: Path = GRAPH_DATA_DIR
     seed: int = 42
-    sampled_pairs: PositiveInt = 8
+    sampled_pairs: PositiveInt = 16
     neighborhood_vertices: PositiveInt = 1000
     null_replicates: PositiveInt = 5
 
@@ -80,6 +81,7 @@ def load_network(
         )
         .select("source_id", "target_id")
         .unique()
+        .sort("source_id", "target_id")
         .collect()
     )
     graph = ig.Graph(n=len(nodes), edges=edges.to_numpy(), directed=True)
@@ -104,9 +106,14 @@ def network_summary(graph: ig.Graph) -> dict[str, int | float]:
         "vertices": count,
         "active_vertices": int(np.count_nonzero(degrees_in + degrees_out)),
         "moves": graph.ecount(),
+        "density": graph.density(loops=False) if count > 1 else 0.0,
+        "zero_in_degree": int(np.count_nonzero(degrees_in == 0)),
+        "zero_out_degree": int(np.count_nonzero(degrees_out == 0)),
         "isolated_vertices": int(np.count_nonzero(degrees_in + degrees_out == 0)),
         "sinks": int(np.count_nonzero((degrees_out == 0) & (degrees_in > 0))),
         "sources": int(np.count_nonzero((degrees_in == 0) & (degrees_out > 0))),
+        "largest_strong_vertices": max(strong, default=0),
+        "largest_weak_vertices": max(weak, default=0),
         "mean_in_degree": float(degrees_in.mean()) if count else 0.0,
         "max_in_degree": int(degrees_in.max(initial=0)),
         "max_out_degree": int(degrees_out.max(initial=0)),
@@ -123,24 +130,107 @@ def network_summary(graph: ig.Graph) -> dict[str, int | float]:
     }
 
 
-def sample_routes(graph: ig.Graph, pairs: int, seed: int) -> RouteSample:
-    """Measure exact normal and collide distances for seeded random endpoint pairs.
+def sample_endpoint_pairs(
+    graph: ig.Graph, pairs: int, seed: int, pool: str = "all"
+) -> np.ndarray:
+    """Choose fixed endpoint IDs to reuse under several edge constraints.
 
-    Collide searches outgoing edges from both roots; it is not a reversed
-    start-to-target route. Work is one pair at a time to bound distance-matrix
-    memory. Pairwise BFS remains expensive on large networks.
+    ``all`` samples distinct endpoints uniformly from the exported vocabulary.
+    ``eligible`` requires reference-profile starts to have outgoing moves and
+    targets to have incoming moves. This conditional sample is not uniform over
+    all words, and it does not guarantee reachability. Reference-profile IDs
+    must refer to the same words in every graph being compared.
     """
+    if pairs < 1 or pool not in {"all", "eligible"}:
+        raise ValueError("Use a positive pair count and an all/eligible pool.")
     rng = np.random.default_rng(seed)
-    active = np.flatnonzero(np.asarray(graph.degree()) > 0)
-    if len(active) < 2:
-        raise ValueError("Route sampling requires two active vertices.")
-    normal, collide = [], []
+    if pool == "all":
+        if graph.vcount() < 2:
+            raise ValueError("Route sampling requires two vertices.")
+        return np.asarray(
+            [rng.choice(graph.vcount(), size=2, replace=False) for _ in range(pairs)]
+        )
+
+    # Draw independently from fixed start/target pools, excluding equal roots.
+    starts = np.flatnonzero(np.asarray(graph.degree(mode="out")) > 0)
+    targets = np.flatnonzero(np.asarray(graph.degree(mode="in")) > 0)
+    if not len(starts) or not len(targets):
+        raise ValueError("The eligible endpoint pools must be nonempty.")
+    if len(starts) == len(targets) == 1 and starts[0] == targets[0]:
+        raise ValueError("The eligible pools contain no distinct endpoint pair.")
+    result = []
     for _ in range(pairs):
-        start, target = rng.choice(active, size=2, replace=False).tolist()
+        start, target = int(rng.choice(starts)), int(rng.choice(targets))
+        while start == target:
+            start, target = int(rng.choice(starts)), int(rng.choice(targets))
+        result.append((start, target))
+    return np.asarray(result)
+
+
+def sample_routes(graph: ig.Graph, endpoint_pairs: np.ndarray) -> RouteSample:
+    """Measure exact normal/collide distances for the supplied ordered pairs.
+
+    Reuse the same IDs across profiles of one snapshot. Unreachable pairs retain
+    infinity, including endpoints isolated by a stricter profile. Collide follows
+    outgoing moves from both roots. One pair is processed at a time to bound
+    matrix memory. Invalid, equal, or out-of-range IDs raise ValueError.
+    """
+    if (
+        endpoint_pairs.ndim != 2
+        or endpoint_pairs.shape[1] != 2
+        or not np.issubdtype(endpoint_pairs.dtype, np.integer)
+    ):
+        raise ValueError("Endpoint pairs must be an integer matrix with two columns.")
+    if (
+        np.any(endpoint_pairs < 0)
+        or np.any(endpoint_pairs >= graph.vcount())
+        or np.any(endpoint_pairs[:, 0] == endpoint_pairs[:, 1])
+    ):
+        raise ValueError("Endpoint pairs require distinct IDs within the snapshot.")
+    normal, collide = [], []
+    for start, target in endpoint_pairs.tolist():
         distances = np.asarray(graph.distances(source=[start, target], mode="out"))
         normal.append(distances[0, target])
         collide.append((distances[0] + distances[1]).min())
     return RouteSample(np.asarray(normal), np.asarray(collide))
+
+
+def core_roles(graph: ig.Graph) -> pl.DataFrame:
+    """Partition vertices by directed reachability to a largest strong component.
+
+    The core is one largest strongly connected component (first in library order
+    if tied). IN vertices can reach it, OUT vertices can be reached from it, and
+    remaining vertices lie in neither set. Remaining vertices can include weakly
+    connected tendrils as well as disconnected vertices; they are not labeled
+    disconnected solely because they cannot reach the core.
+    """
+    if not graph.vcount():
+        raise ValueError("Core roles require a nonempty graph.")
+    components = graph.connected_components(mode="strong")
+    largest = components[int(np.argmax(components.sizes()))]
+    root = largest[0]
+    reaches_core = np.zeros(graph.vcount(), dtype=bool)
+    reached_from_core = np.zeros(graph.vcount(), dtype=bool)
+    reaches_core[graph.subcomponent(root, mode="in")] = True
+    reached_from_core[graph.subcomponent(root, mode="out")] = True
+    counts = {
+        "Core: largest strong component": len(largest),
+        "IN: can reach the core": int(
+            np.count_nonzero(reaches_core & ~reached_from_core)
+        ),
+        "OUT: reachable from the core": int(
+            np.count_nonzero(reached_from_core & ~reaches_core)
+        ),
+        "Neither IN, OUT, nor core": int(
+            np.count_nonzero(~reaches_core & ~reached_from_core)
+        ),
+    }
+    return pl.DataFrame(
+        [
+            {"role": role, "vertices": count, "fraction": count / graph.vcount()}
+            for role, count in counts.items()
+        ]
+    )
 
 
 def local_neighborhood(graph: ig.Graph, root: int, vertex_limit: int) -> ig.Graph:

@@ -391,10 +391,24 @@ assortativity, sampled normal/collide distances, and high-degree words. Optional
 bounded-neighborhood experiments cover clustering, Leiden communities,
 count-matched and degree-preserving null models, and Laplacian spectra.
 
+Run the notebook from any project directory. The search implementation is named
+`igraph_search.py` so it cannot shadow the installed `igraph` package when the
+kernel starts in `search/`. Restart an existing kernel after updating from a
+version containing the conflicting module name. The first cell prints the
+interpreter and library paths to make environment problems visible immediately.
+
 Parallel lexical relations are collapsed after filtering, and self-links are
-removed. Every exported vertex remains in component denominators. Route samples
-exclude isolates and identical endpoints, so they do not represent all exported
-pairs or human-chosen words. Undirected local projections and BFS neighborhood
+removed. Every exported vertex remains in component denominators. The notebook
+also partitions vertices into the largest strong component, vertices that can
+reach it, vertices reachable from it, and vertices in neither group. The last
+group can include weakly connected tendrils as well as disconnected vertices.
+
+Route comparisons reuse the same distinct endpoint pairs across profiles.
+Uniform sampling includes every exported vertex. Eligible sampling conditions
+on starts with outgoing moves and targets with incoming moves in a reference
+profile; it does not guarantee reachability. Neither sample represents human
+word choices. Loading, structure measurement, and route sampling have separate
+timings. Undirected local projections and BFS neighborhood
 samples are explicitly labeled; neither describes global directed reachability.
 Expensive community, null-model, and spectral experiments are opt-in. The saved
 graph vocabulary and links can differ from live game displayability checks.
