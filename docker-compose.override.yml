@@ -1,3 +1,5 @@
+# Automatically merged by local `docker compose` commands: build app images from
+# source and publish their ports. Production selects docker-compose.yml explicitly.
 services:
   nextjs_migrate:
     build:

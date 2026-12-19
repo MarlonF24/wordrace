@@ -37,6 +37,14 @@ class ObjectiveSettings(BaseModel, extra="forbid", frozen=True):
         balance_reachability: Upweight reachable rows when they are the minority
             within a batch. Uses max(unreachable_count / reachable_count, 1); it
             does not downweight reachable rows when they are the majority.
+        regression_weight: Multiplier of reachable-distance regression. Category
+            experiments can reduce this while retaining calibration in move units.
+        distance_classification_weight: Multiplier of cross entropy over predicted
+            distance categories; requires a model that produces distance_logits.
+        ranking_weight: Multiplier of the auxiliary legal-move comparison loss.
+            Zero disables partner predictions and the additional training inputs.
+        ranking_margin: Desired prediction gap in moves between comparisons whose
+            exact distances differ. Ties and unreachable comparisons are excluded.
     """
 
     regression: Literal["smooth_l1", "mse"] = "smooth_l1"
@@ -44,6 +52,10 @@ class ObjectiveSettings(BaseModel, extra="forbid", frozen=True):
     max_distance_weight: Annotated[float, Field(ge=1)] = 4.0
     reachability_weight: NonNegativeFloat = 0.5
     balance_reachability: bool = True
+    regression_weight: NonNegativeFloat = 1.0
+    distance_classification_weight: NonNegativeFloat = 0.0
+    ranking_weight: NonNegativeFloat = 0.0
+    ranking_margin: NonNegativeFloat = 1.0
 
 
 def distance_weights(labels: Tensor, settings: ObjectiveSettings) -> Tensor:
@@ -134,7 +146,42 @@ class DistanceObjective(nn.Module):
         classification = nn.functional.binary_cross_entropy_with_logits(
             prediction.reachable_logit, reachable.float(), pos_weight=positive_weight
         )
-        return regression + self.settings.reachability_weight * classification
+        # Train the distribution only on reachable labels; the last category pools overflow.
+        categorical = prediction.cost.sum() * 0
+        if self.settings.distance_classification_weight:
+            if prediction.distance_logits is None:
+                raise ValueError("Distance classification requires category logits.")
+            targets = labels.clamp(0, prediction.distance_logits.shape[-1] - 1).long()
+            errors = nn.functional.cross_entropy(
+                prediction.distance_logits, targets, reduction="none"
+            )
+            categorical = (errors * weights).sum() / weights.sum().clamp_min(1)
+        return (
+            self.settings.regression_weight * regression
+            + self.settings.reachability_weight * classification
+            + self.settings.distance_classification_weight * categorical
+        )
+
+
+def legal_move_ranking_loss(
+    cost: Tensor,
+    labels: Tensor,
+    partner_cost: Tensor,
+    partner_labels: Tensor,
+    margin: float,
+) -> Tensor:
+    """Penalize reversed ordering between two legal next words from one parent.
+
+    Both rows must share the parent, goal and game rules; generation records that
+    relationship. Only reachable comparisons with unequal distances contribute.
+    A gap of at least margin moves has zero loss. Regression still calibrates
+    costs across different goals and search-frontier branches.
+    """
+    # Ties carry no preferred ordering; unreachable labels are not numeric distances.
+    valid = (labels >= 0) & (partner_labels >= 0) & (labels != partner_labels)
+    direction = (labels - partner_labels).sign()
+    errors = nn.functional.relu(margin - direction * (cost - partner_cost))
+    return (errors * valid).sum() / valid.sum().clamp_min(1)
 
 
 class DistanceMacroMAE(Metric):

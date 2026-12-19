@@ -37,7 +37,7 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
 from torch import Tensor, nn
-from torch.utils.data import DataLoader, Subset, TensorDataset
+from torch.utils.data import DataLoader, Dataset, Subset, TensorDataset
 from torchmetrics import MeanMetric, MetricCollection, SumMetric
 from torchmetrics.classification import BinaryPrecision, BinaryRecall, BinarySpecificity
 from torchmetrics.regression import MeanAbsoluteError, MeanSquaredError, R2Score
@@ -61,10 +61,11 @@ from search_agent.search.deep_learn.objectives import (
     DistanceObjective,
     ObjectiveSettings,
     distance_weights,
+    legal_move_ranking_loss,
 )
 
 VALIDATION_COST_MAE = "val/reachable_cost_mae"
-type TensorBatch = tuple[Tensor, Tensor]
+type TensorBatch = tuple[Tensor, ...]
 
 
 class DataSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=False):
@@ -85,6 +86,9 @@ class DataSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=False):
             training rows. Keep this fixed when comparing different model seeds.
         structural_path: Optional file with additional graph features in the same
             row order as `path`. Its dataset hash must match; None adds no columns.
+        examples_path: Optional profile_data.ExampleMetadata file with explicit
+            endpoint IDs and legal-move comparisons. With this file, endpoint
+            partitions use word IDs instead of inferring identities from vectors.
         split_by: "target" holds out target embeddings; "source" holds out source
             embeddings; "configuration" holds out whole combinations of rule flags
             (on/off masks for base-form mode, dictionary fields, and POS tags);
@@ -107,6 +111,7 @@ class DataSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=False):
     embeddings_revision: Annotated[str, Field(min_length=1)] = "unrecorded"
     split_seed: Annotated[int, Field(ge=0, lt=2**32)] = 42
     structural_path: Path | None = None
+    examples_path: Path | None = None
     split_by: Literal["target", "source", "configuration", "row"] = "target"
     validation_fraction: Annotated[float, Field(gt=0, lt=1)] = 0.1
     test_fraction: Annotated[float, Field(gt=0, lt=1)] = 0.1
@@ -138,6 +143,8 @@ class ExperimentIdentity(BaseModel, extra="forbid", frozen=True):
             An empty tuple means there are no appended columns.
         feature_count: Number of columns supplied to the model before its optional
             feature removal. Includes the base columns and appended graph columns.
+        examples_sha256: Content hash of the explicit endpoint/comparison metadata,
+            or None for historical datasets that contain only language vectors.
     """
 
     dataset_sha256: str
@@ -145,6 +152,7 @@ class ExperimentIdentity(BaseModel, extra="forbid", frozen=True):
     structural_sha256: str | None = None
     structural_schema: tuple[str, ...] = ()
     feature_count: int = COST_FEATURE_COUNT
+    examples_sha256: str | None = None
 
 
 class GenerationSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=False):
@@ -276,7 +284,10 @@ class ExperimentSettings(BaseSettings):
 
 
 def split_indices(
-    features: Tensor, settings: DataSettings, seed: int
+    features: Tensor,
+    settings: DataSettings,
+    seed: int,
+    endpoint_ids: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Assign complete groups to training, validation, and test partitions.
 
@@ -286,6 +297,9 @@ def split_indices(
         settings: Grouping method and validation/test fractions. The file path and
             batch-loading options are not used by this function.
         seed: Seed for shuffling distinct groups before assigning partitions.
+        endpoint_ids: Optional (rows, 2) source/target word IDs. When supplied,
+            endpoint splits use these IDs, preserving distinct words even when
+            their language vectors are identical.
 
     Returns:
         Three one-dimensional CPU tensors of original row indices, ordered as
@@ -302,7 +316,20 @@ def split_indices(
         "source": COST_FEATURE_SLICES["current_embedding"],
         "configuration": GRAPH_SETTING_COLUMNS,
     }
-    if settings.split_by == "row":
+    if endpoint_ids is not None and settings.split_by in {"source", "target"}:
+        if (
+            endpoint_ids.shape != (len(features), 2)
+            or endpoint_ids.dtype != torch.int64
+            or (endpoint_ids < 0).any()
+        ):
+            raise ValueError(
+                "Endpoint identities must be nonnegative int64 source/target IDs."
+            )
+        _, groups = np.unique(
+            endpoint_ids[:, int(settings.split_by == "target")].numpy(),
+            return_inverse=True,
+        )
+    elif settings.split_by == "row":
         groups = np.arange(len(features))
     else:
         _, groups = np.unique(
@@ -330,6 +357,31 @@ def split_indices(
     return training, validation, test
 
 
+class RankingExamples(Dataset[tuple[Tensor, ...]]):
+    """Gather a training row and its legal-move comparison without duplicating storage.
+
+    Attributes:
+        dataset: Shared feature/label tensors from CostDataModule.
+        indices: Original row IDs belonging to the training partition.
+        partners: Original comparison row ID for every dataset row. Partners outside
+            training must have been replaced with the row's own ID by the data module.
+    """
+
+    def __init__(
+        self, dataset: TensorDataset, indices: Tensor, partners: Tensor
+    ) -> None:
+        """Retain shared storage and the already validated training comparison IDs."""
+        self.dataset, self.indices, self.partners = dataset, indices, partners
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, index: int) -> tuple[Tensor, ...]:
+        """Return features/label followed by the partner's features/label."""
+        row = int(self.indices[index])
+        return (*self.dataset[row], *self.dataset[int(self.partners[row])])
+
+
 class CostDataModule(LightningDataModule):
     """Load one dataset and provide the same partitions throughout a run.
 
@@ -348,17 +400,24 @@ class CostDataModule(LightningDataModule):
         partitions: Training, validation, and test subsets, or None before setup.
         indices: Their original dataset row indices, in the same order, or None
             before setup. These are also saved for later diagnostic comparisons.
+        ranking: Whether training loaders must include legal-move comparison rows.
+        ranking_partners: Validated comparison IDs restricted to the training
+            partition, or None when ranking is disabled.
     """
 
-    def __init__(self, settings: DataSettings) -> None:
+    def __init__(self, settings: DataSettings, ranking: bool = False) -> None:
         """Store loading options and initialize reproducible row shuffling.
 
         Args:
             settings: Defines the input files, grouping seed, and loader behavior.
                 Tensors are read later by `setup`, not during construction.
+            ranking: Include partner examples during training. Requires explicit
+                endpoint/comparison metadata; evaluation loaders remain ordinary pairs.
         """
         super().__init__()
         self.settings, self.seed = settings, settings.split_seed
+        self.ranking = ranking
+        self.ranking_partners: Tensor | None = None
         self.shuffle_generator = torch.Generator().manual_seed(self.seed)
         self.dataset: TensorDataset | None = None
         self.structural_schema: tuple[str, ...] = ()
@@ -405,7 +464,17 @@ class CostDataModule(LightningDataModule):
                 "Labels must be nonnegative distances or the unreachable sentinel."
             )
         # Choose partitions from base features before any graph columns are appended.
-        self.indices = split_indices(dataset.features, self.settings, self.seed)
+        metadata = None
+        if self.settings.examples_path is not None:
+            metadata = torch.load(self.settings.examples_path, weights_only=True)
+            if metadata["dataset_sha256"] != sha256_file(self.settings.path):
+                raise ValueError("Example identities belong to a different dataset.")
+        self.indices = split_indices(
+            dataset.features,
+            self.settings,
+            self.seed,
+            metadata["node_pairs"] if metadata is not None else None,
+        )
         features, labels = dataset.features, dataset.labels
         # Attach graph data only after verifying that it belongs to these exact dataset
         # rows.
@@ -429,6 +498,43 @@ class CostDataModule(LightningDataModule):
             Subset(self.dataset, indices.tolist()) for indices in self.indices
         )
         self.partitions = training, validation, test
+        # A training comparison must share the goal/rules and cannot expose a held-out row.
+        if self.ranking:
+            if metadata is None:
+                raise ValueError("Ranking requires explicit example metadata.")
+            partners = metadata["ranking_partner"]
+            if (
+                partners.shape != labels.shape
+                or partners.dtype != torch.int64
+                or (partners < 0).any()
+                or (partners >= len(labels)).any()
+            ):
+                raise ValueError("Ranking partner indices are invalid.")
+            if not torch.equal(
+                metadata["node_pairs"][:, 1], metadata["node_pairs"][partners, 1]
+            ) or not torch.equal(
+                dataset.features[:, GRAPH_SETTING_COLUMNS],
+                dataset.features[partners, GRAPH_SETTING_COLUMNS],
+            ):
+                raise ValueError(
+                    "Ranking partners must share the same target and game rules."
+                )
+            parents = metadata["ranking_parent"]
+            paired = partners != torch.arange(len(labels))
+            if (
+                parents.shape != labels.shape
+                or parents.dtype != torch.int64
+                or (parents[paired] < 0).any()
+                or not torch.equal(parents, parents[partners])
+            ):
+                raise ValueError(
+                    "Ranking comparisons must name the same parent vertex."
+                )
+            is_training = torch.zeros(len(labels), dtype=torch.bool)
+            is_training[self.indices[0]] = True
+            self.ranking_partners = torch.where(
+                is_training[partners], partners, torch.arange(len(labels))
+            )
         # Checkpoint selection requires at least one reachable validation example.
         if not (labels[self.indices[1]] >= 0).any():
             raise ValueError("Validation requires reachable rows for model selection.")
@@ -457,8 +563,16 @@ class CostDataModule(LightningDataModule):
         """
         if self.partitions is None:
             raise RuntimeError("Call setup before requesting a data loader.")
+        # Gather partners only for the auxiliary training task, leaving evaluation unchanged.
+        selected: Dataset[tuple[Tensor, ...]] = self.partitions[partition]
+        if partition == 0 and self.ranking_partners is not None:
+            if self.dataset is None or self.indices is None:
+                raise RuntimeError("Ranking storage is not initialized.")
+            selected = RankingExamples(
+                self.dataset, self.indices[0], self.ranking_partners
+            )
         return DataLoader(
-            self.partitions[partition],
+            selected,
             batch_size=self.settings.batch_size,
             shuffle=shuffle,
             num_workers=self.settings.workers,
@@ -686,8 +800,31 @@ class CostTask(LightningModule):
         Raises:
             FloatingPointError: The loss is NaN or infinite.
         """
-        features, labels = batch
-        loss = self.loss(self(features), labels)
+        features, labels = batch[:2]
+        prediction = self(features)
+        loss = self.loss(prediction, labels)
+        # Compare actual neighbouring states without replacing globally calibrated distances.
+        if self.objective_settings.ranking_weight:
+            if len(batch) != 4:
+                raise ValueError(
+                    "Ranking training requires partner features and labels."
+                )
+            partner = self(batch[2])
+            ranking = legal_move_ranking_loss(
+                prediction.cost,
+                labels,
+                partner.cost,
+                batch[3],
+                self.objective_settings.ranking_margin,
+            )
+            loss = loss + self.objective_settings.ranking_weight * ranking
+            self.log(
+                "train/ranking_loss",
+                ranking,
+                batch_size=len(labels),
+                on_epoch=True,
+                on_step=False,
+            )
         if not torch.isfinite(loss):
             raise FloatingPointError("The training loss is not finite.")
         self.log(
@@ -777,7 +914,13 @@ class CostTask(LightningModule):
         # Relocated files and evaluation loader choices may differ when content and
         # groups match.
         execution_fields = {
-            "data": {"path", "structural_path", "workers", "batch_size"}
+            "data": {
+                "path",
+                "structural_path",
+                "examples_path",
+                "workers",
+                "batch_size",
+            }
         }
         if identity.model_dump(exclude=execution_fields) != self.identity.model_dump(
             exclude=execution_fields
@@ -853,6 +996,13 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
     """
     # Seed model/training randomness; dataset partition randomness has its own setting.
     seed_everything(settings.training.seed, workers=True)
+    # Category supervision and model outputs must describe the same training task.
+    if bool(settings.model.distance_categories) != bool(
+        settings.objective.distance_classification_weight
+    ):
+        raise ValueError(
+            "Distance categories and their classification objective must be enabled together."
+        )
     if settings.mode == "generate":
         if settings.data.path.exists():
             raise FileExistsError(settings.data.path)
@@ -879,7 +1029,7 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
         )
 
     # Content hashes and settings identify the exact data and evaluation partition.
-    data = CostDataModule(settings.data)
+    data = CostDataModule(settings.data, ranking=settings.objective.ranking_weight > 0)
     data.setup()
     identity = ExperimentIdentity(
         dataset_sha256=sha256_file(settings.data.path),
@@ -889,6 +1039,9 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
         else None,
         structural_schema=data.structural_schema,
         feature_count=COST_FEATURE_COUNT + len(data.structural_schema),
+        examples_sha256=sha256_file(settings.data.examples_path)
+        if settings.data.examples_path
+        else None,
     )
     # Require the architecture's appended input width to match the verified graph
     # schema.
@@ -938,6 +1091,7 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
         callbacks=callbacks,
         logger=CSVLogger(settings.output_dir, name="metrics"),
         log_every_n_steps=50,
+        enable_progress_bar=False,
     )
     # Explicit evaluation loads a checkpoint without entering the weight-update loop.
     if settings.mode == "validate":

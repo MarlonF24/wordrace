@@ -76,10 +76,14 @@ class CostPrediction(NamedTuple):
             gives the estimated probability of reachability; logit >= 0 corresponds
             to probability >= 0.5. Training uses logits directly for numerical
             stability.
+        distance_logits: Optional scores for distance categories 0 through the final
+            overflow category. Experimental category models use these for training;
+            ordinary regression and serving models leave this as None.
     """
 
     cost: CostLabelBatch
     reachable_logit: CostLabelBatch
+    distance_logits: t.Tensor | None = None
 
 
 class CostPredictor(Protocol):

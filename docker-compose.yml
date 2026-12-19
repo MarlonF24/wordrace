@@ -1,5 +1,9 @@
+# Production services; docker-compose.override.yml adds local builds and app ports.
+# Values come from the selected env file. GitHub runtime overrides are described
+# in README.md; their additional Compose files override service environment values.
 name: wordrace
 
+# Containers connect to PostgreSQL through its Compose service name and internal port.
 x-database-environment: &database-environment
   DB_HOST: db
   DB_PORT: 5432

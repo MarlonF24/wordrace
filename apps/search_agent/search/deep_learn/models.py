@@ -27,6 +27,10 @@ from search_agent.search.deep_learn.cost_model import (
     CostApproximation,
     CostPrediction,
 )
+from search_agent.search.deep_learn.graph_features import (
+    endpoint_feature_columns,
+    landmarks_from_width,
+)
 
 
 class ModelSettings(BaseModel, extra="forbid", frozen=True):
@@ -57,6 +61,16 @@ class ModelSettings(BaseModel, extra="forbid", frozen=True):
         dropout: Fraction in [0, 1) of hidden values randomly set to zero during
             residual or attention training. Zero disables this regularization.
             Prediction keeps all values. Baseline and pair_mlp do not use this setting.
+        endpoint_context: Include each word's own graph measurements in its token,
+            rather than placing all graph measurements in the shared context token.
+            Requires pair architecture and the GraphFeatureIndex column layout.
+        shared_word_projection: Use the same input projection for source and target.
+            False learns separate projections, allowing different representations
+            for where a route begins and where it must end. Pair architectures only.
+        distance_categories: Optional number of distance categories. Categories
+            represent 0 through this number minus one; the last pools larger labels.
+            The distance estimate is their probability-weighted mean. Unsupported
+            by the serving baseline architecture, which always uses regression.
 
     Example:
         `ModelSettings(architecture="residual", structural_width=78)` accepts the
@@ -74,6 +88,9 @@ class ModelSettings(BaseModel, extra="forbid", frozen=True):
     blocks: PositiveInt = 2
     heads: PositiveInt = 4
     dropout: Annotated[float, Field(ge=0, lt=1)] = 0.1
+    endpoint_context: bool = False
+    shared_word_projection: bool = True
+    distance_categories: Annotated[int, Field(ge=2)] | None = None
 
     @model_validator(mode="after")
     def require_attention_dimensions(self) -> Self:
@@ -84,6 +101,13 @@ class ModelSettings(BaseModel, extra="forbid", frozen=True):
         # Pair networks need endpoint tokens, so removing language inputs is invalid.
         if self.drop_language and self.architecture in {"pair_mlp", "pair_attention"}:
             raise ValueError("Pair architectures require the language embeddings.")
+        # Endpoint tokens need the canonical local/landmark columns, not arbitrary extras.
+        if self.endpoint_context:
+            if self.architecture not in {"pair_mlp", "pair_attention"}:
+                raise ValueError("Endpoint context requires a pair architecture.")
+            landmarks_from_width(self.structural_width)
+        if self.distance_categories and self.architecture == "baseline":
+            raise ValueError("Distance categories require an experimental trunk.")
         return self
 
 
@@ -141,10 +165,13 @@ class ExperimentModel(nn.Module):
             Stored on the model's device, but reconstructed rather than exported.
         input_width: Number of retained input columns.
         baseline: `CostApproximation` used only by the baseline architecture.
-        context_columns: Retained columns after the two endpoint embeddings, used
-            only by pair networks. Includes pair geometry, rule masks, and graph data.
-        word_projection: Shared linear map that reduces either endpoint embedding
-            to `ModelSettings.token_width` values, for pair networks.
+        context_columns: Pair interactions, rule masks and graph measurements not
+            assigned to endpoint tokens, used only by pair networks.
+        source_columns: Source embedding and optional source graph-property columns.
+        target_columns: Target embedding and optional target graph-property columns.
+        word_projection: Linear map from source inputs to token_width values. Also
+            processes target inputs when shared_word_projection is enabled.
+        target_projection: Separate target map, or None when using word_projection.
         context_projection: Linear map that reduces all context columns to one token.
         roles: Three learned vectors identifying source, target, and context roles,
             so shared endpoint projection does not erase the direction of the pair.
@@ -159,6 +186,8 @@ class ExperimentModel(nn.Module):
 
     columns: Tensor
     context_columns: Tensor
+    source_columns: Tensor
+    target_columns: Tensor
 
     def __init__(self, settings: ModelSettings) -> None:
         """Construct the selected network without loading trained weights.
@@ -193,13 +222,38 @@ class ExperimentModel(nn.Module):
 
         # Both pair architectures use the same three projections and role vectors.
         if settings.architecture in {"pair_mlp", "pair_attention"}:
+            # Place graph properties beside their owning word when this trial requests it.
+            source_columns = list(range(EMBEDDING_DIMENSION))
+            target_columns = list(range(EMBEDDING_DIMENSION, 2 * EMBEDDING_DIMENSION))
+            if settings.endpoint_context:
+                source_graph, target_graph = endpoint_feature_columns(
+                    settings.structural_width
+                )
+                source_columns += [
+                    COST_FEATURE_COUNT + column for column in source_graph
+                ]
+                target_columns += [
+                    COST_FEATURE_COUNT + column for column in target_graph
+                ]
+            self.register_buffer(
+                "source_columns", torch.tensor(source_columns), persistent=False
+            )
+            self.register_buffer(
+                "target_columns", torch.tensor(target_columns), persistent=False
+            )
+            endpoint_columns = set(source_columns + target_columns)
             context_columns = [
-                index for index in columns if index >= 2 * EMBEDDING_DIMENSION
+                index for index in columns if index not in endpoint_columns
             ]
             self.register_buffer(
                 "context_columns", torch.tensor(context_columns), persistent=False
             )
-            self.word_projection = nn.Linear(EMBEDDING_DIMENSION, settings.token_width)
+            self.word_projection = nn.Linear(len(source_columns), settings.token_width)
+            self.target_projection = (
+                None
+                if settings.shared_word_projection
+                else nn.Linear(len(target_columns), settings.token_width)
+            )
             self.context_projection = nn.Linear(
                 len(context_columns), settings.token_width
             )
@@ -237,7 +291,9 @@ class ExperimentModel(nn.Module):
             )
         # Separate outputs learn move count and reachability from the same hidden
         # values.
-        self.distance_head = nn.Linear(settings.width, 1)
+        self.distance_head = nn.Linear(
+            settings.width, settings.distance_categories or 1
+        )
         self.reachability_head = nn.Linear(settings.width, 1)
 
     def forward(self, features: Tensor) -> CostPrediction:
@@ -265,12 +321,12 @@ class ExperimentModel(nn.Module):
             tokens = (
                 torch.stack(
                     (
-                        self.word_projection(
-                            features[:, COST_FEATURE_SLICES["current_embedding"]]
-                        ),
-                        self.word_projection(
-                            features[:, COST_FEATURE_SLICES["target_embedding"]]
-                        ),
+                        self.word_projection(features[:, self.source_columns]),
+                        (
+                            self.target_projection
+                            if self.target_projection is not None
+                            else self.word_projection
+                        )(features[:, self.target_columns]),
                         self.context_projection(features[:, self.context_columns]),
                     ),
                     dim=1,
@@ -283,10 +339,18 @@ class ExperimentModel(nn.Module):
             state = self.trunk(tokens)
         else:
             state = self.trunk(features[:, self.columns])
-        return CostPrediction(
-            self.distance_head(state).squeeze(-1),
-            self.reachability_head(state).squeeze(-1),
+        # Category probabilities preserve uncertainty; ordinary models emit a scalar.
+        distance = self.distance_head(state)
+        logits = distance if self.settings.distance_categories else None
+        cost = (
+            (
+                distance.softmax(dim=-1)
+                * torch.arange(distance.shape[-1], device=distance.device)
+            ).sum(dim=-1)
+            if logits is not None
+            else distance.squeeze(-1)
         )
+        return CostPrediction(cost, self.reachability_head(state).squeeze(-1), logits)
 
 
 def export_model(model: ExperimentModel, path: Path) -> None:

@@ -1,7 +1,9 @@
+# Use the deployment contact email for automatic HTTPS certificate management.
 {
     email {$CADDY_EMAIL}
 }
 
+# Forward public requests, including rendered error pages, to the web application.
 {$DOMAIN} {
     reverse_proxy nextjs_app:3000
 

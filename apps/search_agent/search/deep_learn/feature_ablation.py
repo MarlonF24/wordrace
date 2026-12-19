@@ -42,7 +42,7 @@ class PredictionHeads(nn.Module):
             Tensor (examples, 2): distance first, reachability logit second.
         """
         prediction = self.model(features)
-        return torch.stack(prediction, dim=1)
+        return torch.stack((prediction.cost, prediction.reachable_logit), dim=1)
 
 
 def feature_attributions(

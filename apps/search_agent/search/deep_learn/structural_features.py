@@ -30,6 +30,10 @@ from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
 from search_agent.db import EMBEDDING_DIMENSION
 from search_agent.search.contracts import EdgeConstraints
 from search_agent.search.deep_learn.cost_model import COST_FEATURE_SLICES
+from search_agent.search.deep_learn.graph_features import (
+    LOCAL_PAIR_WIDTH,
+    GraphFeatureIndex,
+)
 from search_agent.search.deep_learn.training import sha256_file
 from search_agent.search.igraph_search import (
     GRAPH_DATA_DIR,
@@ -248,101 +252,17 @@ def pair_structural_features(
     s in 2 moves and t in 5, s needs at least 3 moves to reach t. Numeric component
     IDs are compared only for equality; their numerical difference has no meaning.
     """
-    # Describe each vertex by its incoming/outgoing moves and mutually reachable region.
-    incoming, outgoing = (
-        np.asarray(graph.degree(mode="in")),
-        np.asarray(graph.degree(mode="out")),
+    # Build once for this preparation batch, using the established random landmarks.
+    index = GraphFeatureIndex.build(graph, landmark_count, seed, "random")
+    features = index.pairs(node_pairs)
+    schema = index.schema()
+    return (
+        features[:, :LOCAL_PAIR_WIDTH],
+        features[:, LOCAL_PAIR_WIDTH:],
+        schema[:LOCAL_PAIR_WIDTH],
+        schema[LOCAL_PAIR_WIDTH:],
+        index.landmarks.tolist(),
     )
-    components = graph.connected_components(mode="strong")
-    membership = np.asarray(components.membership)
-    sizes = np.asarray(components.sizes())
-    node_local = np.column_stack(
-        (
-            np.log1p(incoming),
-            np.log1p(outgoing),
-            np.log1p(sizes[membership]),
-            outgoing == 0,
-            incoming == 0,
-        )
-    ).astype(np.float32)
-    local_names = [
-        f"{side}_{name}"
-        for side in ("source", "target")
-        for name in (
-            "log_in_degree",
-            "log_out_degree",
-            "log_scc_size",
-            "no_successors",
-            "no_predecessors",
-            "missing_identity",
-        )
-    ] + ["same_strong_component"]
-    # Gather source then target values, replacing unknown IDs with
-    # zero-plus-missing-flag.
-    local_blocks = []
-    for side in range(2):
-        missing = node_pairs[:, side] < 0
-        block = node_local[node_pairs[:, side].clip(0)].copy()
-        block[missing] = 0
-        local_blocks.append(np.column_stack((block, missing)))
-    # Compare component membership only when both endpoint identities are known.
-    same_component = (
-        membership[node_pairs[:, 0].clip(0)] == membership[node_pairs[:, 1].clip(0)]
-    ) & (node_pairs >= 0).all(axis=1)
-    local = np.column_stack((*local_blocks, same_component)).astype(np.float32)
-
-    # Seeded landmarks are selected from the largest mutually reachable region.
-    core = components[int(np.argmax(sizes))]
-    landmarks = (
-        np.random.default_rng(seed)
-        .choice(core, size=landmark_count, replace=False)
-        .tolist()
-    )
-    # Compute landmark-to-word distances and word-to-landmark distances separately.
-    forward = np.asarray(
-        graph.distances(source=landmarks, mode="out"), dtype=np.float32
-    ).T
-    reverse = np.asarray(
-        graph.distances(source=landmarks, mode="in"), dtype=np.float32
-    ).T
-    geometry = np.column_stack((forward, reverse))
-    # Use reachability flags to distinguish an absent route from a genuine zero
-    # distance.
-    finite = np.isfinite(geometry)
-    transformed = np.column_stack(
-        (np.log1p(np.where(finite, geometry, 0)), finite)
-    ).astype(np.float32)
-    # Place each endpoint's reference distances in the original example order.
-    landmark_blocks = []
-    for side in range(2):
-        block = transformed[node_pairs[:, side].clip(0)].copy()
-        block[node_pairs[:, side] < 0] = 0
-        landmark_blocks.append(block)
-    source_geometry, target_geometry = (
-        geometry[node_pairs[:, side].clip(0)] for side in range(2)
-    )
-    # Subtract only finite distances for known identities; infinity minus infinity is
-    # invalid.
-    valid = (
-        np.isfinite(source_geometry)
-        & np.isfinite(target_geometry)
-        & np.all(node_pairs >= 0, axis=1, keepdims=True)
-    )
-    differences = np.zeros_like(source_geometry)
-    np.subtract(target_geometry, source_geometry, out=differences, where=valid)
-    # Reverse the sign for word-to-landmark distances to obtain the directed bound.
-    differences[:, landmark_count:] *= -1
-    bound = np.log1p(differences.max(axis=1).clip(0))
-    # Name columns in exactly the order used to build the numeric blocks.
-    landmark_names = [
-        f"{side}_{direction}_{index}_{kind}"
-        for side in ("source", "target")
-        for kind in ("log_distance", "reachable")
-        for direction in ("from_landmark", "to_landmark")
-        for index in range(landmark_count)
-    ] + ["log_landmark_lower_bound"]
-    geometry_features = np.column_stack((*landmark_blocks, bound)).astype(np.float32)
-    return local, geometry_features, local_names, landmark_names, landmarks
 
 
 def prepare(settings: PreparationSettings) -> None:
