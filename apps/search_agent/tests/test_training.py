@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from search_agent.search.deep_learn.cost_apprx import MapCostDataset
 from search_agent.search.deep_learn.cost_model import (
     COST_FEATURE_COUNT,
+    COST_FEATURE_SLICES,
     TARGET_EMBEDDING_COLUMNS,
     CostApproximation,
     CostPrediction,
@@ -33,9 +34,11 @@ def test_group_splits_are_disjoint_complete_and_reproducible() -> None:
     features = torch.zeros(60, COST_FEATURE_COUNT)
     groups = torch.arange(20).repeat_interleave(3).float()
     features[:, TARGET_EMBEDDING_COLUMNS] = groups[:, None]
+    features[:, COST_FEATURE_SLICES["current_embedding"]] = groups[:, None]
     features[:, GRAPH_SETTING_COLUMNS] = groups[:, None]
     for split_by, columns in (
         ("target", TARGET_EMBEDDING_COLUMNS),
+        ("source", COST_FEATURE_SLICES["current_embedding"]),
         ("configuration", GRAPH_SETTING_COLUMNS),
     ):
         settings = DataSettings.model_validate({"split_by": split_by})
@@ -106,6 +109,7 @@ def test_training_export_evaluation_and_epoch_boundary_resume(tmp_path: Path) ->
     settings = ExperimentSettings(
         data=DataSettings(path=dataset_path, batch_size=20),
         training=TrainingSettings(epochs=1, accelerator="cpu"),
+        test_after_fit=True,
         output_dir=tmp_path / "run",
     )
     results = run(settings)
@@ -116,9 +120,11 @@ def test_training_export_evaluation_and_epoch_boundary_resume(tmp_path: Path) ->
     state = torch.load(checkpoint, weights_only=False)
     assert state["optimizer_states"] and state["lr_schedulers"]
 
-    # Exported weights load through the production interface, with no Lightning wrapper.
-    exported = CostApproximation.load_model(
-        settings.output_dir / "candidate_CostApproximation.pt", torch.device("cpu")
+    # Experiment bundles load without a Lightning wrapper.
+    from search_agent.search.deep_learn.models import load_model
+
+    exported = load_model(
+        settings.output_dir / "candidate_model.pt", torch.device("cpu")
     )
     assert not exported.training
     assert exported(features[:2]).cost.shape == (2,)
@@ -138,12 +144,34 @@ def test_training_export_evaluation_and_epoch_boundary_resume(tmp_path: Path) ->
     resumed = run(settings.model_copy(update={"checkpoint": checkpoint}))
     assert np.isfinite(resumed[0]["test/reachable_cost_mae"])
 
+    # Copied-run diagnostics use the saved validation indices and never test rows.
+    import polars as pl
+
+    from search_agent.search.deep_learn.evaluation import (
+        EvaluationSettings,
+        compare_validation,
+    )
+
+    analysis_dir = tmp_path / "analysis"
+    compare_validation(
+        EvaluationSettings(
+            baseline_dir=settings.output_dir,
+            candidate_dir=settings.output_dir,
+            dataset=dataset_path,
+            output_dir=analysis_dir,
+        )
+    )
+    predictions = pl.read_parquet(analysis_dir / "validation_predictions.parquet")
+    saved_indices = torch.load(
+        settings.output_dir / "split_indices.pt", weights_only=True
+    )
+    assert predictions["row_id"].to_list() == saved_indices[1].tolist()
+    assert predictions["baseline"].to_list() == predictions["candidate"].to_list()
+
     # Dataset identity is checked before accepting checkpoint state.
     task = CostTask(
         settings.training,
-        ExperimentIdentity(
-            dataset_sha256="different", split_seed=42, data=settings.data
-        ),
+        ExperimentIdentity(dataset_sha256="different", data=settings.data),
     )
     with pytest.raises(ValueError, match="differs"):
         task.on_load_checkpoint(state)

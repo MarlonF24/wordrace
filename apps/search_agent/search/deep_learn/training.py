@@ -1,4 +1,4 @@
-"""Generate labeled data and train or evaluate the directed-distance baseline.
+"""Generate labeled data and train or evaluate directed-distance experiments.
 
 Run as a module with --help. Pydantic validates CLI/environment settings;
 Lightning manages training, device placement, logging, and resumable checkpoints.
@@ -30,7 +30,7 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
 from torch import Tensor, nn
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader, Subset, TensorDataset
 from torchmetrics import MeanMetric, MetricCollection, SumMetric
 from torchmetrics.classification import BinaryPrecision, BinaryRecall, BinarySpecificity
 from torchmetrics.regression import MeanAbsoluteError, MeanSquaredError, R2Score
@@ -38,11 +38,22 @@ from torchmetrics.regression import MeanAbsoluteError, MeanSquaredError, R2Score
 from search_agent.search.deep_learn.cost_apprx import MapCostDataset, SamplingStrategy
 from search_agent.search.deep_learn.cost_model import (
     COST_FEATURE_COUNT,
+    COST_FEATURE_SLICES,
     GRAPH_SETTING_COLUMNS,
     TARGET_EMBEDDING_COLUMNS,
-    CostApproximation,
-    CostApproximationLoss,
     CostPrediction,
+)
+from search_agent.search.deep_learn.models import (
+    ExperimentModel,
+    ModelSettings,
+    export_model,
+)
+from search_agent.search.deep_learn.objectives import (
+    DISTANCE_BIN_MAX,
+    DistanceMacroMAE,
+    DistanceObjective,
+    ObjectiveSettings,
+    distance_weights,
 )
 
 VALIDATION_COST_MAE = "val/reachable_cost_mae"
@@ -54,7 +65,8 @@ class DataSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=False):
 
     Target splitting groups identical target embeddings, including embedding
     collisions. Sources can still occur across partitions. Configuration
-    splitting groups the lemma/field/POS masks. Row splitting measures new pairs
+    splitting groups the lemma/field/POS masks. Source splitting holds out source
+    embeddings instead of targets. Row splitting measures new pairs
     among potentially familiar endpoints and settings. Revision strings are
     user-supplied provenance; use 'unrecorded' when provenance is unavailable.
     """
@@ -62,7 +74,9 @@ class DataSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=False):
     path: Path = Path("search_agent/search/deep_learn/data/cost_approx_dataset.pt")
     graph_revision: Annotated[str, Field(min_length=1)] = "unrecorded"
     embeddings_revision: Annotated[str, Field(min_length=1)] = "unrecorded"
-    split_by: Literal["target", "configuration", "row"] = "target"
+    split_seed: Annotated[int, Field(ge=0, lt=2**32)] = 42
+    structural_path: Path | None = None
+    split_by: Literal["target", "source", "configuration", "row"] = "target"
     validation_fraction: Annotated[float, Field(gt=0, lt=1)] = 0.1
     test_fraction: Annotated[float, Field(gt=0, lt=1)] = 0.1
     batch_size: PositiveInt = 512
@@ -84,8 +98,9 @@ class ExperimentIdentity(BaseModel, extra="forbid", frozen=True):
     """
 
     dataset_sha256: str
-    split_seed: int
     data: DataSettings
+    structural_sha256: str | None = None
+    structural_schema: tuple[str, ...] = ()
     feature_count: int = COST_FEATURE_COUNT
 
 
@@ -119,8 +134,6 @@ class TrainingSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=Fal
     epochs: PositiveInt = 30
     learning_rate: PositiveFloat = 1e-4
     weight_decay: NonNegativeFloat = 0.01
-    reachability_weight: NonNegativeFloat = 0.5
-    balance_reachability: bool = True
     gradient_clip_val: NonNegativeFloat = 1.0
     patience: PositiveInt | None = None
     accelerator: Literal["auto", "cpu", "gpu"] = "auto"
@@ -145,18 +158,21 @@ class ExperimentSettings(BaseSettings):
         extra="forbid",
         frozen=True,
     )
-    mode: Literal["generate", "train", "evaluate"] = "train"
+    mode: Literal["generate", "train", "validate", "evaluate"] = "train"
     data: DataSettings = Field(default_factory=DataSettings)
     generation: GenerationSettings = Field(default_factory=GenerationSettings)
     training: TrainingSettings = Field(default_factory=TrainingSettings)
+    model: ModelSettings = Field(default_factory=ModelSettings)
+    objective: ObjectiveSettings = Field(default_factory=ObjectiveSettings)
+    test_after_fit: bool = False
     output_dir: Path = Path("search_agent/search/deep_learn/runs/baseline")
     checkpoint: Path | None = None
 
     @model_validator(mode="after")
     def require_evaluation_checkpoint(self) -> Self:
         """Reject evaluation without a saved Lightning checkpoint."""
-        if self.mode == "evaluate" and self.checkpoint is None:
-            raise ValueError("Evaluation requires --checkpoint.")
+        if self.mode in {"validate", "evaluate"} and self.checkpoint is None:
+            raise ValueError("Validation/evaluation requires --checkpoint.")
         return self
 
 
@@ -172,6 +188,7 @@ def split_indices(
     # Group rows before shuffling so an evaluation target/configuration cannot leak.
     columns = {
         "target": TARGET_EMBEDDING_COLUMNS,
+        "source": COST_FEATURE_SLICES["current_embedding"],
         "configuration": GRAPH_SETTING_COLUMNS,
     }
     if settings.split_by == "row":
@@ -205,13 +222,20 @@ def split_indices(
 class CostDataModule(LightningDataModule):
     """Load persisted tensors and expose fixed evaluation partitions to Lightning."""
 
-    def __init__(self, settings: DataSettings, seed: int) -> None:
+    def __init__(self, settings: DataSettings) -> None:
         """Store loader settings and the seed used for group assignment/shuffling."""
         super().__init__()
-        self.settings, self.seed = settings, seed
-        self.shuffle_generator = torch.Generator().manual_seed(seed)
+        self.settings, self.seed = settings, settings.split_seed
+        self.shuffle_generator = torch.Generator().manual_seed(self.seed)
+        self.dataset: TensorDataset | None = None
+        self.structural_schema: tuple[str, ...] = ()
         self.partitions: (
-            tuple[Subset[TensorBatch], Subset[TensorBatch], Subset[TensorBatch]] | None
+            tuple[
+                Subset[tuple[Tensor, ...]],
+                Subset[tuple[Tensor, ...]],
+                Subset[tuple[Tensor, ...]],
+            ]
+            | None
         ) = None
         self.indices: tuple[Tensor, Tensor, Tensor] | None = None
 
@@ -232,14 +256,38 @@ class CostDataModule(LightningDataModule):
                 "Labels must be nonnegative distances or the unreachable sentinel."
             )
         self.indices = split_indices(dataset.features, self.settings, self.seed)
+        features, labels = dataset.features, dataset.labels
+        if self.settings.structural_path is not None:
+            sidecar = torch.load(
+                self.settings.structural_path, map_location="cpu", weights_only=True
+            )
+            if sidecar["dataset_sha256"] != sha256_file(self.settings.path):
+                raise ValueError("Structural features belong to a different dataset.")
+            extra = sidecar["features"]
+            self.structural_schema = tuple(sidecar["schema"])
+            if (
+                extra.shape != (len(labels), len(self.structural_schema))
+                or not torch.isfinite(extra).all()
+            ):
+                raise ValueError("Structural feature shape or values are invalid.")
+            features = torch.cat((features, extra), dim=1)
+        self.dataset = TensorDataset(features, labels)
         training, validation, test = (
-            Subset(dataset, indices.tolist()) for indices in self.indices
+            Subset(self.dataset, indices.tolist()) for indices in self.indices
         )
         self.partitions = training, validation, test
-        if not (dataset.labels[self.indices[1]] >= 0).any():
+        if not (labels[self.indices[1]] >= 0).any():
             raise ValueError("Validation requires reachable rows for model selection.")
 
-    def _loader(self, partition: int, shuffle: bool = False) -> DataLoader[TensorBatch]:
+    def training_labels(self) -> Tensor:
+        """Expose training labels for objective weights, excluding evaluation rows."""
+        if self.dataset is None or self.indices is None:
+            raise RuntimeError("Call setup before requesting training labels.")
+        return self.dataset.tensors[1][self.indices[0]]
+
+    def _loader(
+        self, partition: int, shuffle: bool = False
+    ) -> DataLoader[tuple[Tensor, ...]]:
         """Build a standard loader; pinning is useful when CUDA is available."""
         if self.partitions is None:
             raise RuntimeError("Call setup before requesting a data loader.")
@@ -263,15 +311,15 @@ class CostDataModule(LightningDataModule):
         """Restore the generator shared by the training loader."""
         self.shuffle_generator.set_state(state_dict["shuffle_rng"])
 
-    def train_dataloader(self) -> DataLoader[TensorBatch]:
+    def train_dataloader(self) -> DataLoader[tuple[Tensor, ...]]:
         """Return shuffled training rows."""
         return self._loader(0, shuffle=True)
 
-    def val_dataloader(self) -> DataLoader[TensorBatch]:
+    def val_dataloader(self) -> DataLoader[tuple[Tensor, ...]]:
         """Return the complete fixed validation partition."""
         return self._loader(1)
 
-    def test_dataloader(self) -> DataLoader[TensorBatch]:
+    def test_dataloader(self) -> DataLoader[tuple[Tensor, ...]]:
         """Return the complete fixed test partition."""
         return self._loader(2)
 
@@ -295,6 +343,7 @@ class CostMetrics(nn.Module):
             }
         )
         self.r2 = R2Score()
+        self.macro_mae = DistanceMacroMAE()
         self.bias = MeanMetric()
         self.reachable_count = SumMetric()
         self.classification = MetricCollection(
@@ -308,6 +357,7 @@ class CostMetrics(nn.Module):
     def update(self, prediction: CostPrediction, labels: Tensor) -> None:
         """Add predictions without retaining computation graphs or full batches."""
         reachable = labels >= 0
+        self.macro_mae.update(prediction.cost, labels)
         self.classification.update(prediction.reachable_logit >= 0, reachable)
         self.reachable_count.update(reachable.sum())
         if reachable.any():
@@ -336,6 +386,7 @@ class CostMetrics(nn.Module):
                 reachable_cost_mae=undefined, reachable_cost_residual_std=undefined
             )
         result["reachable_cost_r2"] = self.r2.compute() if count >= 2 else undefined
+        result["distance_macro_mae"] = self.macro_mae.compute()
         result["reachable_rows"] = count
         return result
 
@@ -343,6 +394,7 @@ class CostMetrics(nn.Module):
         """Clear states before the next validation or test pass."""
         for metric in (
             self.regression,
+            self.macro_mae,
             self.r2,
             self.bias,
             self.reachable_count,
@@ -352,22 +404,33 @@ class CostMetrics(nn.Module):
 
 
 class CostTask(LightningModule):
-    """Train the existing model while Lightning manages the execution lifecycle."""
+    """Train the configured model while Lightning manages the execution lifecycle."""
 
-    def __init__(self, recipe: TrainingSettings, identity: ExperimentIdentity) -> None:
+    def __init__(
+        self,
+        recipe: TrainingSettings,
+        identity: ExperimentIdentity,
+        model_settings: ModelSettings | None = None,
+        objective: ObjectiveSettings | None = None,
+        weights: Tensor | None = None,
+    ) -> None:
         """Store the training recipe and artifact identity in every checkpoint."""
         super().__init__()
+        model_settings = model_settings or ModelSettings()
+        objective = objective or ObjectiveSettings()
+        weights = weights if weights is not None else torch.ones(DISTANCE_BIN_MAX + 1)
+        self.model_settings, self.objective_settings = model_settings, objective
         self.save_hyperparameters(
             {
                 "recipe": recipe.model_dump(mode="json"),
                 "identity": identity.model_dump(mode="json"),
+                "model_settings": model_settings.model_dump(mode="json"),
+                "objective": objective.model_dump(mode="json"),
             }
         )
         self.recipe, self.identity = recipe, identity
-        self.model = CostApproximation()
-        self.loss = CostApproximationLoss(
-            recipe.reachability_weight, recipe.balance_reachability
-        )
+        self.model = ExperimentModel(model_settings)
+        self.loss = DistanceObjective(objective, weights)
         self.validation_metrics, self.test_metrics = CostMetrics(), CostMetrics()
 
     def forward(self, features: Tensor) -> CostPrediction:
@@ -433,7 +496,16 @@ class CostTask(LightningModule):
         if not isinstance(saved, dict):
             raise ValueError("Checkpoint hyperparameters are missing.")
         identity = ExperimentIdentity.model_validate(saved.get("identity"))
-        execution_fields = {"data": {"path", "workers", "batch_size"}}
+        if (
+            ModelSettings.model_validate(saved.get("model_settings"))
+            != self.model_settings
+            or ObjectiveSettings.model_validate(saved.get("objective"))
+            != self.objective_settings
+        ):
+            raise ValueError("Checkpoint model or objective differs.")
+        execution_fields = {
+            "data": {"path", "structural_path", "workers", "batch_size"}
+        }
         if identity.model_dump(exclude=execution_fields) != self.identity.model_dump(
             exclude=execution_fields
         ):
@@ -456,11 +528,24 @@ def sha256_file(path: Path) -> str:
         return file_digest(stream, "sha256").hexdigest()
 
 
+def metrics_json(results: list[Mapping[str, float]]) -> str:
+    """Encode evaluation metrics, representing undefined scores as JSON null."""
+    report = [
+        {
+            name: value if math.isfinite(value) else None
+            for name, value in metrics.items()
+        }
+        for metrics in results
+    ]
+    return json.dumps(report, indent=2, allow_nan=False)
+
+
 def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
-    """Generate data or train/evaluate a reproducible baseline experiment.
+    """Generate data or train/evaluate a reproducible distance experiment.
 
     Training writes configuration, split indices, full Lightning checkpoints,
-    test metrics, and CPU inference weights from the best validation checkpoint.
+    validation metrics, and a CPU inference bundle from the best checkpoint.
+    Test evaluation after fitting requires an explicit test_after_fit setting.
     Existing run directories require an explicit checkpoint to avoid overwriting
     an experiment. Generation refuses to overwrite a dataset. Neither operation
     promotes weights into the deployed model artifact.
@@ -490,14 +575,26 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
         )
 
     # Content hashes and settings identify the exact data and evaluation partition.
-    data = CostDataModule(settings.data, settings.training.seed)
+    data = CostDataModule(settings.data)
     data.setup()
     identity = ExperimentIdentity(
         dataset_sha256=sha256_file(settings.data.path),
-        split_seed=settings.training.seed,
         data=settings.data,
+        structural_sha256=sha256_file(settings.data.structural_path)
+        if settings.data.structural_path
+        else None,
+        structural_schema=data.structural_schema,
+        feature_count=COST_FEATURE_COUNT + len(data.structural_schema),
     )
-    task = CostTask(settings.training, identity)
+    if settings.model.structural_width != len(data.structural_schema):
+        raise ValueError("Model structural width does not match the sidecar schema.")
+    task = CostTask(
+        settings.training,
+        identity,
+        settings.model,
+        settings.objective,
+        distance_weights(data.training_labels(), settings.objective),
+    )
     settings.output_dir.mkdir(parents=True, exist_ok=True)
     if settings.checkpoint is None:
         settings.output_dir.joinpath("config.json").write_text(
@@ -533,29 +630,26 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
         logger=CSVLogger(settings.output_dir, name="metrics"),
         log_every_n_steps=50,
     )
+    if settings.mode == "validate":
+        return trainer.validate(task, datamodule=data, ckpt_path=settings.checkpoint)
     if settings.mode == "evaluate":
         return trainer.test(task, datamodule=data, ckpt_path=settings.checkpoint)
     trainer.fit(task, datamodule=data, ckpt_path=settings.checkpoint)
-    results = trainer.test(task, datamodule=data, ckpt_path="best")
-
-    # Export only the baseline model tensors so inference never needs Lightning.
-    torch.save(
-        {name: value.detach().cpu() for name, value in task.model.state_dict().items()},
-        settings.output_dir / "candidate_CostApproximation.pt",
+    validation_results = trainer.validate(task, datamodule=data, ckpt_path="best")
+    results = (
+        trainer.test(task, datamodule=data, ckpt_path="best")
+        if settings.test_after_fit
+        else validation_results
     )
+
+    # Export architecture settings and tensors so inference never needs Lightning.
+    export_model(task.model, settings.output_dir / "candidate_model.pt")
     settings.output_dir.joinpath("identity.json").write_text(
         identity.model_dump_json(indent=2)
     )
-    report = [
-        {
-            name: value if math.isfinite(value) else None
-            for name, value in metrics.items()
-        }
-        for metrics in results
-    ]
-    settings.output_dir.joinpath("test_metrics.json").write_text(
-        json.dumps(report, indent=2, allow_nan=False)
-    )
+    settings.output_dir.joinpath(
+        "test_metrics.json" if settings.test_after_fit else "validation_metrics.json"
+    ).write_text(metrics_json(results))
     return results
 
 

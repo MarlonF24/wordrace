@@ -1,0 +1,228 @@
+"""Compare two selected candidates on their saved validation rows.
+
+This diagnostic writes predictions and errors by distance, game settings, and
+graph-identity coverage. It never evaluates the test partition or selects a model.
+"""
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Literal
+
+import matplotlib.pyplot as plt
+import numpy as np
+import polars as pl
+import torch
+from pydantic import PositiveInt
+from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
+from torch import Tensor
+
+from search_agent.search.deep_learn.cost_model import COST_FEATURE_SLICES
+from search_agent.search.deep_learn.models import load_model
+from search_agent.search.deep_learn.training import ExperimentIdentity, sha256_file
+
+
+class EvaluationSettings(BaseSettings):
+    """Locate copied runs and their original dataset and optional candidate sidecar."""
+
+    model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
+    baseline_dir: Path
+    candidate_dir: Path
+    dataset: Path
+    structural_path: Path | None = None
+    output_dir: Path
+    batch_size: PositiveInt = 512
+    device: Literal["cpu", "cuda"] = "cpu"
+
+
+@torch.inference_mode()
+def predict_validation(
+    run_dir: Path,
+    features: Tensor,
+    indices: Tensor,
+    structural_features: Tensor | None,
+    settings: EvaluationSettings,
+) -> np.ndarray:
+    """Predict saved validation rows in order using memory-mapped dataset columns."""
+    model = load_model(run_dir / "candidate_model.pt", torch.device(settings.device))
+    predictions = []
+    for batch in indices.split(settings.batch_size):
+        values = features[batch]
+        if structural_features is not None:
+            values = torch.cat((values, structural_features[batch]), dim=1)
+        output = model(values.to(settings.device))
+        predictions.append(
+            torch.stack((output.cost, output.reachable_logit.sigmoid()), dim=1).cpu()
+        )
+    return torch.cat(predictions).numpy()
+
+
+def compare_validation(settings: EvaluationSettings) -> None:
+    """Verify row/data identity and save paired validation diagnostics and a figure."""
+    # Saved indices and content hashes make copied runs independent of server paths.
+    indices = []
+    identities = []
+    dataset_hash = sha256_file(settings.dataset)
+    for run_dir in (settings.baseline_dir, settings.candidate_dir):
+        identity = ExperimentIdentity.model_validate_json(
+            (run_dir / "identity.json").read_text()
+        )
+        if identity.dataset_sha256 != dataset_hash:
+            raise ValueError("An evaluated run belongs to a different dataset.")
+        identities.append(identity)
+        indices.append(torch.load(run_dir / "split_indices.pt", weights_only=True)[1])
+    if not torch.equal(*indices):
+        raise ValueError("Paired comparison requires identical validation indices.")
+    if identities[0].structural_sha256 is not None:
+        raise ValueError("Choose a language-only run as the baseline.")
+    sidecar = None
+    if settings.structural_path is not None:
+        if sha256_file(settings.structural_path) != identities[1].structural_sha256:
+            raise ValueError(
+                "The candidate sidecar differs from its training artifact."
+            )
+        sidecar = torch.load(settings.structural_path, weights_only=True, mmap=True)
+    elif identities[1].structural_sha256 is not None:
+        raise ValueError("The candidate requires its structural sidecar.")
+
+    # Load original columns with memory mapping and append graph columns per batch.
+    data = torch.load(settings.dataset, weights_only=True, mmap=True)
+    features, labels = data["features"], data["labels"]
+    rows = indices[0]
+    predictions = [
+        predict_validation(settings.baseline_dir, features, rows, None, settings),
+        predict_validation(
+            settings.candidate_dir,
+            features,
+            rows,
+            sidecar["features"] if sidecar else None,
+            settings,
+        ),
+    ]
+    frame = pl.DataFrame(
+        {
+            "row_id": rows.numpy(),
+            "label": labels[rows].numpy(),
+            "baseline": predictions[0][:, 0],
+            "candidate": predictions[1][:, 0],
+            "baseline_reachability": predictions[0][:, 1],
+            "candidate_reachability": predictions[1][:, 1],
+            "lemmatized": features[
+                rows, COST_FEATURE_SLICES["lemmatized"].start
+            ].numpy(),
+            "lexical_fields_enabled": features[
+                rows, COST_FEATURE_SLICES["lexical_field_mask"]
+            ]
+            .sum(1)
+            .numpy(),
+            "pos_tags_enabled": features[rows, COST_FEATURE_SLICES["pos_mask"]]
+            .sum(1)
+            .numpy(),
+        }
+    )
+    if sidecar:
+        columns = [
+            sidecar["schema"].index(f"{side}_missing_identity")
+            for side in ("source", "target")
+        ]
+        known = (sidecar["features"][rows][:, columns] == 0).all(1).numpy()
+        frame = frame.with_columns(pl.Series("both_graph_identities_known", known))
+
+    # Preserve exact row-level outputs and readable summaries for exploratory analysis.
+    settings.output_dir.mkdir(parents=True, exist_ok=True)
+    frame.write_parquet(settings.output_dir / "validation_predictions.parquet")
+    long = (
+        frame.unpivot(
+            on=["baseline", "candidate"],
+            index=[
+                name for name in frame.columns if name not in {"baseline", "candidate"}
+            ],
+            variable_name="model",
+            value_name="prediction",
+        )
+        .filter(pl.col("label") >= 0)
+        .with_columns(
+            (pl.col("prediction") - pl.col("label")).abs().alias("absolute_error")
+        )
+    )
+    group_fields = ["label", "lemmatized", "lexical_fields_enabled", "pos_tags_enabled"]
+    if sidecar:
+        group_fields.append("both_graph_identities_known")
+    for group in group_fields:
+        summary = (
+            long.group_by("model", group)
+            .agg(
+                pl.len().alias("rows"),
+                pl.mean("absolute_error").alias("mae"),
+                pl.mean("prediction").alias("mean_prediction"),
+            )
+            .sort("model", group)
+        )
+        summary.write_csv(settings.output_dir / f"by_{group}.csv")
+
+    # Resample held-out groups together, respecting the run's evaluation question.
+    split_by = identities[0].data.split_by
+    grouping_columns = {
+        "target": COST_FEATURE_SLICES["target_embedding"],
+        "source": COST_FEATURE_SLICES["current_embedding"],
+        "configuration": slice(COST_FEATURE_SLICES["lemmatized"].start, None),
+    }
+    group_hashes = (
+        np.array(
+            [
+                hashlib.sha256(vector.tobytes()).hexdigest()
+                for vector in features[rows, grouping_columns[split_by]].numpy()
+            ]
+        )
+        if split_by != "row"
+        else rows.numpy()
+    )
+    reachable = frame["label"].to_numpy() >= 0
+    _, held_out_groups = np.unique(group_hashes[reachable], return_inverse=True)
+    errors = [
+        np.abs(values[:, 0] - frame["label"].to_numpy()) for values in predictions
+    ]
+    difference = errors[1][reachable] - errors[0][reachable]
+    sums = np.bincount(held_out_groups, weights=difference)
+    counts = np.bincount(held_out_groups)
+    sampled = np.random.default_rng(42).integers(len(counts), size=(2000, len(counts)))
+    intervals = sums[sampled].sum(1) / counts[sampled].sum(1)
+    report = {
+        "baseline_mae": float(errors[0][reachable].mean()),
+        "candidate_mae": float(errors[1][reachable].mean()),
+        "candidate_minus_baseline_mae": float(difference.mean()),
+        "held_out_group_bootstrap_95_interval": np.quantile(
+            intervals, [0.025, 0.975]
+        ).tolist(),
+        "validation_groups_with_reachable_rows": len(counts),
+        "bootstrap_grouping": split_by,
+        "interpretation": (
+            "Exploratory validation comparison; selection on these rows is optimistic. "
+            "This is not a route-search benchmark."
+        ),
+    }
+    (settings.output_dir / "comparison.json").write_text(json.dumps(report, indent=2))
+
+    # Show prediction compression and the distance groups hidden by ordinary MAE.
+    figure, axes = plt.subplots(1, 2, figsize=(11, 4), layout="constrained")
+    by_distance = pl.read_csv(settings.output_dir / "by_label.csv")
+    for name in ("baseline", "candidate"):
+        values = by_distance.filter(pl.col("model") == name)
+        axes[0].plot(values["label"], values["mean_prediction"], marker="o", label=name)
+        axes[1].plot(values["label"], values["mae"], marker="o", label=name)
+    maximum = by_distance["label"].max()
+    axes[0].plot([0, maximum], [0, maximum], color="gray", linestyle="--")
+    for axis, title, ylabel in zip(
+        axes,
+        ("Mean prediction by true distance", "Error by true distance"),
+        ("Predicted distance", "Mean absolute error"),
+    ):
+        axis.set(xlabel="True directed distance", ylabel=ylabel, title=title)
+        axis.legend()
+    figure.savefig(settings.output_dir / "validation_distances.png", dpi=160)
+    plt.close(figure)
+
+
+if __name__ == "__main__":
+    # This entry point exposes validation diagnostics only.
+    compare_validation(CliApp.run(EvaluationSettings))

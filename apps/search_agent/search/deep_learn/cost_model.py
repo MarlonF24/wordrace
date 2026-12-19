@@ -1,8 +1,8 @@
-"""Inference-safe cost-model architecture, features, and joint training loss."""
+"""Inference-safe baseline architecture and the shared language-feature contract."""
 
 from itertools import accumulate
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, Protocol, Self
 
 import numpy as np
 import torch as t
@@ -60,6 +60,22 @@ class CostPrediction(NamedTuple):
 
     cost: CostLabelBatch
     reachable_logit: CostLabelBatch
+
+
+class CostPredictor(Protocol):
+    """Expose prediction, device placement, and evaluation mode for analysis."""
+
+    def __call__(self, features: t.Tensor) -> CostPrediction:
+        """Return distance and reachability outputs for one feature matrix."""
+        ...
+
+    def to(self, device: t.device) -> Self:
+        """Move model state to the requested execution device."""
+        ...
+
+    def eval(self) -> Self:
+        """Disable training-only behavior for prediction."""
+        ...
 
 
 def write_pair_interactions(
@@ -129,57 +145,6 @@ def build_cost_features(
     return t.from_numpy(features)
 
 
-class CostApproximationLoss(nn.Module):
-    """Combine reachable-only cost regression with reachability classification."""
-
-    def __init__(
-        self, reachability_weight: float = 0.5, balance_reachability: bool = True
-    ):
-        """Configure the joint loss.
-
-        Args:
-            reachability_weight: Multiplier for the reachability BCE term.
-            balance_reachability: Whether to balance BCE from batch class counts.
-        """
-        super().__init__()
-        self.reachability_weight = reachability_weight
-        self.balance_reachability = balance_reachability
-        self.cost_loss_fn = nn.SmoothL1Loss(reduction="none")
-
-    def forward(self, prediction: CostPrediction, labels: CostLabelBatch) -> t.Tensor:
-        """Return the scalar joint loss for one labeled batch.
-
-        Args:
-            prediction: Cost estimates and raw reachability logits.
-            labels: Non-negative costs or the unreachable sentinel.
-
-        Returns:
-            Reachable-only SmoothL1 cost loss plus weighted reachability BCE.
-        """
-        reachable = labels >= REACHABLE_COST_LABEL_MIN
-        reachable_count = reachable.sum().clamp_min(1)
-        cost_error = self.cost_loss_fn(prediction.cost, labels)
-        cost_loss = cost_error.masked_fill(~reachable, 0.0).sum() / reachable_count
-
-        # BCEWithLogitsLoss applies sigmoid internally using a stable formula.
-        reachability_target = reachable.to(dtype=prediction.reachable_logit.dtype)
-        reachable_examples = reachable.sum().to(dtype=prediction.reachable_logit.dtype)
-        unreachable_examples = (
-            (~reachable).sum().to(dtype=prediction.reachable_logit.dtype)
-        )
-        pos_weight = (
-            (unreachable_examples / reachable_examples.clamp_min(1)).clamp_min(1.0)
-            if self.balance_reachability
-            else None
-        )
-        reachability_loss = nn.functional.binary_cross_entropy_with_logits(
-            prediction.reachable_logit,
-            reachability_target,
-            pos_weight=pos_weight,
-        )
-        return cost_loss + self.reachability_weight * reachability_loss
-
-
 class CostApproximation(nn.Module):
     """Predict directed distance and reachability from the shared feature layout."""
 
@@ -198,17 +163,17 @@ class CostApproximation(nn.Module):
         model.eval()
         return model
 
-    def __init__(self) -> None:
-        """Build the shared trunk and independent distance and reachability heads."""
+    def __init__(self, input_feature_count: int = COST_FEATURE_COUNT) -> None:
+        """Build prediction heads for the declared number of input features."""
         super().__init__()
         shared_widths = self._halving_widths(
-            COST_FEATURE_COUNT, self.SHARED_WIDTH_FLOOR
+            input_feature_count, self.SHARED_WIDTH_FLOOR
         )
         shared_output_width = shared_widths[-1]
         head_widths = self._halving_widths(shared_output_width, self.HEAD_WIDTH_FLOOR)
 
         # Attribute names are part of the persisted state-dict key layout.
-        self.model = self._mlp(COST_FEATURE_COUNT, shared_widths)
+        self.model = self._mlp(input_feature_count, shared_widths)
         self.cost_head = self._mlp(
             shared_output_width, [*head_widths[1:], self.OUTPUT_WIDTH]
         )

@@ -216,3 +216,6 @@ __marimo__/
 
 # Experiment configurations, metrics, and checkpoints are generated artifacts.
 search/deep_learn/runs/
+
+# Prepared datasets, vertex caches, and row-aligned structural sidecars.
+search/deep_learn/data/

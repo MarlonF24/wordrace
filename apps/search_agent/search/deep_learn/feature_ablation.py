@@ -16,14 +16,14 @@ from torch import Tensor, nn
 from search_agent.search.deep_learn.cost_model import (
     COST_FEATURE_COUNT,
     COST_FEATURE_SLICES,
-    CostApproximation,
+    CostPredictor,
 )
 
 
 class PredictionHeads(nn.Module):
     """Expose the two named prediction heads as Captum's two output columns."""
 
-    def __init__(self, model: CostApproximation) -> None:
+    def __init__(self, model: CostPredictor) -> None:
         """Store the already-trained model without changing its parameters."""
         super().__init__()
         self.model = model
@@ -35,14 +35,14 @@ class PredictionHeads(nn.Module):
 
 
 def feature_attributions(
-    model: CostApproximation,
+    model: CostPredictor,
     batches: Iterable[tuple[Tensor, Tensor]],
     device: torch.device,
 ) -> pl.DataFrame:
     """Summarize absolute feature-group attributions over every supplied row.
 
     Args:
-        model: Trained baseline whose weights are being inspected.
+        model: Trained predictor whose weights are being inspected.
         batches: Usually the validation partition, yielding features and labels.
         device: Device for model execution and Captum perturbations.
 
@@ -52,16 +52,20 @@ def feature_attributions(
         rows × feature columns. Empty input raises ValueError.
     """
     # Use the same column boundaries as dataset creation and model inference.
-    mask = torch.empty((1, COST_FEATURE_COUNT), dtype=torch.long, device=device)
-    for group_index, columns in enumerate(COST_FEATURE_SLICES.values()):
-        mask[:, columns] = group_index
-    first_columns = [columns.start for columns in COST_FEATURE_SLICES.values()]
+    groups = dict(COST_FEATURE_SLICES)
     model.to(device).eval()
     ablator = FeatureAblation(PredictionHeads(model))
     attributes: dict[str, list[Tensor]] = {"cost": [], "reachability_logit": []}
 
     # Append each batch once; unequal final batches retain their correct row weight.
     for features, _ in batches:
+        groups = dict(COST_FEATURE_SLICES)
+        if features.shape[1] > COST_FEATURE_COUNT:
+            groups["graph_features"] = slice(COST_FEATURE_COUNT, features.shape[1])
+        mask = torch.empty((1, features.shape[1]), dtype=torch.long, device=device)
+        for group_index, columns in enumerate(groups.values()):
+            mask[:, columns] = group_index
+        first_columns = [columns.start for columns in groups.values()]
         for head_index, values in enumerate(attributes.values()):
             attributed = ablator.attribute(
                 features.to(device), feature_mask=mask, target=head_index
@@ -75,7 +79,7 @@ def feature_attributions(
     for head, values in attributes.items():
         combined = torch.cat(values)
         for name, mean, std in zip(
-            COST_FEATURE_SLICES,
+            groups,
             combined.mean(0).tolist(),
             combined.std(0, correction=0).tolist(),
         ):

@@ -301,8 +301,11 @@ and the 18-value Wink POS mask. Dataset generation and
 
 Install the development dependencies with `uv sync --project apps/search_agent`.
 Lightning, TorchMetrics, Captum, and notebook tools belong to the development
-dependency group; the inference model imports none of them. The existing model architecture,
-feature order, joint loss, and exported weight names remain the baseline.
+dependency group; the inference model imports none of them. The deployed model
+remains the baseline. Configurable experimental models use a separate artifact
+format and do not replace the serving model automatically. See
+[the experiment guide](search/deep_learn/EXPERIMENTS.md) for architectures, graph
+features, screening plans, and result interpretation.
 
 Run these commands from the repository root. Generation reads PostgreSQL
 embeddings and the local graph snapshot. It writes one tensor dataset and a JSON
@@ -342,15 +345,20 @@ implementation.
 `--data.split-by target` is the default. It keeps identical target embeddings
 in one partition, including embedding collisions, because existing tensor files
 do not retain word identifiers. Sources may still appear across partitions.
+`source` holds out source embeddings instead of targets.
 `configuration` holds out complete lemma/lexical-field/POS combinations; `row`
 evaluates new pairs among potentially familiar endpoints and settings. The
-seeded 80/10/10 fractions apply to groups, so row fractions can differ. At least
+80/10/10 fractions apply to groups, so row fractions can differ. Set
+`--data.split-seed` independently of `--training.seed` to compare initialization
+seeds on identical partitions. At least
 one group is reserved for each partition, and validation must contain reachable
 rows. These splits answer different questions and should use separate runs.
 
 TorchMetrics accumulates statistics over the entire validation/test partition.
 Distance MAE, residual population standard deviation, and R² include reachable
-rows only. Precision, recall, and specificity include both classes at a zero
+rows only. `distance_macro_mae` averages each observed distance bin's MAE with
+equal weight; bins are 0–15 and 16-or-more. This reveals errors hidden by common
+short distances. Precision, recall, and specificity include both classes at a zero
 logit cutoff. Regression is undefined when there are no reachable rows; R² is
 also undefined with fewer than two. Undefined values are `null` in JSON reports.
 The best checkpoint minimizes validation MAE. Test results are a final assessment
@@ -369,11 +377,16 @@ Changing the epoch horizon changes the cosine schedule and requires a new run.
 A file hash verifies dataset identity but cannot recover an unknown encoder's
 model revision, pooling, precision, or generation method.
 
-After training, `test_metrics.json` evaluates the best validation checkpoint and
-`candidate_CostApproximation.pt` exports its CPU model tensors. No artifact is
-automatically promoted to the production weight path. Keep the candidate's
-`identity.json` with the weights when publishing. For checkpoint evaluation use
-`--mode evaluate --checkpoint PATH` with the matching settings.
+After training, `validation_metrics.json` evaluates the best validation
+checkpoint. `candidate_model.pt` contains its architecture settings and CPU
+tensors; load it through `deep_learn.models.load_model` without Lightning.
+Keep `identity.json` with the bundle, including the structural schema when used.
+The serving model still uses its existing plain state dictionary.
+
+Test evaluation is explicit: use `--mode evaluate --checkpoint PATH` with the
+matching model, objective, and data settings. For a single final run,
+`--test-after-fit` also writes `test_metrics.json`. Screening queues reject this
+flag so repeated experiments cannot silently evaluate the test partition.
 
 `deep_learn/feature_ablation.ipynb` uses the validation partition and the shared
 feature-group boundaries. It reports mean absolute sensitivity and population
