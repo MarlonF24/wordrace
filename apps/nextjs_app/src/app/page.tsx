@@ -2,6 +2,10 @@
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import StartGameForm from "./start-game-form";
 
+/**
+ * Render the welcome text and StartGameForm for creating a new race.
+ * This page takes no props and does not create database rows itself.
+ */
 export default function WelcomePage() {
   return (
     <main className="flex-1 flex items-center justify-center px-6 py-12">

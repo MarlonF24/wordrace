@@ -11,11 +11,15 @@ import { LexicalFieldBadge } from './lexicalFieldDisplay';
 import { PosBadge } from './posBadge';
 
 /**
- * Show a word's meanings, grouped by source entry and part of speech.
+ * Show selected meanings grouped by their source entry's part of speech.
  *
- * A sense is one dictionary meaning. More specific meanings appear as nested
- * items under their parent. The record is already filtered to the game's fields.
- * The side prop selects which move history receives clicks on displayed words.
+ * A sense is one meaning. Its more specific meanings form the nested {@link GlossNode}
+ * tree. The record has already been filtered to the game's selected sections.
+ *
+ * @param props - Record whose meanings should be displayed and their lane.
+ * @param props.record - WordRecord containing entry POS labels and root meaning nodes.
+ * @param props.side - History receiving clicks on definition and extra-field text.
+ * @returns Meaning lists, or an empty-state message when no entries exist.
  */
 export function SensesDisplay({
     record,
@@ -24,6 +28,7 @@ export function SensesDisplay({
     record: WordRecord;
     side: 'start' | 'target';
 }) {
+    // Handle a record with no source entries before rendering nested meanings.
     if (!record.lexicalEntries || record.lexicalEntries.length === 0) {
         return (
             <div className="flex items-center justify-center p-8 text-center min-h-[200px]">
@@ -61,10 +66,17 @@ export function SensesDisplay({
 }
 
 /**
- * Show one meaning's definition, additional fields, and child meanings.
+ * Render one meaning's definition segment, extra fields, and child meanings.
  *
- * The node stores only text not already shown by its parent. Index is the
- * zero-based position among siblings; depth controls numbering and indentation.
+ * GlossNode stores only information not retained on its parent. Root meanings use
+ * numbers, their children use letters, and deeper descendants use bullets.
+ *
+ * @param props - Meaning node and its position in the displayed tree.
+ * @param props.node - GlossNode with selected local fields and more-specific children.
+ * @param props.index - Zero-based position among siblings, used for the marker.
+ * @param props.depth - Number of parents above this node; zero denotes a root.
+ * @param props.side - History receiving clicks from this node and its descendants.
+ * @returns One nested list item, preserving children even if local fields are absent.
  */
 function RenderGlossNode({
     node,
@@ -87,6 +99,7 @@ function RenderGlossNode({
 
     type NonGlossSelectableLexicalKey = Exclude<SelectableSenseLexicalKey, 'glosses'>;
 
+    // Hide absent/empty extra values while leaving the definition segment separate.
     const nonGlossLexicalFieldsEntries = Object.entries(node.lexicalFields).filter(
         ([k, v]) => k !== 'glosses' && v && (!Array.isArray(v) || v.length > 0)
     ) as [NonGlossSelectableLexicalKey, SelectableLexicalFields[NonGlossSelectableLexicalKey]][];
@@ -138,7 +151,7 @@ function RenderGlossNode({
                                         <div className="text-xs font-bold text-muted-foreground uppercase">{key}:</div>
                                         <div className="flex flex-wrap gap-1.5">
                                             {items.map((item, itemIdx) => {
-                                                // again, correlated union of types issue, would have to write generic function like "sesField" in seed.ts, but...
+                                                // Read only the printable properties configured for this dictionary field.
                                                 return (printKeys as (keyof typeof item)[]).map((pk) => (
                                                     <LexicalFieldBadge
                                                         key={`${itemIdx}-${pk}`}

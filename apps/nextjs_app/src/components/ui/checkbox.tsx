@@ -6,6 +6,11 @@ import { Checkbox as CheckboxPrimitive } from "radix-ui"
 
 import { cn } from "@/lib/utils"
 
+/**
+ * Render the styled Radix checkbox with its checked-state indicator.
+ * Inherited props retain controlled/uncontrolled checked values, onCheckedChange,
+ * and disabled behavior; className is merged with the control styling.
+ */
 function Checkbox({
   className,
   ...props

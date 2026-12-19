@@ -23,7 +23,24 @@ from search_agent.search.deep_learn.training import ExperimentIdentity, sha256_f
 
 
 class EvaluationSettings(BaseSettings):
-    """Locate copied runs and their original dataset and optional candidate sidecar."""
+    """Locate two runs whose predictions should be compared on the same rows.
+
+    Attributes:
+        baseline_dir: Completed language-only run with candidate_model.pt,
+            identity.json, and split_indices.pt. It must not use a graph sidecar.
+        candidate_dir: Completed run to compare with that baseline. It may include
+            graph features, but must have identical saved validation indices.
+        dataset: Local location of the original base tensor dataset. Its contents
+            must match both saved hashes; its path can differ from training paths.
+        structural_path: Candidate's exact graph-feature file, or None for a
+            language-only candidate. Its content hash must match the candidate run.
+        output_dir: Directory receiving validation predictions, grouped error CSVs,
+            comparison.json, and the distance-prediction plot. Existing files of
+            those names are overwritten.
+        batch_size: Maximum number of validation examples predicted together.
+        device: CPU or CUDA device used for prediction; this does not change which
+            validation examples are evaluated.
+    """
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
     baseline_dir: Path
@@ -43,7 +60,22 @@ def predict_validation(
     structural_features: Tensor | None,
     settings: EvaluationSettings,
 ) -> np.ndarray:
-    """Predict saved validation rows in order using memory-mapped dataset columns."""
+    """Predict specified validation rows without copying the complete input matrix.
+
+    Args:
+        run_dir: Run containing the prediction-only candidate_model.pt bundle.
+        features: Base dataset feature matrix in `COST_FEATURE_SLICES` order.
+        indices: Original row IDs from the saved validation partition, in desired
+            output order. The caller verifies their identity before this helper runs.
+        structural_features: Additional graph matrix in the same original row order,
+            or None when this model has no graph columns.
+        settings: Prediction batch size and device. Other comparison paths are unused.
+
+    Returns:
+        NumPy matrix with one row per requested index: predicted distance in column
+        zero and sigmoid reachability probability in column one. No model weights
+        or labels are updated; dropout is disabled by the bundle loader.
+    """
     model = load_model(run_dir / "candidate_model.pt", torch.device(settings.device))
     predictions = []
     for batch in indices.split(settings.batch_size):
@@ -58,7 +90,25 @@ def predict_validation(
 
 
 def compare_validation(settings: EvaluationSettings) -> None:
-    """Verify row/data identity and save paired validation diagnostics and a figure."""
+    """Compare two runs on their saved validation rows and write diagnostics.
+
+    Args:
+        settings: Paths, candidate sidecar, output directory, and prediction options.
+
+    Verifies dataset hashes and identical validation indices before predicting.
+    Outputs preserve row IDs and labels, then group reachable-distance errors by
+    true distance, raw/lemma mode, enabled field/POS counts, and optional endpoint
+    identity coverage. Classification probabilities are retained in the Parquet.
+
+    The reported interval resamples complete held-out groups 2000 times with seed
+    42. It estimates the candidate-minus-baseline MAE difference; negative values
+    favor the candidate. It remains exploratory because model selection uses these
+    same validation rows. Neither test indices nor test predictions are evaluated.
+
+    Raises:
+        ValueError: Input identities differ, validation indices do not match, the
+            baseline uses graph columns, or the candidate's sidecar is missing/wrong.
+    """
     # Saved indices and content hashes make copied runs independent of server paths.
     indices = []
     identities = []

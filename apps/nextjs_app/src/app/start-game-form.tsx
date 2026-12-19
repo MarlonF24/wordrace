@@ -19,6 +19,11 @@ import {
     type SelectableLexicalKey,
 } from '@/lib/db/dictionary/types';
 
+/**
+ * Labels and explanations for the selectable dictionary sections.
+ * label is the short checkbox title; desc explains the section's content. These
+ * strings describe options to players, not the source import field names.
+ */
 const LEXICAL_KEY_DISPLAYS: Record<SelectableLexicalKey, { label: string; desc: string }> = {
     glosses: { label: 'Glosses', desc: 'Include the glosses of the senses of the word' },
     antonyms: { label: 'Antonyms', desc: 'Words with opposite meanings' },
@@ -34,6 +39,11 @@ const LEXICAL_KEY_DISPLAYS: Record<SelectableLexicalKey, { label: string; desc: 
     coordinate_terms: { label: 'Coordinate Terms', desc: 'Words that share a common hypernym with the base word' },
 } as const;
 
+/**
+ * Group selectable dictionary sections by where they occur in source records.
+ * Each group's keys drive its checkboxes; name is the repeated hidden-input name
+ * that selectedFieldRecord converts into the matching GameInsert field.
+ */
 const LEXICAL_SECTIONS = [
     {
         keys: SELECTABLE_SHARED_LEXICAL_KEYS,
@@ -57,13 +67,20 @@ const INITIAL_SELECTED_LEXICAL_FIELDS: ReadonlySet<SelectableLexicalKey> = new S
 ]);
 
 /**
- * Convert one form field group to the JSON shape stored for game rules.
+ * Keep only recognized selections from one submitted dictionary-field group.
+ *
+ * @param formData - Browser form submission, including repeated hidden inputs.
+ * @param name - Shared input name for this group, such as sharedLexicalFields.
+ * @param keys - Allowed keys for that group; unknown submitted values are ignored.
+ * @returns A SetLike-shaped object with true for selected keys and omitted unselected
+ * keys. Multiple copies of a submitted key still produce one selected property.
  */
 function selectedFieldRecord<T extends SelectableLexicalKey>(
     formData: FormData,
     name: string,
     keys: readonly T[]
 ): Partial<Record<T, true>> {
+    // Treat repeated submitted values as a set, then retain only this group's allowed keys.
     const submittedValues = new Set(formData.getAll(name));
     const selectedFields: Partial<Record<T, true>> = {};
 
@@ -77,19 +94,26 @@ function selectedFieldRecord<T extends SelectableLexicalKey>(
 }
 
 /**
- * Narrow a submitted mode to a configured game mode.
+ * Check that a submitted form value names a configured game mode.
+ *
+ * @param value - FormData field that may be text, a file, or absent.
+ * @returns True only for string keys present in GAME_MODES; narrows value to GameMode.
  */
 function isGameMode(value: FormDataEntryValue | null): value is GameMode {
     return typeof value === 'string' && Object.hasOwn(GAME_MODES, value);
 }
 
 /**
- * Render the game creation form and submit its selected options to the server action.
+ * Collect endpoints and rules, then submit a new-game request to the server.
  *
- * The form keeps lexical-field UI state client-side, serializes selected fields
- * into hidden inputs, and receives validation errors from `startGameAction`.
+ * Local state controls field selection, displayed/base-form matching, and hints.
+ * Hidden inputs serialize those choices into GameInsert values. The client checks
+ * form value types; createGame performs dictionary and endpoint validation.
+ * Errors returned by startGameAction are displayed without leaving the form.
+ * This component takes no props.
  */
 export default function StartGameForm() {
+    // Keep visible controls in client state; hidden inputs below serialize their values.
     const [selectedLexicalFields, setSelectedLexicalFields] = useState<ReadonlySet<SelectableLexicalKey>>(
         () => new Set(INITIAL_SELECTED_LEXICAL_FIELDS)
     );
@@ -98,17 +122,21 @@ export default function StartGameForm() {
 
     const [error, setError] = useState<string | null>(null);
 
+    // Let React manage submission pending state while server validation errors remain visible.
     const [, formAction, isPending] = useActionState(async (_prevState: unknown, formData: FormData) => {
+        // Read endpoint text and mode before constructing a typed database insert request.
         const startWord = formData.get('startWord');
         const targetWord = formData.get('targetWord');
         const mode = formData.get('mode');
 
+        // Reject malformed form values locally; dictionary rules are still checked on the server.
         if (typeof startWord !== 'string' || typeof targetWord !== 'string' || !isGameMode(mode)) {
             const invalidFormError = 'The submitted game settings are invalid.';
             setError(invalidFormError);
             return { error: invalidFormError };
         }
 
+        // Build the three section-selection sets independently so their source levels stay clear.
         const gameData: GameInsert = {
             startWord,
             targetWord,
@@ -132,6 +160,7 @@ export default function StartGameForm() {
             ),
         };
 
+        // Successful creation redirects; a returned error keeps the user on this form.
         const result = await startGameAction(gameData);
         if (result?.error) {
             setError(result.error);
@@ -139,6 +168,7 @@ export default function StartGameForm() {
         return result;
     }, null);
 
+    // Render checkboxes from canonical field lists rather than reconstructing field names.
     const lexicalFieldsControl = (
         <div className="grid gap-4" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
             {LEXICAL_SECTIONS.map(({ keys }) =>
@@ -178,6 +208,7 @@ export default function StartGameForm() {
         </div>
     );
 
+    // Toggle the complete field set without changing endpoints or other game options.
     const selectAllButton = (
         <Button
             type="button"

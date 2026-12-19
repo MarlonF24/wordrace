@@ -1,3 +1,9 @@
+"""Map stored word vectors and database graph metadata in the ml schema.
+
+An embedding is a fixed-width numeric representation of word meaning, not a
+trained route model. The active graph exporter writes a separate Parquet vertex
+index; database graph_id values must not be assumed to match that index.
+"""
 from sqlalchemy import (
     SMALLINT,
     TEXT,
@@ -21,6 +27,7 @@ ML_SCHEMA_NAME = "ml"
 
 
 class MLBase(DeclarativeBase, AsyncAttrs):
+    """SQLAlchemy metadata base for ml tables, with asynchronous attribute support."""
     __table_args__ = {"schema": ML_SCHEMA_NAME}
 
 
@@ -30,6 +37,17 @@ EMBEDDING_DIMENSION = 384
 
 
 class Embeddings(MLBase):
+    """Associate one single-token vocabulary key with its semantic vector.
+
+    Attributes:
+        word: Primary key referencing dictionary.Words.word. A database check rejects
+            whitespace, so this table does not currently store multiword terms.
+        graph_id: Optional vertex identifier used by database graph producers. The
+            active graph.export_ids builds its own sorted-word mapping for Parquets.
+        embedding: Vector with EMBEDDING_DIMENSION values. The HNSW database index
+            supports approximate cosine-neighbor queries; the vector itself is also
+            read directly for model features and exact archive matching.
+    """
     __tablename__ = "embeddings"
     __table_args__ = (
         ForeignKeyConstraint(["word"], [Words.word], name="embeddings_word_fkey"),
@@ -55,6 +73,17 @@ class Embeddings(MLBase):
 
 
 class Graph(MLBase):
+    """Map one directed relation in the database's ml.graph table.
+
+    Attributes:
+        source_id: Vertex identifier from this table's producer-side mapping.
+        target_id: Vertex reached by following the relation.
+        lexical_field: Small integer identifying the dictionary section of the link.
+        lemmatized: Whether the destination uses a clicked word's base form.
+
+    The four fields form the primary key. IgraphSearch reads the separate exported
+    node/edge Parquets rather than querying this table during route search.
+    """
     __tablename__ = "graph"
     __table_args__ = {"schema": ML_SCHEMA_NAME}
 
@@ -66,9 +95,24 @@ class Graph(MLBase):
 
 @event.listens_for(MLBase.metadata, "before_create")
 def create_vector_extension(target, connection: Connection, **kw):
+    """Ensure the ml schema and vector extension exist before SQLAlchemy creates tables.
+
+    Args:
+        target: SQLAlchemy metadata object that emitted before_create; unused here.
+        connection: Connection on which schema/extension DDL is executed.
+        kw: Additional event arguments supplied by SQLAlchemy; unused here.
+
+    Database extension-creation privileges are required if vector is not installed.
+    """
     connection.execute(text(f"CREATE SCHEMA IF NOT EXISTS {ML_SCHEMA_NAME};"))
     connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
 
 
 def driver_setup(connection):
+    """Register vector conversion on a SQLAlchemy-adapted asyncpg connection.
+
+    Args:
+        connection: Adapted DBAPI connection exposing run_async, which invokes
+            pgvector's register_vector against its underlying asyncpg connection.
+    """
     connection.run_async(register_vector)

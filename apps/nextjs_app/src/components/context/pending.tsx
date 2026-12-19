@@ -2,20 +2,31 @@
 
 import { createContext, useContext, ReactNode, useTransition, TransitionStartFunction } from "react";
 
+/** Shared state for asynchronous game actions started through a React transition. */
 type PendingContextType = {
+    /**
+     * Whether a transition started by this provider is still pending. Consumers
+     * use it to disable moves while the previous action is being processed.
+     */
     isPending: boolean;
+    /**
+     * Run an action inside the provider's React transition. Its pending state is
+     * shared across both lanes instead of being tracked by each word button.
+     */
     startTransition: TransitionStartFunction;
 };
 
 const PendingContext = createContext<PendingContextType | undefined>(undefined);
 
 /**
- * Share a pending state while a game action runs in a React transition.
+ * Share pending-action state and prevent competing game interactions.
  *
- * Calls to startTransition through usePending disable interaction with the
- * provider's children and display a spinner until the transition finishes.
+ * @param props - Components participating in the same game-action transition.
+ * @param props.children - Descendants placed in an inert container while pending.
+ * A spinner is shown outside that container until the transition finishes.
  */
 export function PendingProvider({ children }: { children: ReactNode }) {
+    // Use one React transition state for actions started anywhere under this provider.
     const [isPending, startTransition] = useTransition();
 
     return (
@@ -30,6 +41,12 @@ export function PendingProvider({ children }: { children: ReactNode }) {
     );
 }
 
+/**
+ * Obtain the pending flag and transition starter for the current game view.
+ *
+ * @returns PendingContextType from the nearest PendingProvider.
+ * @throws Error when no PendingProvider wraps this component.
+ */
 export function usePending() {
     const context = useContext(PendingContext);
     if (context === undefined) {

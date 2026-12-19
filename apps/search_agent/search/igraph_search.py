@@ -1,4 +1,13 @@
-"""Exact word-graph search over the exported igraph parquet index."""
+"""Find exact fewest-move routes in an exported dictionary graph.
+
+The node Parquet maps words to integer vertex IDs. Each row of the edge Parquet
+records a source, a destination, its dictionary field, displayed/base-form mode,
+and the clicked token's POS in source text. Filtering keeps vertex IDs stable.
+
+Regular search follows directed links to the requested destination. Collide
+search follows outgoing links from both roots and minimizes their combined
+number of moves to a common word. No learned score or expansion budget is used.
+"""
 
 from __future__ import annotations
 
@@ -31,11 +40,23 @@ REQUIRED_EDGE_COLUMNS = frozenset(
 
 
 class IgraphSearch:
-    """Find routes with the fewest moves in an exported dictionary graph.
+    """Reuse graph snapshots to find routes with the fewest legal moves.
 
-    Load the graph files on the first search for each word/base-form setting.
-    Instances share the loaded graphs and a bounded cache of graphs filtered
-    by dictionary fields and parts of speech. Each link has cost one.
+    Graphs are loaded on first use and shared across instances. Each exported edge
+    costs one move. Filtered copies retain all vertices even when rules remove their
+    incident links; the bounded cache avoids rebuilding frequently used profiles.
+
+    Attributes:
+        _graphs: Complete graphs indexed by the boolean displayed/base-form setting.
+        _filtered_graphs: Graph copies keyed by mode, allowed dictionary fields, and
+            allowed token POS. Dictionary insertion order tracks least-recent use;
+            ENV.max_filtered_graph_cache_size limits these copies, not _graphs.
+        _word_to_id: Shared lowercase-word to vertex-ID mapping from the node file.
+        _id_to_word: Reverse mapping used to turn returned vertex paths into words.
+        _artifacts_validated: Whether the required edge columns and POS values have
+            already been checked during this process's graph loading.
+        _lexical_field_to_id: Enum-order mapping from SelectableLexicalKey to the
+            small integer edge_type values written by graph.export_edges.
     """
 
     _graphs: dict[bool, ig.Graph] = {}
@@ -55,11 +76,17 @@ class IgraphSearch:
     }
 
     def _load_graph(self, lemmatized: bool) -> None:
-        """Load and cache links for displayed words or their dictionary base forms.
+        """Load and cache one displayed-word or base-form graph from disk.
 
-        Missing files are logged and leave the graph unavailable. Files with
-        missing columns or invalid part-of-speech tags raise ValueError.
+        Args:
+            lemmatized: True selects edges pointing to clicked words' base forms;
+                False selects their displayed forms. Node IDs are shared by both modes.
+
+        Missing files are logged and leave the graph unavailable. Missing columns or
+        invalid token POS values raise ValueError rather than constructing a partial
+        index. Edges retain field/POS attributes for later rule filtering.
         """
+        # Locate both parts of the snapshot before attempting to reuse a partial graph.
         nodes_path = GRAPH_DATA_DIR / GRAPH_NODES_FILENAME
         edges_path = GRAPH_DATA_DIR / GRAPH_EDGES_FILENAME
         if not nodes_path.exists() or not edges_path.exists():
@@ -79,11 +106,14 @@ class IgraphSearch:
             search_type._word_to_id = dict(zip(nodes["word"], nodes["node_id"]))
             search_type._id_to_word = dict(zip(nodes["node_id"], nodes["word"]))
 
+        # Check the shared artifact format before assigning its columns as edge
+        # attributes.
         if not search_type._artifacts_validated:
             self._validate_columns(edges, REQUIRED_EDGE_COLUMNS, edges_path)
             self._validate_target_pos(edges, edges_path)
             search_type._artifacts_validated = True
 
+        # Select the requested word-form mode while preserving relation/POS attributes.
         edges = edges.filter(pl.col("lemmatized") == (1 if lemmatized else 0))
         graph = ig.Graph(n=len(search_type._word_to_id), directed=True)
         graph.add_edges(edges.select(["source_id", "target_id"]).to_numpy())
@@ -100,7 +130,13 @@ class IgraphSearch:
         required_columns: frozenset[str],
         path: Path,
     ) -> None:
-        """Reject graph artifacts missing columns required by exact search."""
+        """Reject an exported table missing fields required by exact search.
+
+        Args:
+            frame: Loaded node or edge table whose column names are inspected.
+            required_columns: Names the selected artifact format must provide.
+            path: Artifact path included in a ValueError to identify the invalid file.
+        """
         missing_columns = required_columns.difference(frame.columns)
         if missing_columns:
             raise ValueError(
@@ -110,7 +146,16 @@ class IgraphSearch:
 
     @staticmethod
     def _validate_target_pos(edges: pl.DataFrame, path: Path) -> None:
-        """Reject stale graph edges whose target POS is null or not Wink POS."""
+        """Check that edge POS values describe recognized Wink token tags.
+
+        Args:
+            edges: Loaded edge table with a target_pos column. That name refers to the
+                clicked target token in the source text, not its dictionary entry's POS.
+            path: Artifact path used in diagnostics for null or unknown values.
+
+        Raises:
+            ValueError: A target_pos value is null or outside the WinkPosTag enum.
+        """
         target_pos = edges["target_pos"]
         if target_pos.null_count():
             raise ValueError(f"Graph artifact {path} contains null target_pos values.")
@@ -123,11 +168,19 @@ class IgraphSearch:
             )
 
     def _get_graph(self, edge_constraints: EdgeConstraints) -> ig.Graph | None:
-        """Get a graph containing only links allowed by the supplied game rules.
+        """Obtain the graph containing only moves allowed by the selected rules.
 
-        Return None if graph files are missing or no fields or parts of speech
-        are allowed. Cached filtered graphs retain the original word IDs.
+        Args:
+            edge_constraints: Raw/lemma mode, enabled dictionary fields, and allowed
+                clicked-token POS values. All-enabled settings reuse a complete graph.
+
+        Returns:
+            A cached or newly filtered graph, retaining original vertex IDs. None means
+            graph files are unavailable or no fields/POS values are enabled. A
+            restrictive
+            rule set can also return a valid graph with vertices but no edges.
         """
+        # Reuse process-level graphs; load this raw/lemma mode only if it is absent.
         search_type = type(self)
         if edge_constraints.lemmatized not in search_type._graphs:
             self._load_graph(edge_constraints.lemmatized)
@@ -153,15 +206,20 @@ class IgraphSearch:
             edge_constraints.available_lexical_fields,
             edge_constraints.available_pos,
         )
+        # An exact rule-set match can reuse its graph without scanning all edges again.
         if cache_key in search_type._filtered_graphs:
-            # Move this entry to the end so cache eviction removes the least recently used graph.
+            # Move this entry to the end so cache eviction removes the least recently
+            # used graph.
             cached_graph = search_type._filtered_graphs.pop(cache_key)
             search_type._filtered_graphs[cache_key] = cached_graph
             return cached_graph
 
+        # Evict the least recently used filtered copy before retaining a new one.
         if len(search_type._filtered_graphs) >= ENV.max_filtered_graph_cache_size:
             del search_type._filtered_graphs[next(iter(search_type._filtered_graphs))]
 
+        # Select edges by both dictionary section and the clicked token's contextual
+        # POS.
         allowed_edge_types = {
             self._lexical_field_to_id[lexical_field]
             for lexical_field in edge_constraints.available_lexical_fields
@@ -196,7 +254,8 @@ class IgraphSearch:
         Args:
             start: Word from which to follow outgoing links. Matching ignores case.
             target: Word to reach. Matching ignores case.
-            edge_constraints: Allowed link forms, dictionary fields, and parts of speech.
+            edge_constraints: Allowed link forms, dictionary fields, and parts of
+                speech.
 
         Returns:
             A path including both endpoints, or None if either word or the graph
@@ -298,7 +357,17 @@ class IgraphSearch:
         word: str,
         edge_constraints: EdgeConstraints = EdgeConstraints(),
     ) -> tuple[str, ...]:
-        """Return legal outgoing neighbors for one word from the indexed graph."""
+        """List the words reached by one outgoing move from a dictionary key.
+
+        Args:
+            word: Source word, matched after lowercasing.
+            edge_constraints: Legal-link rules used to select the graph.
+
+        Returns:
+            Neighbor words in igraph's returned order, or an empty tuple when the word,
+            graph, or outgoing moves are unavailable. Parallel relation edges can repeat
+            a neighbor; this helper does not deduplicate them.
+        """
         word = word.lower()
         graph = self._get_graph(edge_constraints)
         word_id = self._word_to_id.get(word)
@@ -315,11 +384,23 @@ class IgraphSearch:
         target_words: Sequence[str],
         edge_constraints: EdgeConstraints = EdgeConstraints(),
     ) -> Float[np.ndarray, "n_starts n_targets"]:
-        """Return exact directed link counts for every requested word pair.
+        """Calculate exact directed move counts for a matrix of endpoint pairs.
 
-        Missing words and unreachable pairs retain ``numpy.inf``. Identical
-        words receive distance zero even when graph artifacts are unavailable.
+        Args:
+            start_words: Source words, one per output row; matching ignores case.
+            target_words: Destination words, one per output column; matching ignores
+                case.
+            edge_constraints: Legal-link rules shared by every requested pair.
+
+        Returns:
+            Float32 matrix (len(start_words), len(target_words)), with infinity for
+            missing words or unreachable pairs. Empty endpoint lists produce an empty
+            dimension. Known identical endpoints have distance zero. When the graph is
+            unavailable, equal lowercase strings also receive zero without lookup;
+            otherwise even equal strings must have entries in the vertex mapping.
         """
+        # Reserve every requested row/column pair, including unavailable or unreachable
+        # words.
         distances = np.full(
             (len(start_words), len(target_words)),
             np.inf,
@@ -336,6 +417,8 @@ class IgraphSearch:
                         distances[start_index, target_index] = 0.0
             return distances
 
+        # Remember original positions while excluding endpoint words absent from the
+        # vertex index.
         source_pairs = [
             (index, word_id)
             for index, word in enumerate(start_words)
@@ -360,6 +443,8 @@ class IgraphSearch:
                 mode="out",
             )
 
+        # Write computed values back into the original request layout; other cells stay
+        # infinite.
         distances[np.ix_(source_indices, target_indices)] = np.asarray(
             valid_distances,
             dtype=np.float32,

@@ -12,6 +12,11 @@ import {
     SELECTABLE_ENTRY_LEXICAL_KEYS_SET,
 } from './types';
 
+/**
+ * Enabled dictionary-section keys serialized as an object, with true for selected
+ * keys and no property for unselected keys. Like data/schema.ts SetLike, this is
+ * a JSON representation of a set rather than a map of true/false choices.
+ */
 type TrueJSON<T extends string> = {
     [K in T]?: true;
 };
@@ -38,6 +43,7 @@ export async function getWordRecord(
     exclusiveSenseLexicalFields: TrueJSON<SelectableExclusiveSenseLexicalKey> = {},
     exclusiveEntryLexicalFields: TrueJSON<SelectableExclusiveEntryLexicalKey> = {}
 ): Promise<WordRecord> {
+    // Normalize lookup spelling without changing the displayed token sent by the player.
     const queryWord = word.toLowerCase();
 
     const result = await db.query.dictionary.findFirst({
@@ -50,6 +56,7 @@ export async function getWordRecord(
         },
     });
 
+    // A missing dictionary row is an expected public lookup failure.
     if (!result) {
         throw new DictionaryRecordError(
             `Word "${queryWord}" is not in the dictionary. Choose another word.`
@@ -61,6 +68,7 @@ export async function getWordRecord(
     const selectedEntryLexicalFields = { ...sharedLexicalFields, ...exclusiveEntryLexicalFields };
     const selectedSenseLexicalFields = { ...sharedLexicalFields, ...exclusiveSenseLexicalFields };
 
+    // Track selected-field presence across both source levels before accepting the record.
     let noEntryLexicalFieldsFound = true;
     let noSenseLexicalFieldsFound = true;
 

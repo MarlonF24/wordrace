@@ -2,6 +2,13 @@ import * as React from "react"
 
 import { cn } from "@/lib/utils"
 
+/**
+ * Render a styled native input with its normal browser behavior.
+ *
+ * @param props - Native input props, including value/defaultValue and change handlers.
+ * @param props.className - Additional classes merged with the input styles.
+ * @param props.type - Native input type forwarded unchanged, such as text or password.
+ */
 function Input({ className, type, ...props }: React.ComponentProps<"input">) {
   return (
     <input

@@ -1,3 +1,9 @@
+"""Create shared database engines and session factories for the search service.
+
+Asynchronous sessions serve HTTP/database search. Synchronous sessions support
+example generation and bulk embedding reads. Connection callbacks register the
+pgvector conversions needed to exchange numeric vectors with PostgreSQL.
+"""
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
@@ -15,11 +21,24 @@ SYNC_ENGINE = create_engine(
 
 @event.listens_for(ASYNC_ENGINE.sync_engine, "connect")
 def async_driver_setup(dbapi_connection, connection_record):
+    """Register vector decoding whenever the asynchronous engine opens a connection.
+
+    Args:
+        dbapi_connection: SQLAlchemy's adapted asyncpg connection passed to the
+            ml.driver_setup registration helper.
+        connection_record: Pool bookkeeping supplied by SQLAlchemy; unused here.
+    """
     ml_driver_setup(dbapi_connection)
 
 
 @event.listens_for(SYNC_ENGINE, "connect")
 def sync_driver_setup(dbapi_connection, connection_record):
+    """Register vector decoding for each new psycopg2 connection.
+
+    Args:
+        dbapi_connection: Newly opened synchronous DBAPI connection.
+        connection_record: SQLAlchemy pool bookkeeping; unused here.
+    """
     register_sync_vector(dbapi_connection)
 
 

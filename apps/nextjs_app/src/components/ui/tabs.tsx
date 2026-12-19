@@ -6,6 +6,14 @@ import { Tabs as TabsPrimitive } from "radix-ui"
 
 import { cn } from "@/lib/utils"
 
+/**
+ * Provide a Radix tab group with orientation-aware layout.
+ *
+ * @param props - Radix Root props; value/defaultValue select the active tab.
+ * @param props.className - Classes merged into the group layout.
+ * @param props.orientation - horizontal by default; vertical changes list direction
+ * and the orientation data attribute used by descendant styles.
+ */
 function Tabs({
   className,
   orientation = "horizontal",
@@ -40,6 +48,14 @@ const tabsListVariants = cva(
   }
 )
 
+/**
+ * Arrange tab selectors with a filled or underline-style appearance.
+ *
+ * @param props - Radix List props forwarded to the selector container.
+ * @param props.className - Additional classes merged into the list.
+ * @param props.variant - default uses the filled background; line uses an underline
+ * presentation. Neither option changes tab selection behavior.
+ */
 function TabsList({
   className,
   variant = "default",
@@ -56,6 +72,10 @@ function TabsList({
   )
 }
 
+/**
+ * Render a selector whose Radix value matches one TabsContent value.
+ * Inherited trigger props control value/disabled; className adds to active-state styling.
+ */
 function TabsTrigger({
   className,
   ...props
@@ -75,6 +95,10 @@ function TabsTrigger({
   )
 }
 
+/**
+ * Render the panel associated with a matching Radix tab value.
+ * Inherited Content props retain Radix visibility/mounting behavior; className is merged.
+ */
 function TabsContent({
   className,
   ...props

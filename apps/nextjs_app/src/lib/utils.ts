@@ -1,12 +1,26 @@
 import { clsx, type ClassValue } from "clsx"
 import { twMerge } from "tailwind-merge"
 
+/**
+ * Combine conditional class values and resolve conflicting Tailwind utilities.
+ *
+ * @param inputs - Strings, arrays, or conditional objects accepted by clsx.
+ * @returns One class string; tailwind-merge resolves conflicting utility groups.
+ */
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
 const FALSY_VALUES = new Set<unknown>([false, null, undefined, "", " ", "[]", "{}"]);
 
+/**
+ * Recognize values treated as empty by dictionary/UI utilities.
+ *
+ * @param value - Arbitrary value to inspect without modifying it.
+ * @returns True for normal JavaScript falsy values, empty arrays/objects, and the
+ * explicit strings " ", "[]", and "{}". This is not a general trim operation:
+ * for example, two spaces are not the same special value as one space.
+ */
 export function isFalsy(value: unknown): boolean {
     if (FALSY_VALUES.has(value)) return true;
     if (Array.isArray(value)) return value.length === 0;
@@ -15,11 +29,12 @@ export function isFalsy(value: unknown): boolean {
 }
 
 /**
- * Assign a value while preserving the relationship between an object key and
- * the value type associated with that key.
+ * Assign one object property while keeping its key/value types related.
  *
- * This helper is useful when iterating over correlated unions, where TypeScript
- * cannot safely retain that relationship through a direct indexed assignment.
+ * @param obj - Object to modify in place.
+ * @param key - Property whose value type is selected by the generic key K.
+ * @param value - Value valid for that specific property, rather than any property of O.
+ * The return value is void; the original object receives the assignment.
  */
 export function setCorrUnionField<O extends object, K extends keyof O>(obj: O, key: K, value: O[K]) {
     obj[key] = value;

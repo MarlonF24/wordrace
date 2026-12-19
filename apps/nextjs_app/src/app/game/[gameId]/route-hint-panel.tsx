@@ -5,10 +5,23 @@ import { Badge } from "@/components/ui/badge";
 import { type RaceStep } from "@/lib/db/data";
 import { type GameMode } from "@/lib/game-modes";
 
+/**
+ * Display status returned by /api/search-difficulty: a distance category,
+ * No route for a completed failed search, or Offline for an unavailable result.
+ */
 type RouteHintCategory = "Hot" | "Warm" | "Cool" | "Cold" | "No route" | "Offline";
 
+/** Browser shape returned by the internal route-hint API. */
 type RouteHintResponse = {
+    /**
+     * Label rendered in the colored hint badge; thresholds are owned by the API's
+     * categoryForSteps function.
+     */
     category: RouteHintCategory;
+    /**
+     * Returned route's move count, or null for No route and Offline. A bounded
+     * search result may be longer than the actual shortest route.
+     */
     steps: number | null;
 };
 
@@ -60,12 +73,15 @@ export function RouteHintPanel({
     targetStep: RaceStep;
     mode: GameMode;
 }) {
+    // Keep display loading state separate from a valid No route or Offline response.
     const [hint, setHint] = useState<RouteHintResponse | null>(null);
     const [loading, setLoading] = useState(true);
 
     useEffect(() => {
+        // Give this word-position request its own cancellation signal.
         const controller = new AbortController();
 
+        // Keep genuine failures visible as Offline, but ignore requests canceled by cleanup.
         void fetchRouteHint(gameId, controller.signal)
             .then((routeHint) => setHint(routeHint))
             .catch((error) => {
@@ -80,9 +96,11 @@ export function RouteHintPanel({
                 }
             });
 
+        // Cancel stale work when the words change or the panel unmounts.
         return () => controller.abort();
     }, [gameId, startStep.word, targetStep.word]);
 
+    // Derive accessible display text without interpreting null as a zero-move route.
     const category = loading ? "Searching..." : hint?.category ?? "Offline";
     const detail = hint?.steps === null || hint?.steps === undefined
         ? mode === "collide" ? "collide search" : "route search"

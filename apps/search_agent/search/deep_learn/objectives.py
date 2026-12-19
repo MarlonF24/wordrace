@@ -1,4 +1,11 @@
-"""Distance objectives and training-only weights for controlled comparisons."""
+"""Define how distance and reachability errors train a word-pair model.
+
+A reachable pair has a nonnegative distance label; -1 means unreachable. Only
+reachable pairs contribute to distance regression. All pairs contribute to the
+binary reachability loss. Training can give rare distances more weight, while
+`DistanceMacroMAE` separately measures how well each observed distance group
+is predicted. Distance weights must be fitted on training labels only.
+"""
 
 from typing import Annotated, Literal
 
@@ -14,10 +21,22 @@ DISTANCE_BIN_MAX = 16
 
 
 class ObjectiveSettings(BaseModel, extra="forbid", frozen=True):
-    """Select regression loss and optional emphasis on rare training distances.
+    """Choose the two training errors and their relative importance.
 
-    Weighting uses sqrt(max_count/bin_count), capped by max_distance_weight.
-    Reachability class balance is unchanged. No validation/test counts are used.
+    Attributes:
+        regression: "smooth_l1" uses a quadratic error near zero and linear growth
+            for errors of at least one move; "mse" squares every distance error and
+            therefore penalizes large mistakes more strongly.
+        balance_distances: Give rare training-distance bins more weight. False gives
+            each reachable training row equal weight.
+        max_distance_weight: Upper limit for the rare-distance multiplier, at least
+            one. The uncapped multiplier is sqrt(largest_bin_count / this_bin_count).
+        reachability_weight: Multiplier for binary reachability loss before adding
+            it to distance loss. Zero leaves the classifier untrained, so its outputs
+            should not be interpreted as learned reachability estimates.
+        balance_reachability: Upweight reachable rows when they are the minority
+            within a batch. Uses max(unreachable_count / reachable_count, 1); it
+            does not downweight reachable rows when they are the majority.
     """
 
     regression: Literal["smooth_l1", "mse"] = "smooth_l1"
@@ -28,11 +47,29 @@ class ObjectiveSettings(BaseModel, extra="forbid", frozen=True):
 
 
 def distance_weights(labels: Tensor, settings: ObjectiveSettings) -> Tensor:
-    """Fit bounded distance-bin weights from training labels only."""
+    """Calculate the fixed weight for each distance bin from training labels.
+
+    Args:
+        labels: Training label vector. Negative labels are excluded from counts.
+        settings: Whether to balance distances and how large weights may become.
+
+    Returns:
+        A float tensor indexed by integer distances 0 through 15, with the last
+        index pooling 16 or more moves. Disabled balancing returns ones. Empty bins
+        use a count of one when calculating their bounded weight.
+
+    Example:
+        If distance 4 appears 400 times and distance 7 appears 100 times, their
+        uncapped weights are 1 and 2. Validation/test frequencies must not enter
+        this calculation.
+    """
+    # Count only actual distances; pool long routes without changing their labels.
     reachable = labels[labels >= 0].long().clamp_max(DISTANCE_BIN_MAX)
     counts = torch.bincount(reachable, minlength=DISTANCE_BIN_MAX + 1).float()
+    # Equal row influence is the control; rare-distance emphasis is optional.
     if not settings.balance_distances:
         return torch.ones_like(counts)
+    # Increase weights for rarer bins, limiting the influence of tiny groups.
     return (
         (counts.max() / counts.clamp_min(1))
         .sqrt()
@@ -41,20 +78,45 @@ def distance_weights(labels: Tensor, settings: ObjectiveSettings) -> Tensor:
 
 
 class DistanceObjective(nn.Module):
-    """Combine weighted reachable-distance regression with reachability BCE."""
+    """Combine reachable-distance errors with binary reachability errors.
+
+    Attributes:
+        settings: Loss choices and weighting rules from `ObjectiveSettings`.
+        weights: Fixed vector returned by `distance_weights`, stored as a model
+            buffer so it follows device moves and is retained in full checkpoints.
+    """
 
     weights: Tensor
 
     def __init__(self, settings: ObjectiveSettings, weights: Tensor) -> None:
-        """Store the declared objective and fixed training-derived weights."""
+        """Store the error rules and weights fitted from training labels.
+
+        Args:
+            settings: Selects regression form and the reachability-loss multiplier.
+            weights: One multiplier for each distance bin, in `distance_weights` order.
+                These values are fixed during optimization, not learned parameters.
+        """
         super().__init__()
         self.settings = settings
         self.register_buffer("weights", weights)
 
     def forward(self, prediction: CostPrediction, labels: Tensor) -> Tensor:
-        """Return a scalar joint loss, excluding unreachable rows from regression."""
+        """Calculate one differentiable combined loss for a batch.
+
+        Args:
+            prediction: Aligned distance estimates and raw reachability logits.
+            labels: Exact distance labels; -1 denotes an unreachable pair.
+
+        Returns:
+            Weighted mean regression error plus `settings.reachability_weight` times
+            binary cross entropy. Weights normalize the reachable regression term;
+            an all-unreachable batch contributes zero regression loss without dividing
+            by zero. Classification still uses all rows.
+        """
+        # Use the fixed bin weights only on reachable rows; -1 is not a distance target.
         reachable = labels >= 0
         weights = self.weights[labels.clamp(0, DISTANCE_BIN_MAX).long()] * reachable
+        # Choose how distance errors grow before averaging them with those weights.
         if self.settings.regression == "mse":
             errors = nn.functional.mse_loss(prediction.cost, labels, reduction="none")
         else:
@@ -62,11 +124,13 @@ class DistanceObjective(nn.Module):
                 prediction.cost, labels, reduction="none"
             )
         regression = (errors * weights).sum() / weights.sum().clamp_min(1)
+        # Rebalance reachable classification examples only when they are the minority.
         positive_weight = (
             ((~reachable).sum() / reachable.sum().clamp_min(1)).clamp_min(1)
             if self.settings.balance_reachability
             else None
         )
+        # Use raw logits for stable binary loss, including unreachable examples.
         classification = nn.functional.binary_cross_entropy_with_logits(
             prediction.reachable_logit, reachable.float(), pos_weight=positive_weight
         )
@@ -74,11 +138,20 @@ class DistanceObjective(nn.Module):
 
 
 class DistanceMacroMAE(Metric):
-    """Average distance MAE equally across observed reachable distance bins.
+    """Give each observed distance group equal influence on the reported MAE.
 
-    This complements ordinary MAE, which gives each row equal weight. Bins are
-    0 through 15 and 16-or-more; empty bins do not contribute. The accumulation
-    uses deterministic reductions and supports TorchMetrics state management.
+    MAE is mean absolute error in moves. Ordinary MAE weights each example equally;
+    this metric instead averages the MAE of the nonempty distance bins. Bins are
+    0 through 15 and 16-or-more. Unreachable labels and empty bins are excluded.
+
+    Attributes:
+        errors: Sum of absolute prediction errors for each distance bin.
+        counts: Number of reachable examples observed in each bin. Both states use
+            float64 accumulation and are combined across workers by TorchMetrics.
+
+    Example:
+        If distance-3 examples have MAE 1 and distance-7 examples have MAE 5, this
+        metric is 3 even when distance 3 occurs much more frequently.
     """
 
     def __init__(self) -> None:
@@ -96,7 +169,15 @@ class DistanceMacroMAE(Metric):
         )
 
     def update(self, predictions: Tensor, labels: Tensor) -> None:
-        """Add reachable rows using the same fixed bins as distance weighting."""
+        """Accumulate errors and counts for reachable examples in one batch.
+
+        Args:
+            predictions: Predicted distances, one per example, before rounding.
+            labels: Aligned exact distances, with negative values excluded. Values of
+                16 or more share the final bin; their original values still determine
+                the prediction error.
+        """
+        # Assign each reachable example to one bin; unreachable rows contribute zeros.
         reachable = labels >= 0
         membership = (
             nn.functional.one_hot(
@@ -104,10 +185,12 @@ class DistanceMacroMAE(Metric):
             ).double()
             * reachable[:, None]
         )
+        # Keep sums and counts across batches instead of averaging batch-level MAEs.
         self.errors += (membership * (predictions - labels).abs()[:, None]).sum(0)
         self.counts += membership.sum(0)
 
     def compute(self) -> Tensor:
         """Return equal-bin MAE, or NaN if no reachable rows were observed."""
+        # Average only observed bins so empty distances cannot artificially lower MAE.
         present = self.counts > 0
         return (self.errors[present] / self.counts[present]).mean().float()

@@ -4,10 +4,15 @@ import { RecordDisplay } from "./recordDisplay";
 import { type WordRecord } from "@/lib/db/dictionary/types";
 
 /**
- * Render one playable side of a race.
+ * Render the history and current dictionary record for one side of the race.
  *
- * A lane always has a history and a current dictionary record. Collide mode
- * renders two lanes with opposite `side` values.
+ * @param props - Persisted history, its current record, and the side being played.
+ * @param props.links - Nonempty RaceStep history in move order, including the root.
+ * @param props.record - Filtered WordRecord for the last history word.
+ * @param props.side - start places history on the left; target places it on the right
+ * and directs word clicks to the second history. Collide mode supplies both lanes.
+ * @returns History and dictionary panels for this lane.
+ * @throws Error when no last history word is available.
  */
 export function RaceLane({
     links,
@@ -18,10 +23,12 @@ export function RaceLane({
     record: WordRecord;
     side: "start" | "target";
 }) {
+    // Display the final saved step rather than the game's original endpoint.
     const lastWord = links.at(-1)?.word;
 
     if (!lastWord) throw new Error("Links should always have at least one step with a word");
 
+    // Place the history on its lane's outer edge to keep the current records adjacent.
     const historyComponent = (
         <aside className="hidden xl:block w-48 h-full overflow-hidden flex-none">
             <History 
@@ -31,6 +38,7 @@ export function RaceLane({
         </aside>
     );
 
+    // Key the record panel by word so a move creates a fresh dictionary view.
     const definitionComponent = (
         <div key={lastWord} className="flex-1 min-w-0 bg-background relative overflow-hidden flex flex-col h-full">
              <RecordDisplay 

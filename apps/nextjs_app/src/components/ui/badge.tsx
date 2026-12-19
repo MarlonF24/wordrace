@@ -26,6 +26,15 @@ const badgeVariants = cva(
   }
 )
 
+/**
+ * Render a compact status/value label with a selectable appearance.
+ *
+ * @param props - Native span props and the options below.
+ * @param props.className - Classes merged with the badge's selected appearance.
+ * @param props.variant - Appearance defined by badgeVariants; default is default.
+ * @param props.asChild - Apply props/classes to one child through Radix Slot when
+ * true; otherwise render a span. Children and other native span props are forwarded.
+ */
 function Badge({
   className,
   variant = "default",

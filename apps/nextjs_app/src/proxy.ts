@@ -3,10 +3,12 @@ import type { NextRequest } from 'next/server';
 import { SETTINGS } from './settings';
 
 /**
- * Ensure every page request has a stable anonymous player identity.
+ * Set or refresh the browser's anonymous player identity on application pages.
  *
- * The ID is stored in an HTTP-only cookie and is used by server actions to find
- * or create the player row without exposing credentials or account state.
+ * @param request - Incoming page request, potentially containing a playerId cookie.
+ * @returns A passthrough response carrying the existing ID or a newly generated UUID.
+ * The cookie is HTTP-only, valid throughout the site, and lasts the configured
+ * number of days. Database player creation occurs later in RootLayout.
  */
 export function proxy(request: NextRequest) {
   const existingId = request.cookies.get('playerId')?.value;

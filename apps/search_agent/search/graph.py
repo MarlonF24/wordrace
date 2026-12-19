@@ -84,14 +84,28 @@ def export_edges(out_dir: Path) -> None:
 
 
 def export_graph(output_dir: Path) -> None:
-    """Export node and edge parquet files as one consistent graph snapshot."""
+    """Write node and relation Parquets from the current database vocabulary.
+
+    Args:
+        output_dir: Destination directory, created if needed. Export IDs before
+            edges so both artifacts use the sorted-embedding-word vertex mapping.
+
+    Existing artifact filenames are overwritten. Node and edge queries require a
+    consistent source database during export; they are not one combined snapshot query.
+    """
     output_dir.mkdir(exist_ok=True, parents=True)
     export_ids(output_dir)
     export_edges(output_dir)
 
 
 def preview_graph_data(data_dir: Path, num_rows: int = 10) -> None:
-    """Print a bounded preview of exported node and edge rows."""
+    """Print a small sample of available graph artifacts without running an export.
+
+    Args:
+        data_dir: Directory containing the node and edge Parquets.
+        num_rows: Maximum rows displayed from each file. Missing files produce a
+            diagnostic message; only the requested preview is collected.
+    """
     nodes_path = data_dir / GRAPH_NODES_FILENAME
     edges_path = data_dir / GRAPH_EDGES_FILENAME
 
@@ -113,7 +127,16 @@ def preview_graph_data(data_dir: Path, num_rows: int = 10) -> None:
 
 
 def export_graph_for_gephi(output_dir: Path) -> None:
-    """Export a small two-hop neighborhood for optional Gephi inspection."""
+    """Export a small graph around apple for optional visual inspection in Gephi.
+
+    Args:
+        output_dir: Directory containing the node/edge Parquets and receiving
+            apple_neighborhood.graphml. Both displayed/base-form edge rows are read
+            together; this is a visualization helper, not a game-profile measurement.
+
+    The selected vertices lie within two outgoing hops of apple. Missing source
+    artifacts or a vocabulary without apple are not silently replaced by another root.
+    """
     # Build the complete directed graph from the current parquet snapshot.
     nodes_df = pl.read_parquet(output_dir / GRAPH_NODES_FILENAME)
     edges_df = pl.read_parquet(output_dir / GRAPH_EDGES_FILENAME)

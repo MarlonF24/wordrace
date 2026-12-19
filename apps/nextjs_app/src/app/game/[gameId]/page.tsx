@@ -9,15 +9,25 @@ import { ErrorDisplay } from './error-display';
 import { RouteHintPanel } from './route-hint-panel';
 
 /**
- * Render the active game for the current player.
+ * Load one player's saved race and render its current dictionary lanes.
  *
- * This loader owns the player/game link query, current dictionary-record loads,
- * and the normal-vs-collide layout decision.
+ * Normal mode loads only the current start record. Collide mode loads both current
+ * records concurrently. Expected missing-dictionary errors produce a recoverable
+ * page; unexpected failures remain exceptions.
+ *
+ * @param props - Next.js dynamic-route input.
+ * @param props.params - Promise resolving to gameId from /game/[gameId]. The player
+ * comes from the browser cookie, not from route parameters.
+ * @returns The game header, optional hint/completion UI, and one or two lanes.
+ * @throws Error when the player has not joined, the game is missing, or a required
+ * history is empty. The page does not automatically join unknown players.
  */
 export default async function GamePage({ params }: { params: Promise<{ gameId: string }> }) {
+    // Resolve the route's game ID and the cookie identity independently.
     const { gameId } = await params;
     const playerId = await getPlayerId();
 
+    // Load only this player's membership, together with the game's shared rules.
     const result = await DATA_DB.db.query.gamePlayerLink.findFirst({
         where: { gameId, playerId },
         with: {
@@ -25,12 +35,14 @@ export default async function GamePage({ params }: { params: Promise<{ gameId: s
         },
     });
 
+    // A page load must not silently create or join an unknown membership.
     if (!result || !result.game) {
         throw new Error('Game or player link not found');
     }
 
     const { game, ...gamePlayerLink } = result;
 
+    // Keep the two persisted histories separate; each must contain its initial word.
     const startLinks: DATA_DB.RaceStep[] = gamePlayerLink.startLinks;
 
     if (startLinks.length === 0) {
@@ -42,10 +54,12 @@ export default async function GamePage({ params }: { params: Promise<{ gameId: s
         throw new Error('Target links should have been initialized on joinGame for collide mode, found empty');
     }
 
+    // The latest step on each side determines the current dictionary record and hint.
     const currStartStep = startLinks[startLinks.length - 1];
     const currTargetStep = targetLinks[targetLinks.length - 1];
     const currStartWord = currStartStep.word;
 
+    // Start the mandatory record lookup before optionally loading the collide lane.
     const startRecordPromise = getRecordForGame(game, currStartWord);
 
     let startRecord: WordRecord;
@@ -67,6 +81,7 @@ export default async function GamePage({ params }: { params: Promise<{ gameId: s
         throw error;
     }
 
+    // Choose a single playable history in normal mode or two in collide mode.
     let raceLanes;
     if (game.mode === 'collide') {
         if (!targetRecord) {
@@ -145,7 +160,13 @@ export default async function GamePage({ params }: { params: Promise<{ gameId: s
     );
 }
 
-/** Explain that a persisted game can no longer load its current dictionary row. */
+/**
+ * Explain that a saved game can no longer load its current dictionary word.
+ *
+ * @param props - Expected lookup failure suitable for display.
+ * @param props.message - Public message from DictionaryRecordError.
+ * @returns A recovery page linking to the new-game form.
+ */
 function UnavailableDictionaryRecord({ message }: { message: string }) {
     return (
         <main className="min-h-[calc(100vh-3.5rem)] grid place-items-center p-6">
@@ -164,7 +185,15 @@ function UnavailableDictionaryRecord({ message }: { message: string }) {
 }
 
 /**
- * Render collide mode as two independent lanes that meet when their histories share a word.
+ * Render the two outward-moving histories of a collide game side by side.
+ *
+ * @param props - Both histories and their currently selected dictionary records.
+ * @param props.startLinks - Nonempty RaceStep history from the game's start word.
+ * @param props.targetLinks - Nonempty RaceStep history from its target word.
+ * @param props.startRecord - Filtered WordRecord for the latest start-side word.
+ * @param props.targetRecord - Filtered WordRecord for the latest target-side word.
+ * @returns Two RaceLane views. Completion is calculated from persisted histories,
+ * not by this layout component.
  */
 const DoubleLane = ({
     startLinks,

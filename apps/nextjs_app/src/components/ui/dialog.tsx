@@ -1,3 +1,9 @@
+/**
+ * Style Radix dialog primitives for application dialogs.
+ * Inherited React.ComponentProps<typeof DialogPrimitive.*> retain Radix's open,
+ * focus, accessibility, and dismissal behavior. The wrappers add classes and the
+ * explicit close-button options documented on DialogContent/DialogFooter.
+ */
 "use client"
 
 import * as React from "react"
@@ -7,30 +13,35 @@ import { Dialog as DialogPrimitive } from "radix-ui"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 
+/** Provide Radix dialog state; props such as open/onOpenChange are forwarded. */
 function Dialog({
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Root>) {
   return <DialogPrimitive.Root data-slot="dialog" {...props} />
 }
 
+/** Forward trigger props to the element that requests opening its parent Dialog. */
 function DialogTrigger({
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Trigger>) {
   return <DialogPrimitive.Trigger data-slot="dialog-trigger" {...props} />
 }
 
+/** Render dialog children through the Radix portal using its inherited container props. */
 function DialogPortal({
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Portal>) {
   return <DialogPrimitive.Portal data-slot="dialog-portal" {...props} />
 }
 
+/** Forward props to a control that closes the surrounding Radix Dialog. */
 function DialogClose({
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Close>) {
   return <DialogPrimitive.Close data-slot="dialog-close" {...props} />
 }
 
+/** Render the dimmed backdrop; className augments the default fixed overlay styles. */
 function DialogOverlay({
   className,
   ...props
@@ -47,6 +58,15 @@ function DialogOverlay({
   )
 }
 
+/**
+ * Render modal content in a portal with an overlay and optional corner close control.
+ *
+ * @param props - Radix Content props, including children and dismissal handlers.
+ * @param props.className - Classes merged into the centered content panel.
+ * @param props.children - Dialog body, normally including an accessible DialogTitle.
+ * @param props.showCloseButton - Show the corner X button when true (default).
+ * False removes that button; inherited Radix dismissal behavior is not disabled.
+ */
 function DialogContent({
   className,
   children,
@@ -81,6 +101,7 @@ function DialogContent({
   )
 }
 
+/** Group the dialog title and description; native div props/className are forwarded. */
 function DialogHeader({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
@@ -91,6 +112,14 @@ function DialogHeader({ className, ...props }: React.ComponentProps<"div">) {
   )
 }
 
+/**
+ * Arrange dialog actions and optionally append a Close button.
+ *
+ * @param props - Native div props for the footer, including its action children.
+ * @param props.className - Classes merged into the responsive action layout.
+ * @param props.children - Caller-supplied action controls.
+ * @param props.showCloseButton - Append an outline Close button when true; default false.
+ */
 function DialogFooter({
   className,
   showCloseButton = false,
@@ -118,6 +147,7 @@ function DialogFooter({
   )
 }
 
+/** Style Radix's accessible dialog title while forwarding its title props. */
 function DialogTitle({
   className,
   ...props
@@ -131,6 +161,7 @@ function DialogTitle({
   )
 }
 
+/** Style the accessible explanatory text associated with the surrounding dialog. */
 function DialogDescription({
   className,
   ...props

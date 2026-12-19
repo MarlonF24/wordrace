@@ -62,7 +62,13 @@ BENCHMARK_OUTPUT_DIR = Path(__file__).parent / "benchmark_results"
 
 @dataclass(frozen=True)
 class BenchmarkProfile:
-    """Name one complete, reusable set of graph-edge constraints."""
+    """Name one complete set of game rules shared by compared searches.
+
+    Attributes:
+        name: Stable readable label written into result tables and resume keys.
+        edge_constraints: Raw/lemma mode, allowed dictionary sections, and contextual
+            token POS values used by both the exact reference and candidate algorithms.
+    """
 
     name: str
     edge_constraints: EdgeConstraints
@@ -70,7 +76,15 @@ class BenchmarkProfile:
 
 @dataclass(frozen=True)
 class BenchmarkAlgorithm:
-    """Name one search configuration and identify learned-model warmups."""
+    """Associate a result-table identifier with one configured database search.
+
+    Attributes:
+        name: Identifier used to select this configuration and group its results.
+        search: GeneralizedShortestPathSearch containing the scorer and queue/cost
+            limits; each benchmark call supplies its separate expansion budget.
+        uses_learned_model: Whether to run untimed learned-model warm-up for this
+            configuration before measuring a suite. It does not choose an architecture.
+    """
 
     name: str
     search: GeneralizedShortestPathSearch
@@ -79,7 +93,41 @@ class BenchmarkAlgorithm:
 
 @dataclass(frozen=True)
 class BenchmarkResult:
-    """Store one timed algorithm result with its exact-search comparison."""
+    """Preserve the outcome and timing of one algorithm on one endpoint pair.
+
+    A status of no_route means this bounded algorithm found no valid result; the
+    exact reference's exact_cost independently records whether a route exists.
+
+    Attributes:
+        stage: Name of the benchmark phase, such as screening or a finalist suite.
+        mode: regular searches start-to-target; collide finds a shared descendant.
+        profile: BenchmarkProfile.name identifying the shared legal-link rules.
+        algorithm: BenchmarkAlgorithm.name identifying the tested configuration.
+        max_cost: Exclusive configured cost cap for a regular path or each collide lane.
+        lemmatized: Whether allowed links point to base forms rather than displayed
+            words.
+        lexical_fields: Comma-separated enabled dictionary-field names, sorted for
+            output.
+        available_pos: Comma-separated enabled Wink token tags, sorted for output.
+        start_word: First endpoint of this case.
+        target_word: Destination in regular mode or second root in collide mode.
+        status: success for a valid returned endpoint/meeting, no_route for no valid
+            result, or error when the candidate search raised an exception.
+        start_path: Returned start-side words including root and endpoint, or None.
+        target_path: Returned target-to-meeting words for collide mode, otherwise None.
+        start_links: Moves in start_path, excluding its initial word, or None.
+        target_links: Moves in the collide target_path, or None in regular/failure
+            cases.
+        combined_links: start_links plus any target_links, or None without a route.
+        exact_cost: Minimum move count from igraph under the same rules; None means
+            the reference found no route or lacked required graph/word data.
+        optimality: exact_cost / combined_links, so 1 is optimal and a smaller value
+            means a longer route. Zero-cost exact/returned routes use 1; unavailable
+            comparisons use None.
+        duration_ms: Wall-clock milliseconds for the candidate call and result
+            interpretation, excluding exact-reference search and prior warm-up.
+        error: Exception type and message for error status, otherwise None.
+    """
 
     stage: str
     mode: SearchMode
@@ -116,7 +164,32 @@ class BenchmarkResult:
 
 @dataclass(frozen=True)
 class ComparisonSummary:
-    """Aggregate reachable-case quality, latency, and failures."""
+    """Aggregate comparable benchmark cases without hiding failures.
+
+    Rows are grouped by stage, mode, profile, algorithm, and max_cost. Statistics
+    with no contributing cases use zero; inspect their counts before interpretation.
+
+    Attributes:
+        stage: Benchmark phase shared by this group.
+        mode: regular or collide operation.
+        profile: Identifier for shared legal-link rules.
+        algorithm: Identifier for the tested search configuration.
+        max_cost: Shared exclusive path/per-lane cost cap.
+        total_cases: Number of raw cases in the group, including errors and no-route
+            calls.
+        reachable_cases: Cases for which the exact reference produced a finite cost.
+        successes: Reachable cases where the candidate returned a valid route/meeting.
+        reachable_success_rate: successes / reachable_cases, or zero with no reachable
+            cases.
+        mean_duration_ms: Mean call time over non-exception results, including exhausted
+            no-route calls. Error durations do not contribute.
+        p50_duration_ms: Median of those same measured call durations.
+        p95_duration_ms: 95th percentile of those same call durations.
+        mean_path_length: Mean combined move count over successful reachable cases.
+        mean_optimality: Mean exact/returned move-count ratio over successful
+            comparisons.
+        exception_count: Number of raw cases with error status.
+    """
 
     stage: str
     mode: SearchMode
@@ -140,7 +213,16 @@ def make_profile(
     lexical_fields: frozenset[SelectableLexicalKey],
     available_pos: frozenset[WinkPosTag],
 ) -> BenchmarkProfile:
-    """Build a profile whose name states every varied graph dimension."""
+    """Create a profile whose label identifies every varied game-rule dimension.
+
+    Args:
+        lemmatized: Select clicked words' base-form or displayed-form links.
+        lexical_fields: Dictionary sections whose outgoing tokens may be followed.
+        available_pos: Allowed Wink tags of clicked tokens in source text.
+
+    Returns:
+        Named BenchmarkProfile reusable by exact and database searches.
+    """
     link_name = "lemma" if lemmatized else "raw"
     fields_name = "glosses" if lexical_fields == GLOSSES_ONLY else "all-fields"
     pos_name = "all-pos" if available_pos == ALL_POS else "collide-pos"
@@ -183,7 +265,16 @@ def _learned_astar(
     heuristic_weight: float = 1.0,
     unreachable_penalty: float = 0.0,
 ) -> BenchmarkAlgorithm:
-    """Build one named learned A-star benchmark configuration."""
+    """Build a named A-star configuration using the serving cost model.
+
+    Args:
+        name: Identifier for benchmark tables and manual selection.
+        heuristic_weight: Multiplier of predicted remaining cost in AStarScorer.
+        unreachable_penalty: Extra cost scaled by predicted unreachability probability.
+
+    Returns:
+        BenchmarkAlgorithm flagged for untimed learned-model warm-up.
+    """
     return BenchmarkAlgorithm(
         name=name,
         search=GeneralizedShortestPathSearch.best_first_search(
@@ -204,7 +295,16 @@ def _embedding_astar(
     heuristic_weight: float = 1.0,
     batch_size: int = 1,
 ) -> BenchmarkAlgorithm:
-    """Build one named embedding A-star benchmark configuration."""
+    """Build a named A-star configuration using semantic-vector similarity.
+
+    Args:
+        name: Identifier written into benchmark results.
+        heuristic_weight: Multiplier of the embedding heuristic in queue priorities.
+        batch_size: Maximum queued words expanded together in one iteration.
+
+    Returns:
+        BenchmarkAlgorithm with an unrestricted queue and the default cost cap.
+    """
     return BenchmarkAlgorithm(
         name=name,
         search=GeneralizedShortestPathSearch(
@@ -300,7 +400,18 @@ def select_algorithms(
     algorithms: Sequence[BenchmarkAlgorithm],
     selected_names: Collection[str],
 ) -> tuple[BenchmarkAlgorithm, ...]:
-    """Return manually selected algorithms and reject unknown names."""
+    """Resolve requested algorithm names without changing their iteration order.
+
+    Args:
+        algorithms: Available named search configurations.
+        selected_names: Identifiers to retain; repeated identifiers remain repeated.
+
+    Returns:
+        Tuple of the matching configurations in selected_names iteration order.
+
+    Raises:
+        ValueError: At least one requested identifier is unavailable.
+    """
     algorithms_by_name = {algorithm.name: algorithm for algorithm in algorithms}
     unknown_names = set(selected_names).difference(algorithms_by_name)
     if unknown_names:
@@ -314,7 +425,17 @@ async def _sample_embedding_words(
     rng: np.random.Generator,
     word_pattern: str,
 ) -> tuple[str, ...]:
-    """Return a repeatable PostgreSQL sample of embedded ordinary words."""
+    """Sample database words reproducibly from a specified spelling pattern.
+
+    Args:
+        session: Open PostgreSQL session containing the embeddings table.
+        sample_size: Maximum number of word rows to return.
+        rng: NumPy generator supplying a seed to PostgreSQL's session-local random().
+        word_pattern: PostgreSQL regular expression matched against each word key.
+
+    Returns:
+        Tuple of sampled words. Fewer rows can be returned if too few match.
+    """
     await session.execute(select(func.setseed(float(rng.uniform(-1.0, 1.0)))))
     rows = await session.execute(
         select(Embeddings.word)
@@ -481,7 +602,19 @@ async def exact_cost(
     target: str,
     profile: BenchmarkProfile,
 ) -> int | None:
-    """Return the exact regular or combined collide link count."""
+    """Obtain the minimum regular or combined collide move count for one case.
+
+    Args:
+        mode: Which of the two graph-search operations to use.
+        exact_search: Reused IgraphSearch with its graph caches.
+        start: Source word or first collide root.
+        target: Regular destination or second collide root.
+        profile: Legal-link constraints applied by the reference search.
+
+    Returns:
+        Minimum number of moves, excluding initial words, or None when no route
+        is returned. The exact reference does not use candidate expansion budgets.
+    """
     if mode == "regular":
         result = await exact_search.search_regular(
             start,
@@ -508,7 +641,20 @@ async def _run_search(
     profile: BenchmarkProfile,
     max_expansions: int,
 ) -> SearchResult | None:
-    """Dispatch one benchmark call to the selected search mode."""
+    """Invoke one candidate with the same case rules and budget as its competitors.
+
+    Args:
+        mode: regular or collide method to call.
+        algorithm: Configured candidate database search, not its benchmark label.
+        start: First endpoint word.
+        target: Regular destination or second collide root.
+        profile: Shared game rules applied to the candidate.
+        max_expansions: Number of outgoing-word reads allowed across the operation.
+
+    Returns:
+        The candidate's route/meeting result or None. Exceptions propagate for the
+        timing wrapper to record rather than being converted to a no-route result.
+    """
     if mode == "regular":
         return await algorithm.search_regular(
             start,
@@ -535,7 +681,21 @@ def _paths_and_cost(
     int | None,
     bool,
 ]:
-    """Extract lane paths, link counts, and endpoint validity."""
+    """Extract route words and move counts and check their terminal words.
+
+    Args:
+        mode: Whether a regular or collide result is expected.
+        result: Candidate response, or None when it found no route.
+        target: Requested destination, lowercased for the regular endpoint check.
+
+    Returns:
+        Start path, target path, start moves, target moves, and validity flag.
+        A valid collide result ends both paths at the same word. This helper checks
+        endpoints, not each edge; legal-edge traversal belongs to the search itself.
+
+    Raises:
+        TypeError: A collide request returned only a regular-search result.
+    """
     if result is None:
         return None, None, None, None, False
 

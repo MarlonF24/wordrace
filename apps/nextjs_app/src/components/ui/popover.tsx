@@ -5,18 +5,28 @@ import { Popover as PopoverPrimitive } from "radix-ui"
 
 import { cn } from "@/lib/utils"
 
+/** Provide Radix popup state, forwarding inherited open/onOpenChange props. */
 function Popover({
   ...props
 }: React.ComponentProps<typeof PopoverPrimitive.Root>) {
   return <PopoverPrimitive.Root data-slot="popover" {...props} />
 }
 
+/** Forward props to the control that toggles its parent Popover. */
 function PopoverTrigger({
   ...props
 }: React.ComponentProps<typeof PopoverPrimitive.Trigger>) {
   return <PopoverPrimitive.Trigger data-slot="popover-trigger" {...props} />
 }
 
+/**
+ * Render a styled popup in a portal relative to its trigger or anchor.
+ *
+ * @param props - Radix Content props, including children and dismissal behavior.
+ * @param props.className - Classes merged into the popup panel.
+ * @param props.align - Alignment along the anchor edge; center by default.
+ * @param props.sideOffset - Gap from the anchor edge in pixels; default 4.
+ */
 function PopoverContent({
   className,
   align = "center",
@@ -39,12 +49,14 @@ function PopoverContent({
   )
 }
 
+/** Forward props to an optional positioning anchor separate from the trigger. */
 function PopoverAnchor({
   ...props
 }: React.ComponentProps<typeof PopoverPrimitive.Anchor>) {
   return <PopoverPrimitive.Anchor data-slot="popover-anchor" {...props} />
 }
 
+/** Group popup heading text in a vertical container; native div props are forwarded. */
 function PopoverHeader({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
@@ -55,6 +67,7 @@ function PopoverHeader({ className, ...props }: React.ComponentProps<"div">) {
   )
 }
 
+/** Render the popup's styled title div; className augments its heading styling. */
 function PopoverTitle({ className, ...props }: React.ComponentProps<"h2">) {
   return (
     <div
@@ -65,6 +78,7 @@ function PopoverTitle({ className, ...props }: React.ComponentProps<"h2">) {
   )
 }
 
+/** Render explanatory popup text with native paragraph props and merged className. */
 function PopoverDescription({
   className,
   ...props

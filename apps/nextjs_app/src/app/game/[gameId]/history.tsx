@@ -2,10 +2,20 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { type RaceStep } from "@/lib/db/data"
 import { cn } from "@/lib/utils"
 
+/**
+ * Format the elapsed time between two consecutive saved history entries.
+ *
+ * @param current - Later RaceStep, with a Unix-epoch timestamp in milliseconds.
+ * @param previous - Immediately preceding RaceStep in the same lane.
+ * @returns Truncated seconds with one decimal below a minute, otherwise minutes
+ * and whole seconds. This measures the gap between moves, not total race time.
+ */
 function formattedTimeTaken(current: RaceStep, previous: RaceStep) {
+    // Compare consecutive saved timestamps, not the current browser clock.
     const diffMs = current.timestamp - previous.timestamp
     const diffSeconds = Math.floor(diffMs / 1000)
     
+    // Use tenths for short gaps and whole minutes/seconds for longer gaps.
     if (diffSeconds < 60) {
         const tenths = Math.floor((diffMs % 1000) / 100)
         return `${diffSeconds}.${tenths}s`
@@ -16,6 +26,15 @@ function formattedTimeTaken(current: RaceStep, previous: RaceStep) {
     return `${minutes}m ${seconds}s`
 }
 
+/**
+ * Show one lane's saved words and time spent before each move.
+ *
+ * @param props - History to display and optional layout classes.
+ * @param props.currentLinks - RaceStep array in oldest-to-newest order. The first
+ * word is labeled Start; the heading count includes that initial entry.
+ * @param props.className - Classes merged into the history card's outer styling.
+ * @returns A scrollable history card; this view does not change saved moves.
+ */
 export function History({ currentLinks, className }: { currentLinks: RaceStep[], className?: string }) {
     if (!currentLinks) return null
 
@@ -30,6 +49,7 @@ export function History({ currentLinks, className }: { currentLinks: RaceStep[],
                 {currentLinks.map((step, index) => {
                     const isStart = index === 0
                     
+                    // The initial word has no preceding move; later rows show the saved time gap.
                     const previousStep = currentLinks[index - 1]
                     
                     const timeTaken = previousStep

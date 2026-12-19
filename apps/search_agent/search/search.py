@@ -100,7 +100,15 @@ async def get_links(
 
 
 def validate_max_expansions(max_expansions: int) -> None:
-    """Reject a negative outgoing-link read budget."""
+    """Require a nonnegative outgoing-word-read budget.
+
+    Args:
+        max_expansions: Number of source-word expansions allowed for one operation.
+            Zero permits only shortcuts that need no link reads.
+
+    Raises:
+        ValueError: max_expansions is negative.
+    """
     if max_expansions < 0:
         raise ValueError("max_expansions must be non-negative.")
 
@@ -125,9 +133,21 @@ def make_budgeted_link_reader(
         ValueError: ``max_expansions`` is negative.
     """
     validate_max_expansions(max_expansions)
+    # Keep one mutable word-read budget shared by every call to the returned reader.
     remaining_expansions = max_expansions
 
     async def read_links(words: Sequence[str]) -> tuple[LinkBatch, bool]:
+        """Read only the ordered prefix that fits the operation's remaining budget.
+
+        Args:
+            words: Source words in requested priority order. Repeated reads still
+                consume
+                the shared word budget; this helper does not cache earlier expansions.
+
+        Returns:
+            Outgoing links for the queried prefix and whether the budget is exhausted.
+            The remaining count is shared by every call to this returned closure.
+        """
         nonlocal remaining_expansions
         if not words:
             return {}, remaining_expansions == 0
@@ -165,19 +185,18 @@ class NodePair(NamedTuple):
 
 @dataclass(slots=True, eq=False)
 class Frontier:
-    """Track discovered paths and words waiting to be searched from one endpoint.
+    """Keep the cheapest discovered path per word and the words awaiting expansion.
 
-    Expanding a word means reading its outgoing dictionary links. ``_open``
-    (the OPEN set) queues words for expansion; lower scores are searched first.
-    Each word appears in the queue at most once.
-
-    ``best_by_word`` keeps the cheapest path found to each word, even after it
-    leaves the queue. A cheaper path can put that word back in the queue. Merely
-    finding it again at the same or a higher cost does not repeat the search.
+    Expansion means reading a word's outgoing links. A cheaper later path can reopen
+    a previously expanded word; equal or more expensive paths do not repeat its work.
 
     Attributes:
-        root: Initial word for this side, with cost zero and no previous node.
-        best_by_word: Cheapest discovered node keyed by word.
+        root: Initial SearchNode for this lane, with zero cost/depth and no parent.
+        _open: Priority queue containing at most one expansion candidate per word.
+            Lower numeric scores are processed first; the node itself is obtained
+            from best_by_word so an obsolete path cannot replace a cheaper one.
+        best_by_word: Cheapest discovered SearchNode for each word, including words
+            already expanded or removed by a queue-size limit.
     """
 
     root: SearchNode
@@ -363,7 +382,13 @@ class Frontier:
 
 
 class CollideFrontiers(NamedTuple):
-    """Start and target frontiers participating in one collide search."""
+    """Pair the two lanes that expand toward a common dictionary word.
+
+    Attributes:
+        start: Frontier whose paths begin at the game's start word.
+        target: Frontier whose paths begin at the game's target word. It follows
+            outgoing links too; it does not traverse a reversed graph.
+    """
 
     start: Frontier
     target: Frontier
@@ -374,14 +399,26 @@ class CollideFrontiers(NamedTuple):
 
 
 class GeneralizedShortestPathSearch:
-    """Search dictionary links in the order chosen by a scoring strategy.
+    """Explore database dictionary links in the order chosen by a scoring strategy.
 
-    Keep the cheapest path found to each word and search it again if a cheaper
-    path appears later. Regular mode searches toward a fixed target; collide
-    mode searches from both endpoints for a shared word.
+    The search remembers the cheapest path to each word and reopens it after strict
+    improvement. Regular mode aims at a fixed target; collide mode expands outward
+    from both initial words until their discovered paths meet. Scores can help order
+    work without being mathematically safe bounds on the remaining route length.
 
-    Cost, queue size, and expansion limits can stop work before every route has
-    been considered. Results are the best routes found within those limits.
+    Attributes:
+        scorer: Strategy that binds an endpoint and assigns numeric priorities to
+            discovered paths. Smaller values are expanded first.
+        queue_limit: Maximum pending entries retained per lane; None keeps them all.
+            Discarding entries limits completeness even if the scorer is accurate.
+        batch_size: Maximum queued words expanded together; None expands the whole
+            current queue before admitting its children.
+        max_cost: Exclusive move-cost limit for a regular path or each collide lane.
+            With unit moves, 8 permits at most 7 moves per lane. A collide solution
+            can therefore contain more than 7 moves across its two lanes combined.
+
+    Returned routes are the best found within these limits and the per-operation
+    expansion budget; learned or beam configurations need not find an exact optimum.
     """
 
     def __init__(
@@ -406,6 +443,8 @@ class GeneralizedShortestPathSearch:
             ValueError: A queue or batch limit is non-positive, or ``max_cost``
                 is non-finite or non-positive.
         """
+        # Reject invalid retention, batching, and cost limits before constructing search
+        # state.
         if queue_limit is not None and queue_limit <= 0:
             raise ValueError("queue_limit must be positive or None.")
         if batch_size is not None and batch_size <= 0:
@@ -413,6 +452,7 @@ class GeneralizedShortestPathSearch:
         if not math.isfinite(max_cost) or max_cost <= 0:
             raise ValueError("max_cost must be finite and positive.")
 
+        # Retain the settings used by both public route-search operations.
         self.scorer = scorer
         self.queue_limit = queue_limit
         self.batch_size = batch_size
@@ -552,11 +592,15 @@ class GeneralizedShortestPathSearch:
         self,
         best_solution: NodePair | None,
     ) -> float:
-        """Return the exclusive per-lane threshold under an incumbent.
+        """Bound lane cost using the configured cap and best known meeting.
 
-        A lane's accumulated cost lower-bounds any collision containing that
-        path. Current opposite-root scores do not lower-bound the cost of a
-        common descendant and therefore remain ordering-only.
+        Args:
+            best_solution: Lowest combined-cost meeting found so far, or None before one
+                is known. A lane at that combined cost cannot improve the full solution.
+
+        Returns:
+            Exclusive per-lane limit. Opposite-root heuristic scores do not bound the
+            cost to a future common descendant, so they are not used to discard paths.
         """
         if best_solution is None:
             return self.max_cost
@@ -567,7 +611,16 @@ class GeneralizedShortestPathSearch:
         frontier: Frontier,
         target: str,
     ) -> float:
-        """Return the exclusive configured or incumbent cost threshold."""
+        """Limit continuation costs using the best target path found so far.
+
+        Args:
+            frontier: Discovered paths for this regular-search operation.
+            target: Lowercase destination used to find the current best target node.
+
+        Returns:
+            Smaller of the configured exclusive max_cost and the known target-path cost,
+            or just max_cost when the target has not been discovered.
+        """
 
         incumbent = frontier.best_by_word.get(target)
         if incumbent is None:
@@ -649,7 +702,18 @@ class GeneralizedShortestPathSearch:
         start_scorer: TargetBoundScorer,
         target_scorer: TargetBoundScorer,
     ) -> TargetBoundScorer:
-        """Select the fixed-root scorer prepared for one collide lane."""
+        """Choose the scorer prepared for this lane's fixed opposite root.
+
+        Args:
+            frontier: Lane whose pending words are being scored.
+            frontiers: Named start and target lanes identifying which one is active.
+            start_scorer: Batch scorer prepared against the original target root.
+            target_scorer: Batch scorer prepared against the original start root.
+
+        Returns:
+            start_scorer for the start lane, otherwise target_scorer. The scoring target
+            does not move when the opposite lane discovers a new word.
+        """
         return start_scorer if frontier is frontiers.start else target_scorer
 
     async def _search_collide(

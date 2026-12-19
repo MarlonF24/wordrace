@@ -1,3 +1,9 @@
+/**
+ * Configure Drizzle migration generation for dictionary and live-game schemas.
+ * Connection values come from SETTINGS and are URL-encoded individually. schema
+ * selects the two TypeScript definitions, out selects the migration directory, and
+ * schemaFilter excludes unrelated PostgreSQL schemas such as ml.
+ */
 import { defineConfig } from 'drizzle-kit';
 import { SETTINGS } from './src/settings';
 

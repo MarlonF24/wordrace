@@ -1,6 +1,14 @@
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 
+/**
+ * Display an entry-level part-of-speech label without changing click rules.
+ *
+ * @param props - Source entry label and optional styling.
+ * @param props.pos - POS text from LexicalEntry.pos, such as noun. Click eligibility
+ * instead uses the contextual Wink tag on each RichToken.
+ * @param props.className - Optional classes merged into the badge.
+ */
 export function PosBadge({ pos, className }: { pos: string; className?: string }) {
     return (
         <Badge

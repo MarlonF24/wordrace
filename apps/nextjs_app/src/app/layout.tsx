@@ -23,13 +23,24 @@ export const metadata: Metadata = {
   description: "A fun word racing game",
 };
 
+/**
+ * Load the cookie-identified player and supply it to all application pages.
+ *
+ * Create the database player row only when this cookie identity has none. The
+ * proxy assigns the cookie; this layout provides the resulting full player row.
+ *
+ * @param props - App Router layout content.
+ * @param props.children - Page/layout content rendered inside PlayerProvider.
+ * @returns The HTML document, shared header, and player-aware application content.
+ * @throws Error when getPlayerId cannot obtain the cookie identity.
+ */
 export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
 
-  // set up player ID and create player in DB if it doesn't exist
+  // Resolve the cookie identity, creating its database row only on the first visit.
   const playerId = await getPlayerId();
 
   let player = await DATA_DB.db.query.playerTable.findFirst({where: {id: playerId}});

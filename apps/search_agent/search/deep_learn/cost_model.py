@@ -1,4 +1,19 @@
-"""Inference-safe baseline architecture and the shared language-feature contract."""
+"""Define the serving baseline and the shared numeric inputs for each word pair.
+
+Each feature row contains source and target word vectors, their numeric
+relationships, and game-rule flags. The column order is defined once by
+COST_FEATURE_WIDTHS/COST_FEATURE_SLICES and is reused by generation, prediction,
+partitioning, and ablation. Changing that order changes what saved weights mean.
+
+The difference vector is target minus source; product is elementwise
+multiplication. Scalar features measure cosine similarity, Euclidean distance,
+and dot product. The remaining fields encode displayed/base-form links and
+selected dictionary sections/contextual token tags in enum declaration order.
+
+This module imports no Lightning or TorchMetrics, so the serving model can be
+loaded without training dependencies. Experimental architectures and their
+metadata-bearing bundles are defined separately in models.py.
+"""
 
 from itertools import accumulate
 from pathlib import Path
@@ -52,10 +67,15 @@ type CostLabelBatch = Float[t.Tensor, "batch_size"]
 
 
 class CostPrediction(NamedTuple):
-    """Per-row outputs for reachable cost and reachability classification.
+    """Return distance and reachability outputs aligned with the supplied examples.
 
-    ``reachable_logit`` stays in logit space so training can use the stable
-    combined sigmoid/BCE operation and inference can threshold it directly.
+    Attributes:
+        cost: One predicted remaining move count per row. These are unrounded,
+            unconstrained real outputs, not guaranteed exact distances or lower bounds.
+        reachable_logit: One raw binary-classification score per row. Applying sigmoid
+            gives the estimated probability of reachability; logit >= 0 corresponds
+            to probability >= 0.5. Training uses logits directly for numerical
+            stability.
     """
 
     cost: CostLabelBatch
@@ -66,7 +86,14 @@ class CostPredictor(Protocol):
     """Expose prediction, device placement, and evaluation mode for analysis."""
 
     def __call__(self, features: t.Tensor) -> CostPrediction:
-        """Return distance and reachability outputs for one feature matrix."""
+        """Predict the word pairs described by features.
+
+        Args:
+            features: Float matrix in the predictor's expected base/graph column order.
+
+        Returns:
+            CostPrediction vectors with the same number and order of examples.
+        """
         ...
 
     def to(self, device: t.device) -> Self:
@@ -146,7 +173,22 @@ def build_cost_features(
 
 
 class CostApproximation(nn.Module):
-    """Predict directed distance and reachability from the shared feature layout."""
+    """Predict directed move count and reachability using fully connected layers.
+
+    A shared sequence processes each row, then separate heads produce the two
+    CostPrediction outputs. The default width and parameter names are the contract
+    used by plain serving-weight files.
+
+    Attributes:
+        SHARED_WIDTH_FLOOR: Stop halving shared-layer widths once a width is at most
+            this threshold. A final width can therefore be smaller than the threshold.
+        HEAD_WIDTH_FLOOR: Corresponding stopping threshold for prediction-head widths.
+        WIDTH_SHRINK_FACTOR: Divisor used when creating the next narrower hidden layer.
+        OUTPUT_WIDTH: One scalar output per head and example.
+        model: Shared feature-processing layers.
+        cost_head: Layers producing the remaining-distance estimate.
+        reachable_head: Layers producing the raw reachability logit.
+    """
 
     SHARED_WIDTH_FLOOR = 256
     HEAD_WIDTH_FLOOR = 64
@@ -155,7 +197,18 @@ class CostApproximation(nn.Module):
 
     @classmethod
     def load_model(cls, model_path: Path, device: t.device) -> "CostApproximation":
-        """Load exported tensor weights onto ``device`` and enable evaluation mode."""
+        """Load a plain baseline state dictionary and disable training behavior.
+
+        Args:
+            model_path: File containing CostApproximation's parameter tensors with the
+                default input layout. It is not a full training checkpoint or an
+                experimental bundle from models.export_model.
+            device: PyTorch device for the restored weights and subsequent inputs.
+
+        Returns:
+            Baseline model in evaluation mode. Missing or incompatible files/parameter
+            shapes are rejected by PyTorch's normal loading checks.
+        """
         model = cls()
         parameters = t.load(model_path, map_location=device, weights_only=True)
         model.load_state_dict(parameters)
@@ -164,7 +217,13 @@ class CostApproximation(nn.Module):
         return model
 
     def __init__(self, input_feature_count: int = COST_FEATURE_COUNT) -> None:
-        """Build prediction heads for the declared number of input features."""
+        """Construct the baseline layers for a declared feature width.
+
+        Args:
+            input_feature_count: Number of numeric columns consumed by the first layer.
+                The default matches COST_FEATURE_COUNT and the serving checkpoint.
+                Experimental feature removal/appending supplies another selected width.
+        """
         super().__init__()
         shared_widths = self._halving_widths(
             input_feature_count, self.SHARED_WIDTH_FLOOR

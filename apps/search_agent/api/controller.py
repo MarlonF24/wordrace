@@ -37,13 +37,27 @@ app = FastAPI()
 
 
 class HealthResponse(BaseModel):
-    """Report that the HTTP process can respond to a request."""
+    """Indicate that the HTTP process can answer a health request.
+
+    Attributes:
+        status: Fixed "ok" value. It does not certify PostgreSQL access, graph files,
+            model availability, or that a route search would succeed.
+    """
 
     status: Literal["ok"] = "ok"
 
 
 class SearchRequest(BaseModel):
-    """Specify two endpoint words and the graph edges available between them."""
+    """Request a route using persisted game endpoints and legal-link rules.
+
+    Attributes:
+        start: Initial word for the first lane. Search implementations lowercase it
+            but do not derive its lemma; the game resolves that before requesting.
+        target: Destination in regular mode, or initial word of the second lane in
+            collide mode. It is not necessarily the meeting word in collide mode.
+        constraints: Which displayed/base-form links, dictionary sections, and token
+            parts of speech may be followed. See `EdgeConstraints` for their meaning.
+    """
 
     start: str
     target: str

@@ -6,6 +6,10 @@ import { RadioGroup as RadioGroupPrimitive } from "radix-ui"
 
 import { cn } from "@/lib/utils"
 
+/**
+ * Arrange mutually exclusive Radix options. Inherited value/defaultValue and
+ * onValueChange props control selection; className adds to the group layout.
+ */
 function RadioGroup({
   className,
   ...props
@@ -19,6 +23,10 @@ function RadioGroup({
   )
 }
 
+/**
+ * Render one radio option. Its inherited value identifies the choice and its
+ * indicator follows Radix checked state; className augments the circular control.
+ */
 function RadioGroupItem({
   className,
   ...props

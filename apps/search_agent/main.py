@@ -103,7 +103,14 @@ async def _execute_final(
     regular_finalists: Sequence[str],
     collide_finalists: Sequence[str],
 ) -> None:
-    """Run the four finalist suites and print aggregate metrics."""
+    """Run selected finalist configurations and print aggregate route-search results.
+
+    Args:
+        regular_finalists: Identifiers selected from benchmark.regular_algorithms.
+        collide_finalists: Identifiers selected from benchmark.collide_algorithms.
+
+    Opens one asynchronous database session for case generation and benchmark work.
+    """
     async with ASYNC_SESSION_MAKER() as session:
         _, summaries = await run_final_benchmarks(
             session,
@@ -132,7 +139,19 @@ def final_benchmarks(
         ),
     ] = None,
 ) -> None:
-    """Run the four 100-case suites for three finalists per search mode."""
+    """Run finalist search benchmarks after validating algorithm selections.
+
+    Args:
+        regular_finalist: Repeatable CLI selection for normal-route configurations;
+            None uses DEFAULT_REGULAR_FINALISTS. Exactly three distinct names are
+            needed.
+        collide_finalist: Corresponding three selections for collide search, or None
+            for DEFAULT_COLLIDE_FINALISTS.
+
+    Raises:
+        typer.BadParameter: A mode has the wrong number of selections, duplicate
+            names, or an identifier absent from that mode's available configurations.
+    """
     regular_finalists = regular_finalist or list(DEFAULT_REGULAR_FINALISTS)
     collide_finalists = collide_finalist or list(DEFAULT_COLLIDE_FINALISTS)
 

@@ -1,3 +1,8 @@
+/**
+ * Style Radix select controls without changing their value/keyboard behavior.
+ * Root/value/item props are inherited from SelectPrimitive. SelectTrigger adds a
+ * size option; SelectContent supplies placement defaults and scrolling controls.
+ */
 "use client"
 
 import * as React from "react"
@@ -6,24 +11,35 @@ import { Select as SelectPrimitive } from "radix-ui"
 
 import { cn } from "@/lib/utils"
 
+/** Provide selection state; inherited value/defaultValue/onValueChange props are forwarded. */
 function Select({
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Root>) {
   return <SelectPrimitive.Root data-slot="select" {...props} />
 }
 
+/** Group related select items using inherited Radix grouping props. */
 function SelectGroup({
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Group>) {
   return <SelectPrimitive.Group data-slot="select-group" {...props} />
 }
 
+/** Display the selected item's text or the inherited placeholder value. */
 function SelectValue({
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Value>) {
   return <SelectPrimitive.Value data-slot="select-value" {...props} />
 }
 
+/**
+ * Render the select opener and its dropdown indicator.
+ *
+ * @param props - Radix Trigger props, including disabled and accessible labeling.
+ * @param props.className - Classes merged into the control.
+ * @param props.size - sm uses the compact height; default uses the standard height.
+ * @param props.children - Usually SelectValue, which displays the current choice.
+ */
 function SelectTrigger({
   className,
   size = "default",
@@ -50,6 +66,16 @@ function SelectTrigger({
   )
 }
 
+/**
+ * Render selectable options in a portal with automatic scrolling controls.
+ *
+ * @param props - Radix Content props, including its option children.
+ * @param props.className - Additional panel styles.
+ * @param props.children - SelectItem/SelectGroup content placed in the viewport.
+ * @param props.position - item-aligned by default; popper uses trigger-relative placement
+ * and the corresponding trigger-sized viewport classes.
+ * @param props.align - Alignment option forwarded to Radix; center by default.
+ */
 function SelectContent({
   className,
   children,
@@ -87,6 +113,7 @@ function SelectContent({
   )
 }
 
+/** Style a label for a group of options; inherited Label props and className are forwarded. */
 function SelectLabel({
   className,
   ...props
@@ -100,6 +127,10 @@ function SelectLabel({
   )
 }
 
+/**
+ * Render one option and its selected indicator. Inherited value identifies the
+ * choice; children provide its visible text and className augments option styling.
+ */
 function SelectItem({
   className,
   children,
@@ -127,6 +158,7 @@ function SelectItem({
   )
 }
 
+/** Render a noninteractive divider between option groups; separator props are forwarded. */
 function SelectSeparator({
   className,
   ...props
@@ -140,6 +172,7 @@ function SelectSeparator({
   )
 }
 
+/** Show the control for scrolling an overflowing options panel upward. */
 function SelectScrollUpButton({
   className,
   ...props
@@ -158,6 +191,7 @@ function SelectScrollUpButton({
   )
 }
 
+/** Show the control for scrolling an overflowing options panel downward. */
 function SelectScrollDownButton({
   className,
   ...props

@@ -1,4 +1,15 @@
-"""Node scoring and heuristic preparation for database graph search."""
+"""Assign priorities to discovered word paths before graph search expands them.
+
+A scorer decides which queued path to try first; it does not supply graph edges.
+Smaller numeric scores are processed first. A heuristic estimates remaining
+cost from a candidate word to a target, while an informed scorer can add the
+cost already spent reaching the candidate.
+
+bind_target prepares the target's vectors and game flags once, then returns an
+async function accepting batches of SearchNode values. Learned/semantic scores
+normally guide ordering only: declaring is_admissible is a caller promise that
+estimates never exceed true remaining cost, not a check performed by this module.
+"""
 
 from __future__ import annotations
 
@@ -206,7 +217,14 @@ class UninformedScorer(Scorer):
         self,
         nodes: Collection[SearchNode],
     ) -> NodeScores:
-        """Return independently calculated scores for one node batch."""
+        """Calculate priorities for nodes without consulting a target or database.
+
+        Args:
+            nodes: Candidate SearchNode paths to pass through score_node.
+
+        Returns:
+            One numeric priority per supplied node.
+        """
         return {node: self.score_node(node) for node in nodes}
 
     @final
@@ -216,7 +234,17 @@ class UninformedScorer(Scorer):
         session: AsyncSession,
         edge_constraints: EdgeConstraints,
     ) -> TargetBoundScorer:
-        """Return target-independent scoring under the shared interface."""
+        """Return this scorer's target-independent batch function.
+
+        Args:
+            target: Fixed endpoint required by Scorer's interface; unused here.
+            session: Search database session; unused by uninformed priorities.
+            edge_constraints: Game rules; unused because priority depends only on the
+                node.
+
+        Returns:
+            Async score_nodes function for the current search operation.
+        """
         del target, session, edge_constraints
         return self.score_nodes
 
@@ -273,7 +301,13 @@ class DepthFirstScorer(DepthBasedScorer):
 
 
 class Heuristic(Scorer):
-    """Estimate node desirability relative to changing or fixed targets."""
+    """Provide target-dependent estimates to a queue-ordering strategy.
+
+    Attributes:
+        is_admissible: Whether the caller guarantees every estimate is at most the
+            true remaining regular-route cost. False is appropriate for learned
+            predictions and semantic similarity. This flag does not validate scores.
+    """
 
     def __init__(self, is_admissible: bool = False):
         """Configure the regular-search lower-bound declaration.
@@ -290,7 +324,17 @@ def cosine_similarity(
     nodes: Float[np.ndarray, "... dims"],
     target: Float[np.ndarray, "dims"],
 ) -> Float[np.ndarray, "..."]:
-    """Return cosine similarity between node and target embeddings."""
+    """Measure the alignment of each candidate meaning vector with the target.
+
+    Args:
+        nodes: Two-dimensional array with one candidate embedding per row.
+        target: One target vector with the same number of columns.
+
+    Returns:
+        Similarity per row: aligned nonzero vectors approach 1, opposite directions
+        approach -1. A small denominator offset prevents division by zero.
+    """
+    # Compare vector direction rather than raw vector magnitude.
     dot_products = np.dot(nodes, target)
     norms = np.linalg.norm(nodes, axis=1) * np.linalg.norm(target)
     return dot_products / (norms + COSINE_NORM_EPSILON)
@@ -300,12 +344,34 @@ def negative_euclidean_distance(
     nodes: Float[np.ndarray, "... dims"],
     target: Float[np.ndarray, "dims"],
 ) -> Float[np.ndarray, "..."]:
-    """Return negative Euclidean distance from each node to the target."""
+    """Use the negative straight-line gap between embeddings as a similarity.
+
+    Args:
+        nodes: Candidate embedding matrix, one vector per row.
+        target: Target vector broadcast against those rows.
+
+    Returns:
+        Negative L2 distance for each row, so closer vectors have larger values.
+        EmbeddingSimilarityHeuristic negates this again to obtain queue costs.
+    """
     return -np.linalg.norm(nodes - target, axis=1)
 
 
 class EmbeddingSimilarityHeuristic(Heuristic):
-    """Use negated semantic similarity as a node cost."""
+    """Order words by negating their semantic similarity to a fixed target.
+
+    An embedding is the stored numeric representation of word meaning. Similarity
+    is not an exact dictionary-link distance and supplies no shortest-path guarantee.
+
+    Attributes:
+        similarity_func: Vectorized function taking candidate vectors and one target
+            vector. Larger returned values must mean greater similarity.
+        use_global_mean: Subtract a cached database-sample mean from both endpoint
+            vectors before comparison, when true.
+        not_found_value: Score for a candidate without a stored embedding, normally
+            infinity so other queued words are preferred.
+        is_admissible: Lower-bound promise inherited from Heuristic, false by default.
+    """
 
     def __init__(
         self,
@@ -342,7 +408,17 @@ class EmbeddingSimilarityHeuristic(Heuristic):
         word: str,
         global_mean: Float[np.ndarray, "dims"] | None,
     ) -> Float[np.ndarray, "dims"]:
-        """Fetch and optionally center one target embedding."""
+        """Read the target's vector and optionally subtract a centering vector.
+
+        Args:
+            session: Open database session containing ml.embeddings.
+            word: Target dictionary key whose embedding must exist.
+            global_mean: Vector to subtract, or None to retain the stored vector.
+
+        Returns:
+            Float32 target vector prepared for repeated similarity comparisons.
+        """
+        # Prepare one float32 target vector for repeated candidate comparisons.
         embedding = np.asarray(
             await get_semantic_embedding(session, word),
             dtype=np.float32,
@@ -403,7 +479,17 @@ class EmbeddingSimilarityHeuristic(Heuristic):
         session: AsyncSession,
         edge_constraints: EdgeConstraints,
     ) -> TargetBoundScorer:
-        """Bind one target embedding for repeated node batches."""
+        """Prepare one semantic target and reuse it across candidate batches.
+
+        Args:
+            target: SearchNode whose word defines the semantic comparison endpoint.
+            session: Open database session reused by the returned scorer's vector reads.
+            edge_constraints: Game-rule argument required by Scorer; unused because this
+                heuristic compares word meaning without inspecting allowed graph edges.
+
+        Returns:
+            Async scorer mapping each supplied SearchNode to a numeric priority.
+        """
         del edge_constraints
         global_mean = await get_global_mean(session) if self.use_global_mean else None
         target_embedding = await self._prepare_embedding(
@@ -415,6 +501,14 @@ class EmbeddingSimilarityHeuristic(Heuristic):
         async def score_nodes(
             nodes: Collection[SearchNode],
         ) -> NodeScores:
+            """Score nodes using the target prepared by bind_target.
+
+            Args:
+                nodes: Discovered path versions whose word vectors should be compared.
+
+            Returns:
+                One numeric score per node, including missing-embedding fallback scores.
+            """
             return await self._score_nodes(
                 nodes,
                 target,
@@ -427,7 +521,25 @@ class EmbeddingSimilarityHeuristic(Heuristic):
 
 
 class LearnedCostHeuristic(Heuristic):
-    """Estimate remaining graph cost with a trained ``CostApproximation`` model."""
+    """Use the serving baseline network to estimate remaining directed move count.
+
+    The network receives stored endpoint vectors and game-rule flags. Negative
+    predictions are clipped to zero; an optional reachability penalty changes queue
+    ordering without discarding a word outright.
+
+    Attributes:
+        model_path: Plain serving-baseline state-dict file loaded by
+            cost_model.CostApproximation.load_model, not an experiment bundle.
+        device: PyTorch device for model weights and feature batches.
+        not_found_value: Candidate score when its word has no stored embedding.
+        unreachable_penalty: Added cost times predicted unreachability probability.
+            Zero ignores the classifier when ordering search work.
+        is_admissible: Caller-supplied lower-bound promise inherited from Heuristic.
+            Learned estimates do not establish this guarantee themselves.
+        model: Loaded CostApproximation instance, or None until first use.
+        _lexical_field_to_index: Enum-order mapping used by the shared feature layout.
+        _pos_to_index: Corresponding mapping for contextual Wink token tags.
+    """
 
     _lexical_field_to_index = {
         lexical_field: index for index, lexical_field in enumerate(SelectableLexicalKey)
@@ -442,16 +554,20 @@ class LearnedCostHeuristic(Heuristic):
         unreachable_penalty: float = 0.0,
         is_admissible: bool = False,
     ):
-        """Configure learned-cost inference.
+        """Configure lazy loading and scoring with the deployed baseline architecture.
 
         Args:
-            model_path: Checkpoint produced by ``CostApproximation.fit``.
-            device: PyTorch device used for model inference.
-            not_found_value: Cost assigned to missing node embeddings.
-            unreachable_penalty: Additional cost weighted by the model's
-                predicted probability that a node cannot reach the target.
-            is_admissible: Whether predictions lower-bound regular remaining
-                cost. Learned predictions are not admissible by default.
+            model_path: Plain tensor-weight file accepted by
+                CostApproximation.load_model.
+                Full Lightning checkpoints and models.export_model bundles differ.
+            device: cpu or cuda device used for prediction.
+            not_found_value: Priority for candidate words without stored vectors.
+            unreachable_penalty: Multiplier of predicted unreachability probability,
+                added to the nonnegative distance estimate. Zero disables this term.
+            is_admissible: Whether the caller guarantees the resulting costs never
+                overestimate true remaining regular distance. Default False is
+                appropriate
+                for this learned model; the constructor does not prove that property.
         """
         super().__init__(is_admissible=is_admissible)
         self.model_path = Path(model_path)
@@ -493,7 +609,14 @@ class LearnedCostHeuristic(Heuristic):
         self,
         available_lexical_fields: Collection[SelectableLexicalKey],
     ) -> Float[np.ndarray, f"{NUM_SELECTABLE_LEXICAL_KEYS}"]:
-        """Return the dense lexical-field mask used by model features."""
+        """Encode enabled dictionary sections in the model's fixed enum order.
+
+        Args:
+            available_lexical_fields: Sections selected by EdgeConstraints.
+
+        Returns:
+            Float32 vector with one at selected enum positions and zero elsewhere.
+        """
         mask = np.zeros(NUM_SELECTABLE_LEXICAL_KEYS, dtype=np.float32)
         for lexical_field in available_lexical_fields:
             mask[self._lexical_field_to_index[lexical_field]] = 1.0
@@ -503,7 +626,14 @@ class LearnedCostHeuristic(Heuristic):
         self,
         available_pos: Collection[WinkPosTag],
     ) -> Float[np.ndarray, f"{NUM_WINK_POS_TAGS}"]:
-        """Return the dense Wink POS mask used by model features."""
+        """Encode allowed contextual token tags in the model's fixed enum order.
+
+        Args:
+            available_pos: Wink tags selected by EdgeConstraints, not entry-level POS.
+
+        Returns:
+            Float32 vector matching cost_model's pos_mask feature columns.
+        """
         mask = np.zeros(NUM_WINK_POS_TAGS, dtype=np.float32)
         for pos in available_pos:
             mask[self._pos_to_index[pos]] = 1.0
@@ -594,7 +724,19 @@ class LearnedCostHeuristic(Heuristic):
         session: AsyncSession,
         edge_constraints: EdgeConstraints,
     ) -> TargetBoundScorer:
-        """Bind model settings and one target embedding for repeated batches."""
+        """Prepare the model, target vector, and game masks for repeated scoring.
+
+        Args:
+            target: SearchNode naming the fixed destination or opposite collide root.
+            session: Open database session reused to load candidate word vectors.
+            edge_constraints: Base-form mode, dictionary sections, and contextual POS
+                encoded in every feature row supplied to this serving model.
+
+        Returns:
+            Async scorer producing nonnegative learned distances plus any configured
+            unreachability penalty, with an exact zero for the target word.
+        """
+        # Reuse one serving network and encode rule masks once per fixed-target search.
         model = self._load_model()
         lexical_field_mask = self._build_lexical_field_mask(
             edge_constraints.available_lexical_fields
@@ -608,6 +750,18 @@ class LearnedCostHeuristic(Heuristic):
         async def score_nodes(
             nodes: Collection[SearchNode],
         ) -> NodeScores:
+            """Predict node costs using the prepared target and game rules.
+
+            Args:
+                nodes: Discovered path versions to score; the same word can have
+                    different
+                    paths, but its remaining-distance estimate is shared within the
+                    batch.
+
+            Returns:
+                One remaining-cost score per node, or the configured fallback for
+                missing vectors.
+            """
             return await self._score_nodes(
                 nodes,
                 target,
@@ -623,10 +777,20 @@ class LearnedCostHeuristic(Heuristic):
 
 
 class InformedScorer(Scorer):
-    """Transform heuristic estimates into complete node priorities."""
+    """Combine already-spent path costs with a target-dependent estimate.
+
+    Attributes:
+        heuristic: Heuristic supplying the remaining-cost estimate. Subclasses choose
+            whether to use that estimate alone or combine it with accumulated costs.
+    """
 
     def __init__(self, heuristic: Heuristic):
-        """Configure informed scoring with one heuristic provider."""
+        """Store the estimate provider used by this priority formula.
+
+        Args:
+            heuristic: Target-dependent scorer to prepare and call for each candidate
+                batch.
+        """
         self.heuristic = heuristic
 
     @abstractmethod
@@ -636,7 +800,16 @@ class InformedScorer(Scorer):
         target: SearchNode,
         heuristic_score: float,
     ) -> float:
-        """Combine one node, target, and heuristic estimate."""
+        """Calculate the subclass's final queue priority for one path.
+
+        Args:
+            node: Candidate path, including its accumulated cost and depth.
+            target: Fixed scoring endpoint and its path cost, usually zero for a root.
+            heuristic_score: Prepared heuristic's estimate for node relative to target.
+
+        Returns:
+            Numeric priority; smaller values are expanded first.
+        """
 
     def _combine_scores(
         self,
@@ -644,7 +817,17 @@ class InformedScorer(Scorer):
         target: SearchNode,
         heuristic_scores: NodeScores,
     ) -> NodeScores:
-        """Apply the concrete priority formula to a scored batch."""
+        """Apply this scorer's priority formula to each prepared heuristic result.
+
+        Args:
+            nodes: Candidate path versions to include in the result.
+            target: Endpoint shared by all comparisons in this batch.
+            heuristic_scores: Mapping containing an estimate for every supplied node.
+
+        Returns:
+            NodeScores with final queue priorities, preserving each path version as a
+            key.
+        """
         return {
             node: self.combine_score(
                 node,
@@ -660,7 +843,18 @@ class InformedScorer(Scorer):
         session: AsyncSession,
         edge_constraints: EdgeConstraints,
     ) -> TargetBoundScorer:
-        """Bind heuristic settings and one fixed scoring target."""
+        """Prepare the heuristic once and wrap its outputs in the priority formula.
+
+        Args:
+            target: Fixed endpoint to which candidate words are compared.
+            session: Database session available to the heuristic's preparation and
+                reads.
+            edge_constraints: Rules supplied to heuristics that encode graph settings.
+
+        Returns:
+            Async batch scorer producing final queue priorities rather than raw
+            estimates.
+        """
         heuristic_scorer = await self.heuristic.bind_target(
             target,
             session,
@@ -670,6 +864,14 @@ class InformedScorer(Scorer):
         async def score_nodes(
             nodes: Collection[SearchNode],
         ) -> NodeScores:
+            """Obtain heuristic scores, then add the configured path-cost terms.
+
+            Args:
+                nodes: Candidate path versions ordered for one scoring batch.
+
+            Returns:
+                One final expansion priority per node.
+            """
             heuristic_scores = await heuristic_scorer(nodes)
             return self._combine_scores(
                 nodes,
@@ -694,13 +896,29 @@ class GreedyScorer(InformedScorer):
         target: SearchNode,
         heuristic_score: float,
     ) -> float:
-        """Return the heuristic estimate unchanged."""
+        """Use only the remaining-cost estimate, ignoring how far the path has traveled.
+
+        Args:
+            node: Candidate path; its accumulated cost is intentionally unused.
+            target: Fixed comparison endpoint; unused in this formula.
+            heuristic_score: Estimate returned unchanged as the expansion priority.
+        """
         del node, target
         return heuristic_score
 
 
 class AStarScorer(InformedScorer):
-    """Combine both lane costs with a weighted heuristic estimate."""
+    """Order paths by accumulated cost plus a weighted remaining-cost estimate.
+
+    Attributes:
+        heuristic: Estimate provider inherited from InformedScorer.
+        heuristic_weight: Nonnegative multiplier of its score. Larger weights favor
+            the estimate more strongly; zero removes its effect on queue ordering.
+
+    The formula is node.cost + target.cost + heuristic_weight * estimate. The fixed
+    opposite-root target normally has zero cost. A regular-search lower-bound
+    promise requires an admissible heuristic and a weight no greater than one.
+    """
 
     def __init__(
         self,
@@ -724,7 +942,16 @@ class AStarScorer(InformedScorer):
         target: SearchNode,
         heuristic_score: float,
     ) -> float:
-        """Return both accumulated lane costs plus weighted heuristic cost."""
+        """Calculate accumulated lane costs plus the weighted remaining estimate.
+
+        Args:
+            node: Candidate path whose already-spent cost is included.
+            target: Scoring endpoint whose accumulated cost is also included.
+            heuristic_score: Remaining-cost estimate before heuristic_weight is applied.
+
+        Returns:
+            node.cost + target.cost + heuristic_weight * heuristic_score.
+        """
         return node.cost + target.cost + self.heuristic_weight * heuristic_score
 
     @property

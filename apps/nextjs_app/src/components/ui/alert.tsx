@@ -19,6 +19,14 @@ const alertVariants = cva(
   }
 )
 
+/**
+ * Render a status-message container with role=alert.
+ *
+ * @param props - Native div props, including message children.
+ * @param props.className - Classes merged with the selected appearance.
+ * @param props.variant - default or destructive appearance; defaults come from
+ * alertVariants. The variant changes styling, not whether an error is dismissed.
+ */
 function Alert({
   className,
   variant,
@@ -34,6 +42,7 @@ function Alert({
   )
 }
 
+/** Style an alert's short title; native div props and className are forwarded. */
 function AlertTitle({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
@@ -47,6 +56,7 @@ function AlertTitle({ className, ...props }: React.ComponentProps<"div">) {
   )
 }
 
+/** Style an alert's explanatory content; native div props and className are forwarded. */
 function AlertDescription({
   className,
   ...props

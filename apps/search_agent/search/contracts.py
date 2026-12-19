@@ -41,20 +41,25 @@ class EdgeConstraints(BaseModel):
 
 
 class RegularSearchResult(BaseModel):
-    """Words visited from start to target, including both endpoints.
+    """Store the words visited from start to target, including both endpoints.
 
-    Each adjacent pair represents one move. A path with four words therefore
-    contains three moves; a one-word path requires no moves.
+    Attributes:
+        start_path: Ordered route beginning at the requested start and ending at
+            the requested target. Each adjacent pair is one move: four words mean
+            three moves. A one-word route requires no moves.
     """
 
     start_path: tuple[str, ...]
 
 
 class CollideSearchResult(RegularSearchResult):
-    """Paths from each endpoint to a shared word, with both initial words included.
+    """Store outgoing paths from both endpoints to one shared meeting word.
 
-    Both paths follow outgoing links. The target path is ordered from the
-    original target toward the meeting word, not in reverse.
+    Attributes:
+        start_path: Start-to-meeting route inherited from RegularSearchResult.
+        target_path: Target-to-meeting route in forward traversal order, not reversed.
+            Both paths include their initial words and end at the same word. Combined
+            move count is len(start_path) + len(target_path) - 2.
     """
 
     target_path: tuple[str, ...]
@@ -73,7 +78,18 @@ class SearchAlgorithm(Protocol):
         target: str,
         edge_constraints: EdgeConstraints = EdgeConstraints(),
     ) -> RegularSearchResult | None:
-        """Follow allowed links from start to target; return None if none is found."""
+        """Find a directed route from the start word to the requested target.
+
+        Args:
+            start: Initial word; the implementation determines normalization details.
+            target: Destination word.
+            edge_constraints: Legal dictionary sections, token POS tags, and raw/lemma
+                link representation; see EdgeConstraints.
+
+        Returns:
+            A RegularSearchResult or None when no route is found. Implementations with
+            resource limits may return None without proving the target is unreachable.
+        """
         ...
 
     async def search_collide(
@@ -82,5 +98,16 @@ class SearchAlgorithm(Protocol):
         target: str,
         edge_constraints: EdgeConstraints = EdgeConstraints(),
     ) -> CollideSearchResult | None:
-        """Follow links from both endpoints; return their meeting paths or None."""
+        """Follow outgoing links from both endpoints until a shared word is found.
+
+        Args:
+            start: Initial word of the first lane.
+            target: Initial word of the second lane, not a fixed destination for the
+                first.
+            edge_constraints: Legal-link rules applied to both lanes.
+
+        Returns:
+            A CollideSearchResult whose two paths end together, or None when no meeting
+            is found. Resource-limited implementations need not prove unreachability.
+        """
         ...

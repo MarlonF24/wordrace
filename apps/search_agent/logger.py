@@ -1,3 +1,8 @@
+"""Configure the search_agent logger with INFO-level console logging.
+
+Importing this module installs logging's basic configuration if none already
+exists, then exposes the named logger used by API and graph-search modules.
+"""
 import logging
 
 logging.basicConfig(level=logging.INFO)

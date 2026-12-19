@@ -12,13 +12,17 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { LexicalFieldDisplay } from "./lexicalFieldDisplay";
 
 /**
- * Render the current word and its selected dictionary fields.
+ * Show the current word and tabs for its selected dictionary sections.
  *
- * Always show the Definitions tab, even if the filtered record has no definition
- * text. Add tabs for entry fields, such as synonyms, present in the record.
+ * The caller supplies a {@link WordRecord} already filtered by getRecordForGame. Definitions
+ * always has a tab; other entry-level tabs appear only when present on an entry.
  *
- * The record must already be filtered to the game's selected fields. The side
- * prop selects which move history receives clicks from any tab.
+ * @param props - Dictionary record and lane to render.
+ * @param props.word - Current history word shown in the heading, which can retain
+ * its displayed form even though record.word is a lowercase lookup key.
+ * @param props.record - Selected entries and nested meanings for that word.
+ * @param props.side - History receiving clicks from every tab: start or target.
+ * @returns The word heading and scrollable dictionary-section tabs.
  */
 export function RecordDisplay(
   { word, record, side }: {
@@ -27,8 +31,10 @@ export function RecordDisplay(
     side: "start" | "target",
   }
 ) {
+  // Offer a section tab only if at least one source entry retains that selected field.
   const presentEntryLexicalFields = SELECTABLE_ENTRY_LEXICAL_KEYS.filter(key => record.lexicalEntries.some(entry => key in entry));
 
+  // Definitions remains the default even when no selected definition text is available.
   const tabs = ["definitions", ...presentEntryLexicalFields] as (SelectableEntryLexicalKey | "definitions")[];
 
   return (

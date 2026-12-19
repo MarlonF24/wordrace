@@ -5,6 +5,11 @@ import { Label as LabelPrimitive } from "radix-ui"
 
 import { cn } from "@/lib/utils"
 
+/**
+ * Style a Radix form label and forward its inherited props.
+ * htmlFor associates it with the matching control ID; className augments the
+ * standard disabled/group-state styling without changing the label text.
+ */
 function Label({
   className,
   ...props

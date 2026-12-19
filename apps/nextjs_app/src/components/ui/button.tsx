@@ -4,6 +4,10 @@ import { Slot } from "radix-ui"
 
 import { cn } from "@/lib/utils"
 
+/**
+ * Map Button's variant and size options to classes. Both default to default;
+ * icon sizes create square controls, while text sizes adjust height and padding.
+ */
 const buttonVariants = cva(
   "inline-flex shrink-0 items-center justify-center gap-2 rounded-md text-sm font-medium whitespace-nowrap transition-all outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 border-2 shadow-sm hover:shadow-none hover:translate-x-1 hover:translate-y-1 active:shadow-none active:translate-x-1 active:translate-y-1",
   {
@@ -38,6 +42,17 @@ const buttonVariants = cva(
   }
 )
 
+/**
+ * Render a styled button or apply its styling to one child element.
+ *
+ * @param props - Native button props plus the appearance/composition options below.
+ * @param props.className - Additional classes merged with the selected appearance.
+ * @param props.variant - default, destructive, outline, secondary, ghost, or link styling.
+ * @param props.size - Text-button or square-icon sizing from buttonVariants.
+ * @param props.asChild - When true, use Radix Slot to attach props/classes to the
+ * single child instead of creating a button wrapper, for example around a Link.
+ * Other native props, including children, disabled, and onClick, are forwarded.
+ */
 function Button({
   className,
   variant = "default",

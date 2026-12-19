@@ -1,6 +1,10 @@
 
 
 
+/**
+ * Render the retained iframe prototype. This _page.tsx file is not an active
+ * App Router page; playable games use game/[gameId]/page.tsx.
+ */
 export default function GamePage() {
   return (
     <div>

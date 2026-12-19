@@ -1,10 +1,18 @@
-"""Attach directed graph statistics to a saved tensor dataset by exact vector matches.
+"""Add graph information to word-pair datasets that contain only word vectors.
 
-The archive is read as PostgreSQL COPY text without a running database. Missing
-or ambiguous vector-to-word matches remain explicitly missing, never guessed.
-Statistics use complete raw/lemma graphs and are auxiliary approximations for
-rows with narrower field/POS constraints. No labels or test statistics are used
-for feature construction; known graph structure is a transductive input.
+An endpoint is the source or target word of one example. The base tensor format
+stores vectors without endpoint word IDs, so preparation matches them to the embeddings
+archive. A match is accepted only when exactly one graph word has that vector.
+Missing or ambiguous matches receive explicit flags instead of a guessed word.
+
+The extra inputs are written to separate files, called sidecars, with exactly
+the original row order. Each file includes the dataset hash and the ordered
+column names so `training.CostDataModule` can verify it before appending columns.
+
+Statistics use the complete displayed-word or base-form graph. They do not apply
+each row's narrower field/POS mask. The graph includes evaluation vertices, but
+feature preparation never reads labels or fits statistics to evaluation outcomes.
+This known-graph setting is often called transductive learning.
 """
 
 import hashlib
@@ -32,7 +40,23 @@ from search_agent.search.network_analysis import load_network
 
 
 class PreparationSettings(BaseSettings):
-    """Specify immutable dataset/archive inputs and a local feature-cache directory."""
+    """Locate source files and choose the fixed graph reference words.
+
+    Attributes:
+        dataset: Tensor file containing base feature rows and labels. Preparation
+            reads the features to recover endpoints and the word/base-form setting.
+        embeddings_dump: PostgreSQL archive containing ml.embeddings. `pg_restore`
+            streams its COPY text locally; a running database is not required.
+        output_dir: Directory for reusable vertex/endpoint caches, input hashes,
+            mapping coverage, and the two graph-feature sidecars. It must not be
+            reused with different dataset, archive, or graph contents.
+        graph_dir: Directory containing the node and edge Parquets defined by
+            `igraph_search.GRAPH_NODES_FILENAME` and `GRAPH_EDGES_FILENAME`.
+        landmarks: Number of distinct reference vertices sampled from the largest
+            mutually reachable component of each graph. Must fit within that component.
+        seed: NumPy seed for choosing landmarks. It does not change graph contents
+            or which endpoint identities can be recovered.
+    """
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
     dataset: Path
@@ -44,14 +68,31 @@ class PreparationSettings(BaseSettings):
 
 
 def export_embeddings(dump: Path, nodes: pl.DataFrame, destination: Path) -> np.ndarray:
-    """Write archive vectors by graph vertex ID, preserving absent entries as NaN.
+    """Read archived word vectors into a matrix indexed by graph vertex ID.
 
-    Existing cache files are reused only inside the same fingerprinted output
-    directory. COPY-escaped words that do not match a graph name stay absent.
-    Vector text is parsed directly to float32, matching pgvector's storage.
+    Args:
+        dump: PostgreSQL custom-format archive containing COPY ml.embeddings with
+            word, graph_id, and embedding columns. Requires pg_restore on PATH.
+        nodes: Graph-node table containing word and contiguous zero-based node_id
+            columns. IDs determine matrix rows; the archived graph_id is not used.
+        destination: NumPy cache file. An existing file is memory-mapped read-only;
+            a new file is built under a temporary name and renamed after success.
+
+    Returns:
+        Float32 matrix of shape (graph_vertices, EMBEDDING_DIMENSION). Rows without
+        an exact word-name match remain NaN. COPY-escaped word names are not decoded
+        here; names that differ from the graph vocabulary remain unmatched.
+
+    Raises:
+        ValueError: Archive schema or vector width/values are invalid.
+        RuntimeError: The archive stream cannot be read or pg_restore fails.
+
+    Input-file identity is checked by `prepare`, not by this cache helper.
     """
+    # Reuse an archive cache only after prepare has verified its source fingerprints.
     if destination.exists():
         return np.load(destination, mmap_mode="r")
+    # Align words with exported vertex IDs; archived graph_id is not authoritative here.
     mapping = dict(zip(nodes["word"].to_list(), nodes["node_id"].to_list()))
     partial = destination.with_suffix(".partial.npy")
     matrix = np.lib.format.open_memmap(
@@ -60,6 +101,7 @@ def export_embeddings(dump: Path, nodes: pl.DataFrame, destination: Path) -> np.
         dtype=np.float32,
         shape=(len(nodes), EMBEDDING_DIMENSION),
     )
+    # Mark absent words explicitly before streaming the archive into known rows.
     matrix[:] = np.nan
     process = subprocess.Popen(
         ["pg_restore", "--data-only", "--table=embeddings", "--file=-", str(dump)],
@@ -68,6 +110,7 @@ def export_embeddings(dump: Path, nodes: pl.DataFrame, destination: Path) -> np.
     )
     if process.stdout is None:
         raise RuntimeError("Archive stream could not be opened.")
+    # Read only the expected COPY section, ignoring archive headers and footers.
     copying = False
     matched = 0
     for line in process.stdout:
@@ -81,11 +124,13 @@ def export_embeddings(dump: Path, nodes: pl.DataFrame, destination: Path) -> np.
         if line.rstrip() == r"\.":
             copying = False
             continue
+        # Only exact graph-name matches can supply a vertex embedding.
         word, _, vector = line.rstrip("\n").split("\t")
         node_id = mapping.get(word)
         if node_id is None:
             continue
         values = np.fromstring(vector.strip("[]"), sep=",", dtype=np.float32)
+        # Reject malformed vectors before a partial cache can be published.
         if values.shape != (EMBEDDING_DIMENSION,) or not np.isfinite(values).all():
             raise ValueError("Invalid archive embedding.")
         matrix[node_id] = values
@@ -94,6 +139,7 @@ def export_embeddings(dump: Path, nodes: pl.DataFrame, destination: Path) -> np.
             print("Loaded archive vectors:", matched, flush=True)
     if process.wait() != 0:
         raise RuntimeError("pg_restore failed while reading embeddings.")
+    # Publish the completed matrix under its reusable cache filename.
     matrix.flush()
     partial.replace(destination)
     print("Archive vertices matched:", matched, flush=True)
@@ -103,11 +149,27 @@ def export_embeddings(dump: Path, nodes: pl.DataFrame, destination: Path) -> np.
 def match_endpoint_ids(
     features: torch.Tensor, embeddings: np.ndarray
 ) -> tuple[np.ndarray, dict[str, int]]:
-    """Find exact, unique archive identities for both stored endpoint vectors.
+    """Recover a unique graph vertex for each source and target vector.
 
-    Digests index candidates; a byte comparison confirms every match. Identical
-    archive vectors shared by several words are ambiguous and receive ID -1.
+    Args:
+        features: CPU feature tensor in `cost_model.COST_FEATURE_SLICES` order.
+            Only the source and target embedding columns are inspected.
+        embeddings: Archive-vector matrix indexed by graph vertex ID, as returned
+            by `export_embeddings`. NaN rows represent absent archived vectors.
+
+    Returns:
+        A pair: an integer matrix of shape (examples, 2), then mapping counts.
+        Columns are source and target IDs. -1 means no unique identity was recovered.
+        Counts distinguish repeated endpoint occurrences from distinct vector types:
+        endpoint_occurrences counts both endpoints of every row;
+        matched_unique_occurrences counts those mapped to exactly one vertex;
+        unmatched_vector_types counts vectors absent from the archive; and
+        ambiguous_vector_types counts vectors shared by multiple archived words.
+
+    A SHA-256 digest locates candidates; exact bytes confirm the match. Two words
+    with identical vectors remain ambiguous even when every archived row is present.
     """
+    # Index distinct endpoint vectors while remembering every row's two references.
     hashes = np.empty((len(features), 2), dtype="V32")
     representatives: dict[bytes, tuple[int, int]] = {}
     columns = (
@@ -120,6 +182,7 @@ def match_endpoint_ids(
             hashes[row, side] = digest
             representatives.setdefault(digest, (row, side))
     print("Unique endpoint vectors:", len(representatives), flush=True)
+    # Collect every matching word ID; several words can share exactly the same vector.
     matches: dict[bytes, list[int]] = {}
     for node_id, vector in enumerate(embeddings):
         if not np.isfinite(vector[0]):
@@ -131,6 +194,7 @@ def match_endpoint_ids(
             if vector.tobytes() != features[row, columns[side]].numpy().tobytes():
                 raise ValueError("Vector digest collision detected.")
             matches.setdefault(digest, []).append(node_id)
+    # Assign an ID only for a single exact match, keeping ambiguity as -1.
     ids = np.full(hashes.shape, -1, dtype=np.int64)
     for side in range(2):
         ids[:, side] = [
@@ -139,6 +203,7 @@ def match_endpoint_ids(
             else -1
             for digest in hashes[:, side]
         ]
+    # Separate repeated endpoint occurrences from distinct missing/ambiguous vectors.
     report = {
         "endpoint_occurrences": int(ids.size),
         "matched_unique_occurrences": int(np.count_nonzero(ids >= 0)),
@@ -151,12 +216,39 @@ def match_endpoint_ids(
 def pair_structural_features(
     graph: ig.Graph, node_pairs: np.ndarray, landmark_count: int, seed: int
 ) -> tuple[np.ndarray, np.ndarray, list[str], list[str], list[int]]:
-    """Compute full-graph endpoint statistics and directed landmark geometry.
+    """Describe both endpoints using graph connectivity and landmark distances.
 
-    The landmark lower bound uses finite directed distance differences before
-    log transformation. Missing endpoints yield zero features and explicit flags.
-    Component numeric identifiers are used only for equality, not as distances.
+    Args:
+        graph: Directed graph whose vertex IDs match `node_pairs`. Parallel moves
+            should already be collapsed. Every edge counts as one move.
+        node_pairs: Integer matrix (examples, 2), with source IDs first and target IDs
+            second. Use -1 for an endpoint whose word identity cannot be recovered.
+        landmark_count: Number of distinct reference vertices chosen from the largest
+            strongly connected component, where every vertex can reach every other.
+        seed: NumPy seed for selecting those reference vertices reproducibly.
+
+    Returns:
+        Five values: local feature matrix, landmark feature matrix, local column
+        names, landmark column names, and the chosen landmark vertex IDs. All rows
+        retain `node_pairs` order, and both feature matrices use float32.
+
+        Degrees count incoming/outgoing moves; component size counts mutually
+        reachable vertices. The 13 local columns contain, for source then target:
+        log(1 + incoming degree), log(1 + outgoing degree), log(1 + component size),
+        no outgoing moves, no incoming moves, and missing identity. The last column
+        says whether both known endpoints belong to the same strong component.
+
+        For L landmarks, the second matrix has 8L + 1 columns. Each endpoint receives
+        distances from/to every landmark as log(1 + distance), then matching finite-
+        distance flags. The final column is log(1 + directed landmark lower bound).
+        Missing endpoints have zero values and a local missing-identity flag.
+
+    The lower bound uses the maximum nonnegative finite difference d(L,t)-d(L,s)
+    or d(s,L)-d(t,L), computed before logarithms. For example, if a landmark reaches
+    s in 2 moves and t in 5, s needs at least 3 moves to reach t. Numeric component
+    IDs are compared only for equality; their numerical difference has no meaning.
     """
+    # Describe each vertex by its incoming/outgoing moves and mutually reachable region.
     incoming, outgoing = (
         np.asarray(graph.degree(mode="in")),
         np.asarray(graph.degree(mode="out")),
@@ -185,12 +277,15 @@ def pair_structural_features(
             "missing_identity",
         )
     ] + ["same_strong_component"]
+    # Gather source then target values, replacing unknown IDs with
+    # zero-plus-missing-flag.
     local_blocks = []
     for side in range(2):
         missing = node_pairs[:, side] < 0
         block = node_local[node_pairs[:, side].clip(0)].copy()
         block[missing] = 0
         local_blocks.append(np.column_stack((block, missing)))
+    # Compare component membership only when both endpoint identities are known.
     same_component = (
         membership[node_pairs[:, 0].clip(0)] == membership[node_pairs[:, 1].clip(0)]
     ) & (node_pairs >= 0).all(axis=1)
@@ -203,6 +298,7 @@ def pair_structural_features(
         .choice(core, size=landmark_count, replace=False)
         .tolist()
     )
+    # Compute landmark-to-word distances and word-to-landmark distances separately.
     forward = np.asarray(
         graph.distances(source=landmarks, mode="out"), dtype=np.float32
     ).T
@@ -210,10 +306,13 @@ def pair_structural_features(
         graph.distances(source=landmarks, mode="in"), dtype=np.float32
     ).T
     geometry = np.column_stack((forward, reverse))
+    # Use reachability flags to distinguish an absent route from a genuine zero
+    # distance.
     finite = np.isfinite(geometry)
     transformed = np.column_stack(
         (np.log1p(np.where(finite, geometry, 0)), finite)
     ).astype(np.float32)
+    # Place each endpoint's reference distances in the original example order.
     landmark_blocks = []
     for side in range(2):
         block = transformed[node_pairs[:, side].clip(0)].copy()
@@ -222,6 +321,8 @@ def pair_structural_features(
     source_geometry, target_geometry = (
         geometry[node_pairs[:, side].clip(0)] for side in range(2)
     )
+    # Subtract only finite distances for known identities; infinity minus infinity is
+    # invalid.
     valid = (
         np.isfinite(source_geometry)
         & np.isfinite(target_geometry)
@@ -229,8 +330,10 @@ def pair_structural_features(
     )
     differences = np.zeros_like(source_geometry)
     np.subtract(target_geometry, source_geometry, out=differences, where=valid)
+    # Reverse the sign for word-to-landmark distances to obtain the directed bound.
     differences[:, landmark_count:] *= -1
     bound = np.log1p(differences.max(axis=1).clip(0))
+    # Name columns in exactly the order used to build the numeric blocks.
     landmark_names = [
         f"{side}_{direction}_{index}_{kind}"
         for side in ("source", "target")
@@ -243,7 +346,25 @@ def pair_structural_features(
 
 
 def prepare(settings: PreparationSettings) -> None:
-    """Build fingerprinted, row-aligned sidecars without rewriting language features."""
+    """Write row-aligned graph-feature files with verifiable input identities.
+
+    Args:
+        settings: Source locations, output cache directory, and landmark choices.
+
+    Side effects:
+        Reads the embeddings archive and both raw/lemma graph modes. Writes input
+        hashes, reusable NumPy caches, endpoint mapping counts, and two tensor files:
+        local_features.pt holds local connectivity columns; all_features.pt adds
+        landmark columns. Both include features, schema, dataset_sha256, graph/archive
+        fingerprints, mapping coverage, scope, and landmark IDs for both modes.
+
+    Raises:
+        ValueError: The cache belongs to other source files, or a dataset endpoint
+            vector is entirely absent from the archive. Ambiguous vectors are kept
+            as missing identities rather than failing the whole preparation.
+    """
+    # Record hashes before reusing caches so row IDs cannot silently refer to other
+    # inputs.
     settings.output_dir.mkdir(parents=True, exist_ok=True)
     inputs = {
         "dataset": sha256_file(settings.dataset),
@@ -255,11 +376,14 @@ def prepare(settings: PreparationSettings) -> None:
     if identity.exists() and json.loads(identity.read_text()) != inputs:
         raise ValueError("The feature-cache directory belongs to different inputs.")
     identity.write_text(json.dumps(inputs, indent=2))
+    # Read vertex names in ID order, then reuse or reconstruct the archived-vector
+    # mapping.
     nodes = pl.read_parquet(settings.graph_dir / GRAPH_NODES_FILENAME).sort("node_id")
     embeddings = export_embeddings(
         settings.embeddings_dump, nodes, settings.output_dir / "vertex_embeddings.npy"
     )
     data = torch.load(settings.dataset, weights_only=True, mmap=True)
+    # Reuse endpoint identities together with the report describing missing matches.
     ids_path = settings.output_dir / "endpoint_ids.npy"
     if ids_path.exists():
         node_pairs = np.load(ids_path)
@@ -269,6 +393,8 @@ def prepare(settings: PreparationSettings) -> None:
         np.save(ids_path, node_pairs)
         (settings.output_dir / "mapping.json").write_text(json.dumps(report, indent=2))
     print("Mapping:", report, flush=True)
+    # Entirely absent vectors indicate incompatible inputs; shared vectors stay flagged
+    # missing.
     if report["unmatched_vector_types"]:
         raise ValueError(
             "Some endpoint vectors are absent from this embeddings archive."
@@ -300,6 +426,8 @@ def prepare(settings: PreparationSettings) -> None:
         profiles[str(lemmatized)] = landmarks
         del graph
     assert local_output is not None and all_output is not None
+    # Keep source identity, feature scope, and landmark choices beside both numeric
+    # matrices.
     metadata = {
         "dataset_sha256": inputs["dataset"],
         "input_fingerprints": inputs,

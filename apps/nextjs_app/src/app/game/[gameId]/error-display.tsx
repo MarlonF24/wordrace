@@ -5,9 +5,17 @@ import { AlertCircle, X } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { useEffect } from "react";
 
+/**
+ * Show the current ErrorProvider message with manual and automatic dismissal.
+ *
+ * A new nonempty message is cleared after seven seconds. Changing the message or
+ * unmounting cancels the previous timer. No message means nothing is rendered.
+ * The component takes no props; useError supplies both the message and its setter.
+ */
 export function ErrorDisplay() {
     const { error, setError } = useError();
 
+    // Replace the dismissal timer when the message changes, and cancel it on cleanup.
     useEffect(() => {
         if (error) {
             const timer = setTimeout(() => setError(null), 7000);
@@ -15,6 +23,7 @@ export function ErrorDisplay() {
         }
     }, [error, setError]);
 
+    // An empty shared error state should not occupy space or leave an empty alert.
     if (!error) return null;
 
     return (

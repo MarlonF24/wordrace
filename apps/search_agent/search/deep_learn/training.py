@@ -1,8 +1,15 @@
-"""Generate labeled data and train or evaluate directed-distance experiments.
+"""Generate word-pair examples, train distance models, and evaluate saved models.
 
-Run as a module with --help. Pydantic validates CLI/environment settings;
-Lightning manages training, device placement, logging, and resumable checkpoints.
-Training dependencies are intentionally absent from the inference import path.
+Each example contains two word embeddings (numeric descriptions of word meaning)
+and the game rules that determine which dictionary links can be followed. Its
+label is the exact number of moves from the source word to the target, or -1
+when no route exists. See `cost_model.COST_FEATURE_SLICES` for the input columns.
+
+`DataSettings` determines which examples belong to training, validation, and
+test. Training updates the model weights; validation chooses the saved model;
+test is a separate final assessment. `run` coordinates these operations through
+Lightning. A full Lightning checkpoint can resume training, whereas the smaller
+bundle written by `models.export_model` is for prediction only.
 """
 
 import json
@@ -61,14 +68,38 @@ type TensorBatch = tuple[Tensor, Tensor]
 
 
 class DataSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=False):
-    """Select a tensor dataset and reproducible evaluation partitions.
+    """Choose the saved examples, their evaluation groups, and how batches are loaded.
 
-    Target splitting groups identical target embeddings, including embedding
-    collisions. Sources can still occur across partitions. Configuration
-    splitting groups the lemma/field/POS masks. Source splitting holds out source
-    embeddings instead of targets. Row splitting measures new pairs
-    among potentially familiar endpoints and settings. Revision strings are
-    user-supplied provenance; use 'unrecorded' when provenance is unavailable.
+    Splitting by an endpoint keeps identical embeddings together, including vectors
+    shared by different words. Holding out targets still permits source words to
+    appear in training and evaluation. Group fractions need not equal row fractions.
+
+    Attributes:
+        path: Tensor dataset created by `MapCostDataset.save`. It contains the base
+            language features and distance labels, without appended graph features.
+        graph_revision: Name of the graph release used to produce the labels.
+            "unrecorded" means that this origin is unknown; it is not inferred.
+        embeddings_revision: Identifier for the encoder and settings that produced
+            the word vectors. Use "unrecorded" if that information is unavailable.
+        split_seed: Random seed for assigning groups to partitions and shuffling
+            training rows. Keep this fixed when comparing different model seeds.
+        structural_path: Optional file with additional graph features in the same
+            row order as `path`. Its dataset hash must match; None adds no columns.
+        split_by: "target" holds out target embeddings; "source" holds out source
+            embeddings; "configuration" holds out whole combinations of rule flags
+            (on/off masks for base-form mode, dictionary fields, and POS tags);
+            "row" splits individual examples and can share both endpoints.
+        validation_fraction: Fraction of distinct groups reserved for choosing the
+            best model. Must be between zero and one, excluding the endpoints.
+        test_fraction: Fraction of distinct groups reserved for final evaluation.
+            Together with `validation_fraction`, this must leave training groups.
+        batch_size: Maximum number of examples loaded for one model call.
+        workers: Number of additional DataLoader processes. Zero loads batches in
+            the training process; positive values keep those worker processes alive.
+
+    Example:
+        With `split_by="target"`, all examples whose target vector represents
+        "apple" enter one partition, even if they have different source words.
     """
 
     path: Path = Path("search_agent/search/deep_learn/data/cost_approx_dataset.pt")
@@ -91,10 +122,22 @@ class DataSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=False):
 
 
 class ExperimentIdentity(BaseModel, extra="forbid", frozen=True):
-    """Identify the exact tensor artifact and partition/loader configuration.
+    """Record which inputs and partitions a checkpoint belongs to.
 
-    The hash checks content independently of the supplied provenance strings.
-    The training recipe is recorded separately in the checkpoint.
+    A SHA-256 hash identifies file contents, even if the file is moved. It does not
+    recover a missing graph release or encoder revision. Resume/evaluation checks
+    compare these records before accepting the checkpoint's model weights.
+
+    Attributes:
+        dataset_sha256: Content hash of `DataSettings.path`.
+        data: Settings used to load and partition the base dataset. Paths, worker
+            count, and evaluation batch size may change without changing its rows.
+        structural_sha256: Content hash of the additional graph-feature file, or
+            None when no additional graph features are used.
+        structural_schema: Ordered names of the appended graph-feature columns.
+            An empty tuple means there are no appended columns.
+        feature_count: Number of columns supplied to the model before its optional
+            feature removal. Includes the base columns and appended graph columns.
     """
 
     dataset_sha256: str
@@ -105,12 +148,31 @@ class ExperimentIdentity(BaseModel, extra="forbid", frozen=True):
 
 
 class GenerationSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=False):
-    """Configure exact labels using the existing database and graph generator.
+    """Choose how exact search produces a finite dataset of word pairs.
 
-    A reachable share of None preserves the naturally sampled class balance.
-    Fixed shares change the class prior and must be considered when interpreting
-    reachability probabilities. Generation requires database embeddings and the
-    graph snapshot matching data.graph_revision.
+    Generation reads embeddings from PostgreSQL and routes from the exported graph.
+    Those sources must describe the same vocabulary and releases. Each generated
+    matrix reuses a few source words against many targets, so more rows do not
+    necessarily mean more distinct source words.
+
+    Attributes:
+        examples: Total number of word pairs to retain, including unreachable pairs.
+        source_batch_size: Number of source words in one distance matrix.
+        target_batch_size: Number of target words compared with every source in that
+            matrix. Four sources and 4096 targets produce 16,384 labeled pairs.
+        batches_in_embedding_cache: Multiplier used to size the in-memory pool of
+            database embeddings. See `IterCostDataset.embedding_rows_per_batch`.
+            A larger pool permits more distinct sampled words and uses more RAM.
+        lexical_field_prob_yes: Probability of enabling each dictionary field when
+            sampling rules for a matrix. At least one field is always enabled.
+        pos_prob_yes: Probability of enabling each Wink part-of-speech tag when
+            sampling rules. At least one tag is always enabled.
+        reachable_share: Desired fraction of reachable pairs, or None to retain the
+            naturally sampled balance. The reachable count is rounded down to an
+            integer. Imposing a fraction changes the observed class probabilities.
+        source_sampling: "random" samples source words from the embedding pool;
+            "neighbors" prefers cached words reached by a legal outgoing link and
+            falls back to random pool entries when no eligible neighbor is found.
     """
 
     examples: PositiveInt = 500_000
@@ -124,11 +186,29 @@ class GenerationSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=F
 
 
 class TrainingSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=False):
-    """Configure AdamW, epoch-based cosine decay, and Lightning services.
+    """Control weight updates and the hardware used by one training run.
 
-    Patience counts validation checks without improvement. None disables early
-    stopping. Precision and accelerator values are passed to Lightning. Training
-    uses one device; interrupted runs resume with the same complete recipe.
+    AdamW updates the weights, and cosine decay reduces the learning rate once per
+    epoch. One epoch visits the complete training partition. Changing the epoch
+    horizon also changes this schedule, so it requires a new run rather than a
+    resume with different settings.
+
+    Attributes:
+        epochs: Maximum number of complete passes through the training rows.
+        learning_rate: Initial size of AdamW's weight updates, before cosine decay.
+        weight_decay: AdamW penalty that discourages large weights; zero disables it.
+        gradient_clip_val: Maximum gradient norm before an optimizer update. Zero
+            leaves gradients unclipped; clipping limits unusually large updates.
+        patience: Number of validation checks without improved MAE before stopping
+            early. None permits all configured epochs.
+        accelerator: "cpu" or "gpu" selects the device family; "auto" lets Lightning
+            choose. The run uses one device.
+        precision: "32-true" uses float32; "16-mixed" and "bf16-mixed" use lower
+            precision for suitable operations while retaining higher-precision state.
+        seed: Seed for model initialization and training randomness. Partition
+            assignment is controlled separately by `DataSettings.split_seed`.
+        deterministic: Ask Lightning/PyTorch to use deterministic operations.
+            Unsupported operations can fail instead of silently varying results.
     """
 
     epochs: PositiveInt = 30
@@ -143,11 +223,30 @@ class TrainingSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=Fal
 
 
 class ExperimentSettings(BaseSettings):
-    """Configure generation, training, or checkpoint evaluation.
+    """Describe one generation, training, or checkpoint-evaluation operation.
 
-    CLI arguments override WORDRACE_TRAIN_ environment variables and defaults.
-    Nested settings use dotted CLI names or double underscores in environment
-    variables. Paths are relative to the process working directory.
+    CLI values override environment variables with the `WORDRACE_TRAIN_` prefix.
+    Use dotted CLI names (`--training.epochs`) or two underscores in environment
+    names (`WORDRACE_TRAIN_TRAINING__EPOCHS`). Paths refer to the current working
+    directory, not the directory containing this module.
+
+    Attributes:
+        mode: "generate" writes examples; "train" fits or resumes a model;
+            "validate" evaluates a checkpoint on validation rows; "evaluate" uses
+            test rows. The last two modes require `checkpoint`.
+        data: Dataset location, partitioning rules, and batch-loading settings.
+        generation: Sampling recipe used only in "generate" mode.
+        training: Optimizer recipe, random seed, device, and precision settings.
+        model: Architecture and input-selection settings; see `models.ModelSettings`.
+        objective: Rules for combining distance and reachability errors; see
+            `objectives.ObjectiveSettings`.
+        test_after_fit: Evaluate the best checkpoint on test rows after training.
+            False returns validation results only. Screening plans require False.
+        output_dir: Directory receiving configuration, partition indices, metrics,
+            checkpoints, and the prediction bundle. New training requires a fresh
+            directory unless a checkpoint is explicitly supplied.
+        checkpoint: Complete Lightning checkpoint to resume or evaluate. None starts
+            new weights. A prediction-only `candidate_model.pt` cannot resume training.
     """
 
     model_config = SettingsConfigDict(
@@ -179,11 +278,23 @@ class ExperimentSettings(BaseSettings):
 def split_indices(
     features: Tensor, settings: DataSettings, seed: int
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Return train/validation/test indices with deterministic disjoint groups.
+    """Assign complete groups to training, validation, and test partitions.
 
-    Fractions apply to groups, so row fractions can differ. At least one group
-    is reserved for each partition. Fewer than three distinct groups raises
-    ValueError. Grouping uses stored features and needs no dictionary access.
+    Args:
+        features: Base feature matrix, before graph columns or model input removal.
+            Endpoint vectors and rule masks determine the grouping.
+        settings: Grouping method and validation/test fractions. The file path and
+            batch-loading options are not used by this function.
+        seed: Seed for shuffling distinct groups before assigning partitions.
+
+    Returns:
+        Three one-dimensional CPU tensors of original row indices, ordered as
+        training, validation, and test. Each partition preserves original row order;
+        their union covers every input row once, with no group shared between them.
+
+    Raises:
+        ValueError: Fewer than three groups exist, or the requested fractions leave
+            no training group. Each evaluation partition receives at least one group.
     """
     # Group rows before shuffling so an evaluation target/configuration cannot leak.
     columns = {
@@ -220,10 +331,32 @@ def split_indices(
 
 
 class CostDataModule(LightningDataModule):
-    """Load persisted tensors and expose fixed evaluation partitions to Lightning."""
+    """Load one dataset and provide the same partitions throughout a run.
+
+    Graph columns are appended only after partitions are computed from the base
+    features. `setup` checks the labels and optional graph-feature file before
+    creating loaders; no database connection is needed.
+
+    Attributes:
+        settings: Dataset, partition, and loader options from `DataSettings`.
+        seed: The value of `settings.split_seed`, shared by partitioning and loaders.
+        shuffle_generator: PyTorch random generator used to reorder training rows.
+            Its state is saved in full checkpoints so a resume continues that order.
+        dataset: TensorDataset containing base/graph features and labels after setup;
+            None before setup.
+        structural_schema: Names of appended graph columns, in their stored order.
+        partitions: Training, validation, and test subsets, or None before setup.
+        indices: Their original dataset row indices, in the same order, or None
+            before setup. These are also saved for later diagnostic comparisons.
+    """
 
     def __init__(self, settings: DataSettings) -> None:
-        """Store loader settings and the seed used for group assignment/shuffling."""
+        """Store loading options and initialize reproducible row shuffling.
+
+        Args:
+            settings: Defines the input files, grouping seed, and loader behavior.
+                Tensors are read later by `setup`, not during construction.
+        """
         super().__init__()
         self.settings, self.seed = settings, settings.split_seed
         self.shuffle_generator = torch.Generator().manual_seed(self.seed)
@@ -240,23 +373,42 @@ class CostDataModule(LightningDataModule):
         self.indices: tuple[Tensor, Tensor, Tensor] | None = None
 
     def setup(self, stage: str | None = None) -> None:
-        """Load once and reject nonfinite rows or unsupported negative labels."""
+        """Load and validate tensors once, then construct the three subsets.
+
+        Args:
+            stage: Lightning lifecycle stage. All stages share the same loaded tensors
+                and indices; this implementation does not select different input files.
+
+        Raises:
+            ValueError: Features/labels contain nonfinite values, a negative label is
+                not -1, graph columns belong to another dataset or have invalid shape,
+                or validation contains no reachable pair. Dataset format checks in
+                `MapCostDataset.load` can also reject the input file.
+        """
+        # Repeated Lightning setup calls must reuse exactly the same loaded rows.
         if self.partitions is not None:
             return
         dataset = MapCostDataset.load(self.settings.path)
+        # Reject invalid numeric inputs before creating loaders or updating model
+        # weights.
         if (
             not torch.isfinite(dataset.features).all()
             or not torch.isfinite(dataset.labels).all()
         ):
             raise ValueError("Dataset features and labels must be finite.")
+        # Only nonnegative distances and the -1 unreachable marker have defined
+        # meanings.
         if not (
             (dataset.labels >= 0) | (dataset.labels == dataset.SENTINEL_LABEL)
         ).all():
             raise ValueError(
                 "Labels must be nonnegative distances or the unreachable sentinel."
             )
+        # Choose partitions from base features before any graph columns are appended.
         self.indices = split_indices(dataset.features, self.settings, self.seed)
         features, labels = dataset.features, dataset.labels
+        # Attach graph data only after verifying that it belongs to these exact dataset
+        # rows.
         if self.settings.structural_path is not None:
             sidecar = torch.load(
                 self.settings.structural_path, map_location="cpu", weights_only=True
@@ -271,11 +423,13 @@ class CostDataModule(LightningDataModule):
             ):
                 raise ValueError("Structural feature shape or values are invalid.")
             features = torch.cat((features, extra), dim=1)
+        # Use the same combined tensors for all three saved, nonoverlapping partitions.
         self.dataset = TensorDataset(features, labels)
         training, validation, test = (
             Subset(self.dataset, indices.tolist()) for indices in self.indices
         )
         self.partitions = training, validation, test
+        # Checkpoint selection requires at least one reachable validation example.
         if not (labels[self.indices[1]] >= 0).any():
             raise ValueError("Validation requires reachable rows for model selection.")
 
@@ -288,7 +442,19 @@ class CostDataModule(LightningDataModule):
     def _loader(
         self, partition: int, shuffle: bool = False
     ) -> DataLoader[tuple[Tensor, ...]]:
-        """Build a standard loader; pinning is useful when CUDA is available."""
+        """Build a loader for one stored partition without changing its membership.
+
+        Args:
+            partition: Index into `partitions`: 0 for training, 1 for validation, 2 for
+                test.
+            shuffle: Whether to reorder rows with the saved training shuffle generator.
+
+        Returns:
+            A DataLoader yielding feature matrices and aligned label vectors.
+
+        Raises:
+            RuntimeError: `setup` has not created the partitions.
+        """
         if self.partitions is None:
             raise RuntimeError("Call setup before requesting a data loader.")
         return DataLoader(
@@ -308,7 +474,13 @@ class CostDataModule(LightningDataModule):
         return {"shuffle_rng": self.shuffle_generator.get_state()}
 
     def load_state_dict(self, state_dict: dict[str, Tensor]) -> None:
-        """Restore the generator shared by the training loader."""
+        """Restore the training loader's shuffle sequence from a full checkpoint.
+
+        Args:
+            state_dict: Mapping returned by state_dict, containing the shuffle_rng
+                tensor.
+                This restores row-order randomness, not network weights.
+        """
         self.shuffle_generator.set_state(state_dict["shuffle_rng"])
 
     def train_dataloader(self) -> DataLoader[tuple[Tensor, ...]]:
@@ -325,12 +497,24 @@ class CostDataModule(LightningDataModule):
 
 
 class CostMetrics(nn.Module):
-    """Accumulate sufficient statistics across batches before computing metrics.
+    """Accumulate whole-partition prediction errors and reachability decisions.
 
-    Regression includes reachable rows only. Undefined regression metrics return
-    NaN for no reachable rows (or fewer than two for R²). Classification uses
-    zero for undefined precision/recall. Residual standard deviation is the
-    population statistic over all reachable rows.
+    Distance metrics use only labels >= 0. Classification includes all rows and
+    predicts reachable when the logit is >= 0, equivalent to probability >= 0.5.
+    Metrics are computed after all batches so short batches receive the correct
+    weight. Undefined regression values are NaN; `metrics_json` writes them as null.
+
+    Attributes:
+        regression: Running absolute-error and squared-error statistics.
+        r2: State for R², which compares squared error with a constant-mean predictor.
+        macro_mae: Equal-weight average of error across observed distance groups;
+            see `objectives.DistanceMacroMAE`.
+        bias: Running mean of predicted distance minus true distance.
+        reachable_count: Number of reachable examples accumulated so far.
+        classification: Counts used for precision, recall, and specificity.
+            Precision asks how many predicted reachable pairs are reachable; recall
+            asks how many reachable pairs are found; specificity concerns unreachable
+            pairs correctly classified as unreachable.
     """
 
     def __init__(self) -> None:
@@ -355,11 +539,21 @@ class CostMetrics(nn.Module):
         )
 
     def update(self, prediction: CostPrediction, labels: Tensor) -> None:
-        """Add predictions without retaining computation graphs or full batches."""
+        """Add one batch to the metric totals without retaining prediction gradients.
+
+        Args:
+            prediction: Distance estimates and reachability logits, one value per row.
+            labels: Exact move counts, with -1 marking unreachable pairs. The row order
+                must match `prediction`.
+        """
+        # Classification sees every example; the distance metric excludes unreachable
+        # labels.
         reachable = labels >= 0
         self.macro_mae.update(prediction.cost, labels)
         self.classification.update(prediction.reachable_logit >= 0, reachable)
         self.reachable_count.update(reachable.sum())
+        # Update regression totals only with real route lengths, not the -1 class
+        # marker.
         if reachable.any():
             costs, targets = (
                 prediction.cost[reachable].float(),
@@ -370,10 +564,19 @@ class CostMetrics(nn.Module):
             self.bias.update(costs - targets)
 
     def compute(self) -> dict[str, Tensor]:
-        """Compute whole-partition results, handling undefined regression explicitly."""
+        """Return named metrics over all accumulated rows.
+
+        Regression reports MAE, R², and population standard deviation of distance
+        residuals. With no reachable rows these are NaN; R² is also NaN with only one.
+        Undefined classification precision/recall use the metrics' zero convention.
+        Calling this method does not clear totals; call `reset` before a new partition.
+        """
+        # Compute final partition statistics rather than averaging per-batch scores.
         count = self.reachable_count.compute()
         undefined = torch.full_like(count, float("nan"))
         result = self.classification.compute()
+        # Recover residual spread from squared error and bias, or mark regression
+        # undefined.
         if count > 0:
             result.update(self.regression.compute())
             result["reachable_cost_residual_std"] = (
@@ -404,7 +607,20 @@ class CostMetrics(nn.Module):
 
 
 class CostTask(LightningModule):
-    """Train the configured model while Lightning manages the execution lifecycle."""
+    """Connect a configured model and loss to Lightning's training lifecycle.
+
+    Attributes:
+        recipe: Optimizer, epoch, device, and randomness settings.
+        identity: Dataset hashes, input-column names, and partition settings checked
+            when a full checkpoint is loaded.
+        model_settings: Settings used to build `model`.
+        objective_settings: Settings used to build `loss`.
+        model: `models.ExperimentModel` producing distance and reachability outputs.
+        loss: `objectives.DistanceObjective` combining the two training errors.
+        validation_metrics: Accumulated statistics for choosing a checkpoint.
+        test_metrics: Separate statistics for final assessment; these do not select
+            the checkpoint.
+    """
 
     def __init__(
         self,
@@ -414,7 +630,17 @@ class CostTask(LightningModule):
         objective: ObjectiveSettings | None = None,
         weights: Tensor | None = None,
     ) -> None:
-        """Store the training recipe and artifact identity in every checkpoint."""
+        """Construct the network, loss, and separate validation/test metric states.
+
+        Args:
+            recipe: Optimization recipe recorded in each checkpoint.
+            identity: Exact inputs and partitions that the checkpoint must match.
+            model_settings: Network settings, or None for `ModelSettings` defaults.
+            objective: Loss settings, or None for `ObjectiveSettings` defaults.
+            weights: Fixed weight for each distance bin, usually fitted by
+                `objectives.distance_weights` using training labels only. None uses
+                ones.
+        """
         super().__init__()
         model_settings = model_settings or ModelSettings()
         objective = objective or ObjectiveSettings()
@@ -434,11 +660,32 @@ class CostTask(LightningModule):
         self.validation_metrics, self.test_metrics = CostMetrics(), CostMetrics()
 
     def forward(self, features: Tensor) -> CostPrediction:
-        """Return distance predictions and reachability logits."""
+        """Predict one distance and reachability logit for each input row.
+
+        Args:
+            features: Base columns in `COST_FEATURE_SLICES` order, followed by any graph
+                columns in `ExperimentIdentity.structural_schema` order. Feature-removal
+                settings are applied inside the model, not by the caller.
+
+        Returns:
+            `CostPrediction`, with both vectors aligned to the input rows.
+        """
         return self.model(features)
 
     def training_step(self, batch: TensorBatch, batch_idx: int) -> Tensor:
-        """Return the joint loss; Lightning performs backpropagation and updates."""
+        """Calculate a differentiable training loss for Lightning to optimize.
+
+        Args:
+            batch: Feature matrix and aligned distance labels for training rows.
+            batch_idx: Zero-based batch number supplied by Lightning; unused here.
+
+        Returns:
+            The combined scalar distance/reachability loss. Lightning performs the
+            backward pass and optimizer update after this method returns.
+
+        Raises:
+            FloatingPointError: The loss is NaN or infinite.
+        """
         features, labels = batch
         loss = self.loss(self(features), labels)
         if not torch.isfinite(loss):
@@ -449,12 +696,22 @@ class CostTask(LightningModule):
         return loss
 
     def validation_step(self, batch: TensorBatch, batch_idx: int) -> None:
-        """Accumulate validation statistics over reachable and unreachable rows."""
+        """Add one validation batch to metrics without updating model weights.
+
+        Args:
+            batch: Feature matrix and labels from the fixed validation partition.
+            batch_idx: Lightning's zero-based batch number; unused here.
+        """
         features, labels = batch
         self.validation_metrics.update(self(features), labels)
 
     def test_step(self, batch: TensorBatch, batch_idx: int) -> None:
-        """Accumulate test statistics without selecting checkpoints from test data."""
+        """Add one test batch to final-assessment metrics.
+
+        Args:
+            batch: Feature matrix and labels from the fixed test partition.
+            batch_idx: Lightning's zero-based batch number; unused here.
+        """
         features, labels = batch
         self.test_metrics.update(self(features), labels)
 
@@ -491,7 +748,21 @@ class CostTask(LightningModule):
         return {"optimizer": optimizer, "lr_scheduler": scheduler}
 
     def on_load_checkpoint(self, checkpoint: dict[str, object]) -> None:
-        """Validate evaluation identity and, when resuming, the optimization recipe."""
+        """Reject checkpoints whose inputs or modeling choices differ from this run.
+
+        Args:
+            checkpoint: Full Lightning checkpoint dictionary containing the saved
+                `ExperimentIdentity`, model/loss settings, and optimization recipe.
+
+        Raises:
+            ValueError: Dataset contents, partition settings, supplied provenance,
+                feature schema, model, or objective differ. During training resumption,
+                the recipe and training batch size must also match. Evaluation permits
+                another device, batch size, worker count, or location for identical
+                files.
+        """
+        # Validate the checkpoint description before accepting its tensors or optimizer
+        # state.
         saved = checkpoint["hyper_parameters"]
         if not isinstance(saved, dict):
             raise ValueError("Checkpoint hyperparameters are missing.")
@@ -503,6 +774,8 @@ class CostTask(LightningModule):
             != self.objective_settings
         ):
             raise ValueError("Checkpoint model or objective differs.")
+        # Relocated files and evaluation loader choices may differ when content and
+        # groups match.
         execution_fields = {
             "data": {"path", "structural_path", "workers", "batch_size"}
         }
@@ -523,13 +796,28 @@ class CostTask(LightningModule):
 
 
 def sha256_file(path: Path) -> str:
-    """Hash artifact contents without reading the whole file into memory."""
+    """Identify the complete contents of path without loading it into one bytes object.
+
+    Args:
+        path: Readable artifact file, such as a tensor dataset or graph-feature file.
+
+    Returns:
+        Hexadecimal SHA-256 digest used for content comparisons after files are moved.
+    """
     with path.open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
 
 
 def metrics_json(results: list[Mapping[str, float]]) -> str:
-    """Encode evaluation metrics, representing undefined scores as JSON null."""
+    """Encode named results while representing undefined numeric metrics as JSON null.
+
+    Args:
+        results: Lightning-style list of metric-name to float mappings. NaN and
+            infinity become null; finite values retain their numeric values.
+
+    Returns:
+        Indented JSON string suitable for saving in validation/test report files.
+    """
     report = [
         {
             name: value if math.isfinite(value) else None
@@ -541,15 +829,29 @@ def metrics_json(results: list[Mapping[str, float]]) -> str:
 
 
 def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
-    """Generate data or train/evaluate a reproducible distance experiment.
+    """Generate examples, fit a model, or evaluate a complete checkpoint.
 
-    Training writes configuration, split indices, full Lightning checkpoints,
-    validation metrics, and a CPU inference bundle from the best checkpoint.
-    Test evaluation after fitting requires an explicit test_after_fit setting.
-    Existing run directories require an explicit checkpoint to avoid overwriting
-    an experiment. Generation refuses to overwrite a dataset. Neither operation
-    promotes weights into the deployed model artifact.
+    Args:
+        settings: Complete operation description from `ExperimentSettings`.
+
+    Returns:
+        An empty list for generation, otherwise Lightning's list of named metrics.
+        Training returns validation metrics unless `test_after_fit` is enabled;
+        explicit "validate"/"evaluate" modes return validation/test metrics.
+
+    Side effects:
+        Generation queries PostgreSQL and writes a dataset plus a JSON recipe.
+        Training writes configuration, partition indices, Lightning checkpoints,
+        metrics, and `candidate_model.pt` from the best validation checkpoint.
+        Explicit evaluation loads a checkpoint and writes Lightning's usual logs.
+        No operation promotes weights to the model used by the HTTP service.
+
+    Raises:
+        FileExistsError: Generation would overwrite a dataset, or fresh training
+            would reuse an output directory without a checkpoint.
+        ValueError: Dataset, feature schema, split, or checkpoint checks fail.
     """
+    # Seed model/training randomness; dataset partition randomness has its own setting.
     seed_everything(settings.training.seed, workers=True)
     if settings.mode == "generate":
         if settings.data.path.exists():
@@ -565,6 +867,8 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
         )
         return []
 
+    # Protect earlier experiment outputs unless the caller explicitly resumes a
+    # checkpoint.
     if (
         settings.mode == "train"
         and settings.output_dir.exists()
@@ -586,8 +890,11 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
         structural_schema=data.structural_schema,
         feature_count=COST_FEATURE_COUNT + len(data.structural_schema),
     )
+    # Require the architecture's appended input width to match the verified graph
+    # schema.
     if settings.model.structural_width != len(data.structural_schema):
         raise ValueError("Model structural width does not match the sidecar schema.")
+    # Fit optional distance weights using training labels only, then construct the task.
     task = CostTask(
         settings.training,
         identity,
@@ -596,6 +903,7 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
         distance_weights(data.training_labels(), settings.objective),
     )
     settings.output_dir.mkdir(parents=True, exist_ok=True)
+    # Record the recipe and original row memberships before a new fit starts.
     if settings.checkpoint is None:
         settings.output_dir.joinpath("config.json").write_text(
             settings.model_dump_json(indent=2)
@@ -611,6 +919,7 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
         save_last=True,
     )
     callbacks: list[Callback] = [checkpoint]
+    # Optional early stopping uses the same validation MAE as checkpoint selection.
     if settings.training.patience is not None:
         callbacks.append(
             EarlyStopping(
@@ -630,10 +939,12 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
         logger=CSVLogger(settings.output_dir, name="metrics"),
         log_every_n_steps=50,
     )
+    # Explicit evaluation loads a checkpoint without entering the weight-update loop.
     if settings.mode == "validate":
         return trainer.validate(task, datamodule=data, ckpt_path=settings.checkpoint)
     if settings.mode == "evaluate":
         return trainer.test(task, datamodule=data, ckpt_path=settings.checkpoint)
+    # Train, then reload the best validation checkpoint before reporting or exporting.
     trainer.fit(task, datamodule=data, ckpt_path=settings.checkpoint)
     validation_results = trainer.validate(task, datamodule=data, ckpt_path="best")
     results = (

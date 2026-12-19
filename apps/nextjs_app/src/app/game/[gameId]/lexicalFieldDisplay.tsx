@@ -11,7 +11,15 @@ import { PosBadge } from "./posBadge";
 import { RichTextRenderer } from "./rich-text-renderer";
 
 
-/** Show a dictionary field value as a badge whose words can extend the specified side. */
+/**
+ * Wrap one dictionary field's printable text in a badge.
+ *
+ * @param props - Text value and lane behavior for the badge.
+ * @param props.tokens - RichText from a configured property such as synonym.word.
+ * @param props.side - History receiving clicks on enabled word tokens.
+ * @param props.className - Optional additional classes merged with badge styling.
+ * @returns A styled badge containing RichTextRenderer; the badge itself adds no move.
+ */
 export function LexicalFieldBadge({
     tokens, 
     side,
@@ -36,11 +44,16 @@ export function LexicalFieldBadge({
 }
 
 /**
- * Show one field, such as synonyms, across a word's source entries.
+ * Render one selected entry-level section across all entries for a word.
  *
- * Read the field's display configuration to select strings such as a synonym's
- * word or a category's name. Entries without the field are skipped. The side
- * prop selects which move history receives clicks on the rendered words.
+ * OBJECT_FIELDS_TO_PRINT selects the printable properties, such as a synonym's
+ * word or a category's name. Entries without the section contribute no content.
+ *
+ * @param props - Section, filtered dictionary record, and lane.
+ * @param props.lexicalKey - Name of an entry-level section such as synonyms.
+ * @param props.record - WordRecord already filtered to the current game's fields.
+ * @param props.side - History receiving clicks in all rendered values.
+ * @returns Values grouped under the source entries' part-of-speech labels.
  */
 export function LexicalFieldDisplay({
     lexicalKey, 

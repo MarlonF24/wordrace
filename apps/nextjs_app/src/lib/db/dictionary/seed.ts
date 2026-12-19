@@ -61,6 +61,7 @@ async function loadRawData(
     jsonlPath: string | undefined = SETTINGS.seedDataPath,
     minRowsForAbort: number = EXPECTED_DICTIONARY_ROW_COUNT
 ) {
+    // Require an input file before opening connections or clearing imported rows.
     if (!jsonlPath) throw new Error(`Path ${jsonlPath} is not set.`);
 
     const client = new pg.Client(dbConfig);
@@ -223,8 +224,10 @@ async function hydrateWithProcessing(
  * @returns The entry shape used by the game and dictionary display.
  */
 export function processRawEntry(rawEntry: RawEntry): LexicalEntry {
+    // Tokenize only selectable entry-level object fields; meanings are processed separately.
     const entryLexicalFields = processObjectLexicalFields(rawEntry, SELECTABLE_ENTRY_LEXICAL_KEYS);
 
+    // Build nested meanings while retaining the source entry's own part-of-speech label.
     const processedSenses = processSenses(rawEntry.senses);
 
     return {
@@ -261,20 +264,25 @@ function processObjectLexicalFields<T extends FlatObjectSelectableLexicalKey>(
 }
 
 /**
- * Convert one object-valued lexical field into display-ready rich text.
+ * Tokenize printable string properties in one source section's object values.
  *
- * Only fields listed in `OBJECT_FIELDS_TO_PRINT` are rendered; each configured
- * string field is tokenized so game UI can turn words into links.
+ * @param lexVal - Source array for lexicalKey, such as related-word objects or examples.
+ * @param lexicalKey - Section name used to select OBJECT_FIELDS_TO_PRINT properties.
+ * @returns The array of processed objects with those strings replaced by RichText.
+ * Unconfigured properties are omitted; each output item corresponds to one input item.
+ * @throws Error when the section has no printable-property configuration.
  */
 function processObjectLexicalField<K extends FlatObjectSelectableLexicalKey>(
     lexVal: RawLexicalFields[K],
     lexicalKey: K
 ): SelectableLexicalFields[K] {
+    // Reject unsupported section shapes before attempting to tokenize their properties.
     if (!(lexicalKey in OBJECT_FIELDS_TO_PRINT))
         throw new Error(
             `Lexical field "${lexicalKey}" has no display configuration. Add its object fields to OBJECT_FIELDS_TO_PRINT before processing it.`
         );
 
+    // Select configured printable properties; other source metadata is not copied into display values.
     const fieldsToPrint = OBJECT_FIELDS_TO_PRINT[lexicalKey];
     const result = lexVal.map((item) => {
         const processedItem = Object.fromEntries(
@@ -347,6 +355,7 @@ export function processSenses(senses: RawSense[]): GlossNode[] {
             Object.keys(diffObjectSenseLexicalFields) as (keyof typeof diffObjectSenseLexicalFields)[]
         );
 
+        // Remove the parent's full definition prefix before tokenizing this node's new text.
         const parentGlossLength = parentSense?.glosses ? parentSense.glosses.length : 0;
         glossNode.lexicalFields.glosses = sense.glosses
             ? tokenizeToRichText(sense.glosses.slice(parentGlossLength).join(' '))
@@ -359,6 +368,7 @@ export function processSenses(senses: RawSense[]): GlossNode[] {
             rootNodes.push(glossNode);
         }
 
+        // Remember this meaning as the possible parent of later, deeper source meanings.
         latestSenseAtDepth[pathLength] = { node: glossNode, sense };
     }
 
@@ -398,6 +408,7 @@ function getDiffObjectSenseLexicalFields(sense: RawSense, parentSense?: RawSense
         const parentType = typeof parentVal;
         const valType = typeof val;
 
+        // A child and parent must describe the same section using compatible source shapes.
         if (valType !== parentType) {
             throw new Error(
                 `Type mismatch between parent and child sense for key ${senseLexicalKey} whilst diffing in processSenses. Parent type: ${parentType}, Child type: ${valType}. This should not happen as the data structure is consistent, but if it does, gotta handle it in the code.`

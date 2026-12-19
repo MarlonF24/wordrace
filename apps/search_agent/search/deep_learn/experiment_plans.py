@@ -18,7 +18,23 @@ from search_agent.search.deep_learn.training import (
 
 
 class PlanSettings(BaseSettings):
-    """Choose paths and a screening stage; generated manifests contain every default."""
+    """Choose shared settings for building one screening manifest.
+
+    Attributes:
+        stage: "language" compares input removal, loss changes, and architectures;
+            "structure" compares architectures using prepared graph-feature files.
+        dataset: Base tensor dataset path to record in every trial. The file must
+            be available on the machine that later executes the manifest.
+        output_dir: Suite directory receiving manifest.json and containing each
+            named trial's output directory.
+        structural_dir: Directory containing local_features.pt and all_features.pt.
+            Required for the structure stage; feature widths come from their schemas.
+        epochs: Common maximum number of full training passes for every trial.
+        seed: Common model/training random seed. This becomes TrainingSettings.seed.
+        split_seed: Common seed for assigning evaluation groups and row shuffling.
+            This becomes DataSettings.split_seed, independent of the model seed.
+        accelerator: Device family for all trials: cpu, gpu, or automatic choice.
+    """
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
     stage: Literal["language", "structure"]
@@ -32,11 +48,22 @@ class PlanSettings(BaseSettings):
 
 
 def build_plan(settings: PlanSettings) -> ExperimentPlan:
-    """Vary one modeling choice at a time while keeping target groups fixed.
+    """Create complete recipes that differ in a small set of explicit choices.
 
-    The structure stage repeats selected architectures with the same graph
-    features, so their results can be compared with the language-only stage.
-    Neither stage evaluates the test partition.
+    Args:
+        settings: Stage, shared paths, epoch budget, random seeds, and device family.
+
+    Returns:
+        An `experiments.ExperimentPlan` with target-embedding grouping and automatic
+        test evaluation disabled. Ordinary validation MAE is the selection criterion;
+        equal-distance-group MAE and R² remain diagnostic metrics.
+
+    The structure stage reads sidecar schemas to determine input widths. This
+    function does not write a manifest, start training, or evaluate any examples.
+
+    Raises:
+        ValueError: Structure-stage feature paths are missing or a generated recipe
+            fails validation. Unreadable sidecar files raise their normal file errors.
     """
     # Each entry states its hypothesis and only the settings that differ.
     if settings.stage == "language":

@@ -1,3 +1,9 @@
+/**
+ * Keep source-entry POS names separate from contextual token POS names.
+ * WiktionaryPosTag labels whole imported entries, such as noun or verb. WinkPosTag
+ * labels a word occurrence in its surrounding text, such as NOUN or VERB; only
+ * those Wink values control which displayed words can be clicked.
+ */
 export const WIKTIONARY_POS_TAGS = [
     "phrase",
     "adv_phrase",
@@ -31,6 +37,7 @@ export const WIKTIONARY_POS_TAGS = [
 
 
 
+/** One source dictionary entry's part-of-speech name; not a clicked-token tag. */
 export type WiktionaryPosTag = (typeof WIKTIONARY_POS_TAGS)[number];
 
 export const WIKTIONARY_POS_TAGS_SET: ReadonlySet<string> = new Set(WIKTIONARY_POS_TAGS);
@@ -87,15 +94,19 @@ export const WINK_POS_TAGS = [
     "SPACE"
 ] as const;
 
+/**
+ * One contextual tag returned by Wink NLP and stored in RichToken.p.
+ * Game and search masks must use these values, not WiktionaryPosTag names.
+ */
 export type WinkPosTag = (typeof WINK_POS_TAGS)[number];
 
 export const WINK_POS_TAGS_SET: ReadonlySet<string> = new Set(WINK_POS_TAGS);
 
 /**
- * Return whether a runtime string is a Wink NLP part-of-speech tag.
+ * Check that a tokenizer-produced string belongs to the supported Wink tag list.
  *
- * This check keeps tokenizer output and persisted game data inside the
- * vocabulary shared by the web game and ML search API.
+ * @param value - POS string to validate before saving or using a RichToken.
+ * @returns True only for a WINK_POS_TAGS value, narrowing its TypeScript type.
  */
 export function isWinkPosTag(value: string): value is WinkPosTag {
     return WINK_POS_TAGS_SET.has(value);

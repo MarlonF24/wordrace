@@ -62,22 +62,26 @@ SPACE	Space: New line (\n), tab (\t), return (\r) or any combination of these ch
  * @throws Error if Wink NLP returns an unrecognized part-of-speech tag.
  */
 export function tokenizeToRichText(text: string): RichText {
+    // Analyze each token in its surrounding text so POS and lemma remain context-dependent.
     const doc = nlp.readDoc(text);
     const tokens = doc.tokens();
     const result: RichText = [];
 
     for (let idx = 0; idx < tokens.length(); idx++) {
         const token = tokens.itemAt(idx);
+        // Preserve spacing before the token as literal display text.
         const precedingSpaces = token.out(its.precedingSpaces);
         if (precedingSpaces) {
             result.push(precedingSpaces);
         }
         
+        // Validate the tag before storing it in a RichToken or using it in a game mask.
         const pos = token.out(its.pos);
         if (!isWinkPosTag(pos)) {
             throw new Error(`Unknown wink-nlp POS tag: ${pos}`);
         }
 
+        // Keep punctuation literal; other recognized tokens carry both possible lookup forms.
         if (pos === 'PUNCT') {
             result.push(token.out(its.value));
         } else {

@@ -21,7 +21,11 @@ from search_agent.search.deep_learn.cost_model import (
 
 
 class PredictionHeads(nn.Module):
-    """Expose the two named prediction heads as Captum's two output columns."""
+    """Adapt named prediction outputs into the two-column tensor Captum expects.
+
+    Attributes:
+        model: Trained CostPredictor whose weights are inspected without updates.
+    """
 
     def __init__(self, model: CostPredictor) -> None:
         """Store the already-trained model without changing its parameters."""
@@ -29,7 +33,14 @@ class PredictionHeads(nn.Module):
         self.model = model
 
     def forward(self, features: Tensor) -> Tensor:
-        """Return distance in column zero and reachability logits in column one."""
+        """Keep the two outputs in a fixed order for per-head ablation.
+
+        Args:
+            features: Word-pair matrix using the wrapped predictor's input layout.
+
+        Returns:
+            Tensor (examples, 2): distance first, reachability logit second.
+        """
         prediction = self.model(features)
         return torch.stack(prediction, dim=1)
 
@@ -45,6 +56,10 @@ def feature_attributions(
         model: Trained predictor whose weights are being inspected.
         batches: Usually the validation partition, yielding features and labels.
         device: Device for model execution and Captum perturbations.
+
+    The supplied model is moved to device and switched to evaluation mode.
+    Appended graph columns, when present, are ablated together as graph_features;
+    base-feature groups follow COST_FEATURE_SLICES.
 
     Returns:
         One row per head/group, with row count, mean absolute attribution, and

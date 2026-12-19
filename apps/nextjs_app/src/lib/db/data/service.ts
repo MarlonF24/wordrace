@@ -1,3 +1,11 @@
+/**
+ * Create game memberships and persist moves under the saved game rules.
+ *
+ * Game setup resolves initial word forms and enabled POS tags before insertion.
+ * A move checks its token's POS and dictionary-field availability before appending
+ * a RaceStep to the selected history. PostgreSQL derives completion and counters
+ * from those histories; see gamePlayerLink in schema.ts for the stored fields.
+ */
 import { db } from './db';
 import {
     playerTable,
@@ -27,7 +35,10 @@ const COLLIDE_FORBIDDEN_POS: ReadonlySet<WinkPosTag> = new Set([
 ]);
 
 /**
- * Convert an ordered tag collection into the JSONB set shape persisted on games.
+ * Build the JSON-storable enabled-key object used by game.availablePos.
+ *
+ * @param tags - Recognized contextual Wink tags to enable.
+ * @returns SetLike with each supplied tag mapped to true; unlisted tags are absent.
  */
 function posSet(tags: readonly WinkPosTag[]): SetLike<WinkPosTag> {
     const result: SetLike<WinkPosTag> = {};
@@ -43,7 +54,13 @@ const AVAILABLE_POS_BY_MODE: Record<GameMode, SetLike<WinkPosTag>> = {
 };
 
 /**
- * Reject start or target words whose parts of speech are disabled for the game.
+ * Reject endpoints whose contextual POS is disabled by this game's mode.
+ *
+ * @param mode - Mode name included in a rejected-endpoint message.
+ * @param availablePos - Enabled-key set chosen for that mode.
+ * @param startToken - First token parsed from the submitted start-word text.
+ * @param targetToken - First token parsed from the submitted target-word text.
+ * @throws Error identifying a start/target token with an unavailable POS.
  */
 function assertAvailableRootTokens(
     mode: GameMode,
@@ -118,6 +135,7 @@ export async function getGamePlayerLink(gameId: string, playerId: string) {
  * restricted part of speech.
  */
 export async function createGame(playerId: string, gameData: GameInsert) {
+    // At least one section is needed to display dictionary text and expose moves.
     const selectedFieldCount =
         Object.keys(gameData.sharedLexicalFields ?? {}).length +
         Object.keys(gameData.exclusiveSenseLexicalFields ?? {}).length +
@@ -126,17 +144,21 @@ export async function createGame(playerId: string, gameData: GameInsert) {
         throw new Error('At least one lexical field must be selected to create a game');
     }
 
+    // Derive allowed token tags from the mode before resolving either endpoint.
     const mode = gameData.mode ?? 'normal';
     const availablePos = AVAILABLE_POS_BY_MODE[mode];
     const startToken = tokenizeToRichText(gameData.startWord)[0];
     if (typeof startToken !== 'object') throw new Error('Could not tokenize start word');
 
+    // Resolve the second endpoint with the same tokenizer and first-token convention.
     const targetToken = tokenizeToRichText(gameData.targetWord)[0];
     if (typeof targetToken !== 'object') throw new Error('Could not tokenize target word');
 
+    // Choose displayed or base form once, so stored roots match later move rules.
     const insertStart = gameData.lemmatise ? startToken.l : startToken.w;
     const insertTarget = gameData.lemmatise ? targetToken.l : targetToken.w;
 
+    // Prevent a race whose two chosen root forms already match.
     if (insertStart === insertTarget) {
         throw new Error('Start and target words cannot be the same');
     }
@@ -150,6 +172,7 @@ export async function createGame(playerId: string, gameData: GameInsert) {
         getRecordForGame(gameData, insertTarget),
     ]);
 
+    // Persist the resolved endpoint forms and server-derived POS mask with the setup.
     const insert: GameInsert = {
         ...gameData,
         startWord: insertStart,
@@ -163,6 +186,7 @@ export async function createGame(playerId: string, gameData: GameInsert) {
         .values(insert)
         .returning();
 
+    // Initialize both histories for the creating player after the game row exists.
     await joinGame(playerId, game, true);
 
     return game;
@@ -179,6 +203,7 @@ export async function createGame(playerId: string, gameData: GameInsert) {
  * @param admin - Whether the player can administer the game.
  */
 export async function joinGame(playerId: string, game: Game, admin: boolean = false) {
+    // Use one join timestamp for both initial steps so lane durations share an origin.
     const time = Date.now();
 
     await db.insert(gamePlayerLink).values({
@@ -234,6 +259,7 @@ export async function addRaceStep(
     token: RichToken,
     side: 'start' | 'target' = 'start'
 ) {
+    // Read the persisted rules instead of accepting replacement settings from the click.
     const game = await db.query.gameTable.findFirst({
         where: {
             id: gameId,
@@ -243,6 +269,7 @@ export async function addRaceStep(
         throw new Error('Game not found');
     }
 
+    // Apply the same contextual POS restriction enforced by the word-button renderer.
     if (!game.availablePos[token.p]) {
         throw new Error(`POS "${token.p}" is unavailable in this game`);
     }
@@ -252,11 +279,13 @@ export async function addRaceStep(
     // Loading the record validates the clicked token before appending history.
     const record = await getRecordForGame(game, dictionaryWord);
 
+    // Timestamp the validated destination before appending it to its selected lane.
     const newStep: RaceStep = {
         word: dictionaryWord,
         timestamp: Date.now(),
     };
 
+    // Choose one JSON history column; the database derives completion and counters from it.
     const historyColumn = side === 'start' ? 'startLinks' : 'targetLinks';
 
     const [updatedPlayerGame] = await db
