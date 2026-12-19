@@ -1,5 +1,7 @@
 """Export the database dictionary graph to igraph-compatible parquet files."""
 
+from __future__ import annotations
+
 from pathlib import Path
 
 import igraph as ig

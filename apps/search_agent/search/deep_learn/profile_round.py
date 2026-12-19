@@ -1,10 +1,12 @@
 """Execute a resumable profile experiment round and freeze selection before final tests.
 
 Model fitting uses the existing subprocess queue. profile_plans defines its
-matched hypotheses; profile_evaluation produces prediction/search diagnostics.
+matched hypotheses. Profile_evaluation produces prediction/search diagnostics.
 Separate source-held-out and rule-held-out follow-ups assess other questions
 without changing the primary selection.
 """
+
+from __future__ import annotations
 
 import json
 import shutil
@@ -181,7 +183,7 @@ def run_round(settings: RoundSettings) -> None:
 
     # Confirm the two best search families and the best distance family, plus the control.
     neural_names = [trial.name for trial in screening.trials]
-    # Keep candidate ownership explicit; display names never need to be parsed.
+    # Keep candidate ownership explicit. Display names never need to be parsed.
     policy_owners = {
         directory.name + suffix: directory.name
         for directory in directories
@@ -311,7 +313,7 @@ def run_round(settings: RoundSettings) -> None:
         max(settings.route_budgets),
     )
 
-    # Assess other generalization questions independently; their scores cannot change selection.
+    # Assess other generalization questions independently. Their scores cannot change selection.
     followups = []
     for split in ("source", "configuration"):
         for family in dict.fromkeys(["language-baseline", chosen_family]):

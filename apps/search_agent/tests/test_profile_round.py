@@ -1,5 +1,7 @@
 """Protect label identities, graph bounds and auxiliary supervision in profile experiments."""
 
+from __future__ import annotations
+
 from pathlib import Path
 
 import igraph as ig

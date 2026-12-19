@@ -1,5 +1,7 @@
 """Build hypothesis-driven screening plans with shared data and training settings."""
 
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Literal
 
@@ -21,14 +23,14 @@ class PlanSettings(BaseSettings):
     """Choose shared settings for building one screening manifest.
 
     Attributes:
-        stage: "language" compares input removal, loss changes, and architectures;
+        stage: "language" compares input removal, loss changes, and architectures.
             "structure" compares architectures using prepared graph-feature files.
         dataset: Base tensor dataset path to record in every trial. The file must
             be available on the machine that later executes the manifest.
         output_dir: Suite directory receiving manifest.json and containing each
             named trial's output directory.
         structural_dir: Directory containing local_features.pt and all_features.pt.
-            Required for the structure stage; feature widths come from their schemas.
+            Required for the structure stage. Feature widths come from their schemas.
         epochs: Common maximum number of full training passes for every trial.
         seed: Common model/training random seed. This becomes TrainingSettings.seed.
         split_seed: Common seed for assigning evaluation groups and row shuffling.
@@ -55,8 +57,8 @@ def build_plan(settings: PlanSettings) -> ExperimentPlan:
 
     Returns:
         An `experiments.ExperimentPlan` with target-embedding grouping and automatic
-        test evaluation disabled. Ordinary validation MAE is the selection criterion;
-        equal-distance-group MAE and R² remain diagnostic metrics.
+        test evaluation disabled. Ordinary validation MAE is the selection criterion.
+        Equal-distance-group MAE and R² remain diagnostic metrics.
 
     The structure stage reads sidecar schemas to determine input widths. This
     function does not write a manifest, start training, or evaluate any examples.

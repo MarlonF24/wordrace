@@ -5,6 +5,8 @@ apps/nextjs_app/src/lib/db/data/schema.ts. These ORM fields describe that stored
 shape; the route-search HTTP API receives words and rules through SearchRequest
 rather than loading the player's game here.
 """
+
+from __future__ import annotations
 import datetime
 import enum
 import uuid

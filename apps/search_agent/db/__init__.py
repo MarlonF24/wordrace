@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from .dictionary import *
 from .public import *
 from .db import *

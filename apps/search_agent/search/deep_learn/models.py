@@ -1,17 +1,19 @@
 """Build experimental networks that estimate distance between two words.
 
 Every network receives the same base feature layout from `cost_model`, optionally
-followed by graph statistics. A feature is one numeric input; a hidden width is
+followed by graph statistics. A feature is one numeric input. A hidden width is
 the number of numbers the network uses internally to represent an example.
 
 The baseline is a multilayer perceptron (MLP): a sequence of fully connected
 layers. The residual network adds learned corrections to an internal vector.
 The pair networks first build three smaller vectors, called tokens: one for
 each endpoint and one for the game rules and pair/graph features. Attention lets
-these three tokens exchange information within one example; it never compares
+these three tokens exchange information within one example. It never compares
 examples in the batch. `export_model` saves weights and construction settings
 without requiring Lightning when the bundle is loaded for prediction.
 """
+
+from __future__ import annotations
 
 from pathlib import Path
 from typing import Annotated, Literal, Self
@@ -40,24 +42,26 @@ class ModelSettings(BaseModel, extra="forbid", frozen=True):
     source word, target word, and game/pair context separately.
 
     Attributes:
-        architecture: "baseline" uses `CostApproximation`; "residual" uses a smaller
-            network with additive updates; "pair_mlp" joins three projected tokens;
+        architecture: "baseline" uses `CostApproximation`. "residual" uses a smaller
+            network with additive updates. "pair_mlp" joins three projected tokens.
             "pair_attention" lets those same tokens exchange information first.
         drop_product: Exclude the elementwise embedding-product vector. Other
             language features, including the scalar dot product, remain available.
         drop_language: Exclude both word vectors and every pair-interaction feature.
             Game-rule masks and appended graph columns remain. Only the baseline
             and residual architectures support this option.
-        structural_width: Number of graph-feature columns appended after the base
-            layout. Zero means no graph features. Must equal the saved graph schema.
+        structural_width: Number of additional inputs describing the words' positions
+            in the graph, after the language vectors and game-rule flags. Must match
+            the number of names in the graph-feature file's schema list. Zero uses
+            only the base inputs defined in cost_model.COST_FEATURE_SLICES.
         width: Number of hidden values used by the residual and pair networks.
             The baseline chooses its own layer sizes from its selected input width.
         token_width: Number of values in each source, target, or context token.
-            Used by the two pair architectures; must be divisible by `heads`.
+            Used by the two pair architectures. Must be divisible by `heads`.
         blocks: Number of additive blocks in the residual network, or transformer
             layers in the attention network. Ignored by baseline and pair_mlp.
         heads: Number of parallel attention comparisons in each attention layer.
-            Each uses `token_width / heads` values; only pair_attention uses them.
+            Each uses `token_width / heads` values. Only pair_attention uses them.
         dropout: Fraction in [0, 1) of hidden values randomly set to zero during
             residual or attention training. Zero disables this regularization.
             Prediction keeps all values. Baseline and pair_mlp do not use this setting.
@@ -67,10 +71,15 @@ class ModelSettings(BaseModel, extra="forbid", frozen=True):
         shared_word_projection: Use the same input projection for source and target.
             False learns separate projections, allowing different representations
             for where a route begins and where it must end. Pair architectures only.
-        distance_categories: Optional number of distance categories. Categories
-            represent 0 through this number minus one; the last pools larger labels.
-            The distance estimate is their probability-weighted mean. Unsupported
-            by the serving baseline architecture, which always uses regression.
+        distance_categories: Optional number of groups for predicting route length.
+            With 17 groups, the model predicts separate probabilities for exactly
+            0, 1, ..., 15 moves and for 16 moves or more. Training assigns a route
+            of 20 moves to the last group. The cost estimate multiplies each group
+            index by its probability and adds those values. For example, equal
+            probabilities for 3 and 4 moves give an estimate of 3.5 moves.
+            The last group contributes 16, so this configuration cannot predict
+            a cost above 16 even when the true route is longer. None makes the
+            model predict a distance directly. The baseline uses that direct form.
 
     Example:
         `ModelSettings(architecture="residual", structural_width=78)` accepts the
@@ -126,7 +135,7 @@ class ResidualBlock(nn.Module):
         """Create an update that preserves the number of hidden values.
 
         Args:
-            width: Number of values in each input and output row; must match the network
+            width: Number of values in each input and output row. Must match the network
                 representation passed to `forward`.
             dropout: Fraction of intermediate values zeroed during training, in [0, 1).
         """
@@ -155,7 +164,7 @@ class ResidualBlock(nn.Module):
 class ExperimentModel(nn.Module):
     """Predict move count and reachability for ordered source/target pairs.
 
-    Callers always supply the full input row; the model removes columns itself.
+    Callers always supply the full input row. The model removes columns itself.
     Graph columns must follow `training.ExperimentIdentity.structural_schema`.
     Not every attribute below exists for every architecture.
 
@@ -180,7 +189,7 @@ class ExperimentModel(nn.Module):
         trunk: Layers producing the final hidden representation for non-baseline
             architectures. Pair networks flatten their three tokens before this step.
         distance_head: Linear output layer for the predicted number of moves.
-        reachability_head: Linear output layer for the reachability logit; see
+        reachability_head: Linear output layer for the reachability logit. See
             `cost_model.CostPrediction` for its meaning.
     """
 
@@ -195,7 +204,7 @@ class ExperimentModel(nn.Module):
         Args:
             settings: Complete architecture and feature-selection description. Graph
                 columns count toward the input width even when language columns are
-                removed; callers must retain the original input-column order.
+                removed. Callers must retain the original input-column order.
         """
         super().__init__()
         self.settings = settings
@@ -215,7 +224,7 @@ class ExperimentModel(nn.Module):
         ]
         self.register_buffer("columns", torch.tensor(columns), persistent=False)
         self.input_width = len(columns)
-        # Give the baseline its selected width; its layer sizes depend on that width.
+        # Give the baseline its selected width. Its layer sizes depend on that width.
         if settings.architecture == "baseline":
             self.baseline = CostApproximation(input_feature_count=self.input_width)
             return
@@ -302,7 +311,7 @@ class ExperimentModel(nn.Module):
         Args:
             features: Float tensor of shape (examples, COST_FEATURE_COUNT +
                 structural_width).
-                Base columns follow `COST_FEATURE_SLICES`; appended columns follow the
+                Base columns follow `COST_FEATURE_SLICES`. Appended columns follow the
                 graph schema stored with the experiment. No caller-side removal is
                 needed.
 
@@ -339,7 +348,7 @@ class ExperimentModel(nn.Module):
             state = self.trunk(tokens)
         else:
             state = self.trunk(features[:, self.columns])
-        # Category probabilities preserve uncertainty; ordinary models emit a scalar.
+        # Category probabilities preserve uncertainty. Ordinary models emit a scalar.
         distance = self.distance_head(state)
         logits = distance if self.settings.distance_categories else None
         cost = (
@@ -359,12 +368,12 @@ def export_model(model: ExperimentModel, path: Path) -> None:
     Args:
         model: Trained experimental network. Export does not move or modify its
             live parameters or change its training/evaluation mode.
-        path: Destination file, usually candidate_model.pt. The parent must exist;
-            an existing file is overwritten.
+        path: Destination file, usually candidate_model.pt. The parent must exist.
+            An existing file is overwritten.
 
     The bundle records its format version but not the dataset or graph schema.
     Keep the run's identity.json alongside it. Optimizer state is omitted, so this
-    bundle cannot resume training; use the complete Lightning checkpoint instead.
+    bundle cannot resume training. Use the complete Lightning checkpoint instead.
     """
     torch.save(
         {

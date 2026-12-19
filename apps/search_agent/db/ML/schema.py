@@ -4,6 +4,8 @@ An embedding is a fixed-width numeric representation of word meaning, not a
 trained route model. The active graph exporter writes a separate Parquet vertex
 index; database graph_id values must not be assumed to match that index.
 """
+
+from __future__ import annotations
 from sqlalchemy import (
     SMALLINT,
     TEXT,

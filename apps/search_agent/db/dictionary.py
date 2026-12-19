@@ -5,6 +5,8 @@ apps/nextjs_app/src/lib/db/dictionary/types.ts. Dictionary records provide text
 for rendering; all_links is a generated index of token strings found in that
 text. It does not certify that a token has its own dictionary record or vector.
 """
+
+from __future__ import annotations
 from typing import Optional
 import enum
 

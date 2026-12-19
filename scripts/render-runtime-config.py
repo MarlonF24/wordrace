@@ -7,6 +7,8 @@ Only service environment values are generated; deployment credentials and build
 settings remain separate from this application configuration.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os

@@ -1,11 +1,13 @@
 """Define how distance and reachability errors train a word-pair model.
 
-A reachable pair has a nonnegative distance label; -1 means unreachable. Only
+A reachable pair has a nonnegative distance label. -1 means unreachable. Only
 reachable pairs contribute to distance regression. All pairs contribute to the
 binary reachability loss. Training can give rare distances more weight, while
 `DistanceMacroMAE` separately measures how well each observed distance group
 is predicted. Distance weights must be fitted on training labels only.
 """
+
+from __future__ import annotations
 
 from typing import Annotated, Literal
 
@@ -16,16 +18,21 @@ from torchmetrics import Metric
 
 from search_agent.search.deep_learn.cost_model import CostPrediction
 
-# The last bin pools larger distances; exact costs remain regression targets.
+# Group distances of 16 or more when counting rare distances. The distance
+# regression still compares predictions with their original, uncapped labels.
 DISTANCE_BIN_MAX = 16
 
 
 class ObjectiveSettings(BaseModel, extra="forbid", frozen=True):
-    """Choose the two training errors and their relative importance.
+    """Choose which prediction mistakes contribute to training and how much they matter.
+
+    A loss is a numeric penalty that training tries to reduce. Distance prediction,
+    reachability prediction and comparisons between next moves contribute separate
+    penalties. Their weight settings multiply each penalty before adding them.
 
     Attributes:
         regression: "smooth_l1" uses a quadratic error near zero and linear growth
-            for errors of at least one move; "mse" squares every distance error and
+            for errors of at least one move. "mse" squares every distance error and
             therefore penalizes large mistakes more strongly.
         balance_distances: Give rare training-distance bins more weight. False gives
             each reachable training row equal weight.
@@ -35,16 +42,23 @@ class ObjectiveSettings(BaseModel, extra="forbid", frozen=True):
             it to distance loss. Zero leaves the classifier untrained, so its outputs
             should not be interpreted as learned reachability estimates.
         balance_reachability: Upweight reachable rows when they are the minority
-            within a batch. Uses max(unreachable_count / reachable_count, 1); it
+            within a batch. Uses max(unreachable_count / reachable_count, 1). It
             does not downweight reachable rows when they are the majority.
-        regression_weight: Multiplier of reachable-distance regression. Category
-            experiments can reduce this while retaining calibration in move units.
-        distance_classification_weight: Multiplier of cross entropy over predicted
-            distance categories; requires a model that produces distance_logits.
-        ranking_weight: Multiplier of the auxiliary legal-move comparison loss.
-            Zero disables partner predictions and the additional training inputs.
-        ranking_margin: Desired prediction gap in moves between comparisons whose
-            exact distances differ. Ties and unreachable comparisons are excluded.
+        regression_weight: Multiplier of the error between predicted and actual
+            move counts for reachable pairs. Lower values reduce this penalty
+            relative to the other training penalties.
+        distance_classification_weight: Multiplier of the penalty for assigning
+            low probability to the correct distance group. For example, a route of
+            four moves should receive high probability in group 4. Requires
+            CostPrediction.distance_logits and ModelSettings.distance_categories.
+        ranking_weight: Multiplier of the penalty for predicting the wrong order
+            between two legal next words from the same parent word. A next word
+            with a shorter true route should receive a smaller predicted distance.
+            Zero skips the extra predictions needed for these comparisons.
+        ranking_margin: Minimum desired difference between predicted distances
+            for two choices with unequal true distances. A value of 1 requires
+            the worse choice to have a predicted distance at least one move larger.
+            Equal true distances and unreachable choices contribute no ranking penalty.
     """
 
     regression: Literal["smooth_l1", "mse"] = "smooth_l1"
@@ -75,10 +89,10 @@ def distance_weights(labels: Tensor, settings: ObjectiveSettings) -> Tensor:
         uncapped weights are 1 and 2. Validation/test frequencies must not enter
         this calculation.
     """
-    # Count only actual distances; pool long routes without changing their labels.
+    # Count only actual distances. Pool long routes without changing their labels.
     reachable = labels[labels >= 0].long().clamp_max(DISTANCE_BIN_MAX)
     counts = torch.bincount(reachable, minlength=DISTANCE_BIN_MAX + 1).float()
-    # Equal row influence is the control; rare-distance emphasis is optional.
+    # Equal row influence is the control. Rare-distance emphasis is optional.
     if not settings.balance_distances:
         return torch.ones_like(counts)
     # Increase weights for rarer bins, limiting the influence of tiny groups.
@@ -117,15 +131,15 @@ class DistanceObjective(nn.Module):
 
         Args:
             prediction: Aligned distance estimates and raw reachability logits.
-            labels: Exact distance labels; -1 denotes an unreachable pair.
+            labels: Exact distance labels. -1 denotes an unreachable pair.
 
         Returns:
             Weighted mean regression error plus `settings.reachability_weight` times
-            binary cross entropy. Weights normalize the reachable regression term;
-            an all-unreachable batch contributes zero regression loss without dividing
+            binary cross entropy. Weights normalize the reachable regression term.
+            An all-unreachable batch contributes zero regression loss without dividing
             by zero. Classification still uses all rows.
         """
-        # Use the fixed bin weights only on reachable rows; -1 is not a distance target.
+        # Use the fixed bin weights only on reachable rows. -1 is not a distance target.
         reachable = labels >= 0
         weights = self.weights[labels.clamp(0, DISTANCE_BIN_MAX).long()] * reachable
         # Choose how distance errors grow before averaging them with those weights.
@@ -146,7 +160,7 @@ class DistanceObjective(nn.Module):
         classification = nn.functional.binary_cross_entropy_with_logits(
             prediction.reachable_logit, reachable.float(), pos_weight=positive_weight
         )
-        # Train the distribution only on reachable labels; the last category pools overflow.
+        # Train the distribution only on reachable labels. The last category pools overflow.
         categorical = prediction.cost.sum() * 0
         if self.settings.distance_classification_weight:
             if prediction.distance_logits is None:
@@ -172,12 +186,12 @@ def legal_move_ranking_loss(
 ) -> Tensor:
     """Penalize reversed ordering between two legal next words from one parent.
 
-    Both rows must share the parent, goal and game rules; generation records that
+    Both rows must share the parent, goal and game rules. Generation records that
     relationship. Only reachable comparisons with unequal distances contribute.
     A gap of at least margin moves has zero loss. Regression still calibrates
     costs across different goals and search-frontier branches.
     """
-    # Ties carry no preferred ordering; unreachable labels are not numeric distances.
+    # Ties carry no preferred ordering. Unreachable labels are not numeric distances.
     valid = (labels >= 0) & (partner_labels >= 0) & (labels != partner_labels)
     direction = (labels - partner_labels).sign()
     errors = nn.functional.relu(margin - direction * (cost - partner_cost))
@@ -187,8 +201,8 @@ def legal_move_ranking_loss(
 class DistanceMacroMAE(Metric):
     """Give each observed distance group equal influence on the reported MAE.
 
-    MAE is mean absolute error in moves. Ordinary MAE weights each example equally;
-    this metric instead averages the MAE of the nonempty distance bins. Bins are
+    MAE is mean absolute error in moves. Ordinary MAE weights each example equally.
+    This metric instead averages the MAE of the nonempty distance bins. Bins are
     0 through 15 and 16-or-more. Unreachable labels and empty bins are excluded.
 
     Attributes:
@@ -221,10 +235,10 @@ class DistanceMacroMAE(Metric):
         Args:
             predictions: Predicted distances, one per example, before rounding.
             labels: Aligned exact distances, with negative values excluded. Values of
-                16 or more share the final bin; their original values still determine
+                16 or more share the final bin. Their original values still determine
                 the prediction error.
         """
-        # Assign each reachable example to one bin; unreachable rows contribute zeros.
+        # Assign each reachable example to one bin. Unreachable rows contribute zeros.
         reachable = labels >= 0
         membership = (
             nn.functional.one_hot(

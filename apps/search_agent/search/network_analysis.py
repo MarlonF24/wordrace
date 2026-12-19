@@ -5,6 +5,8 @@ as one possible move and self-links are removed. Undirected projections are
 explicitly constructed for clustering and community experiments only.
 """
 
+from __future__ import annotations
+
 import random
 from pathlib import Path
 from typing import NamedTuple

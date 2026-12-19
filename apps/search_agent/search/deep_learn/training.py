@@ -6,11 +6,13 @@ label is the exact number of moves from the source word to the target, or -1
 when no route exists. See `cost_model.COST_FEATURE_SLICES` for the input columns.
 
 `DataSettings` determines which examples belong to training, validation, and
-test. Training updates the model weights; validation chooses the saved model;
-test is a separate final assessment. `run` coordinates these operations through
+test. Training updates the model weights. Validation chooses the saved model.
+Test is a separate final assessment. `run` coordinates these operations through
 Lightning. A full Lightning checkpoint can resume training, whereas the smaller
 bundle written by `models.export_model` is for prediction only.
 """
+
+from __future__ import annotations
 
 import json
 import math
@@ -71,35 +73,41 @@ type TensorBatch = tuple[Tensor, ...]
 class DataSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=False):
     """Choose the saved examples, their evaluation groups, and how batches are loaded.
 
-    Splitting by an endpoint keeps identical embeddings together, including vectors
-    shared by different words. Holding out targets still permits source words to
-    appear in training and evaluation. Group fractions need not equal row fractions.
+    A partition is one set of rows used for training, validation or final testing.
+    Endpoint groups use the word IDs in examples_path when available. Otherwise,
+    rows with identical endpoint vectors stay together, including vectors shared
+    by different words. Holding out targets reserves complete target groups for
+    evaluation. A source word can still occur in both training and evaluation.
+    Reserving 10% of groups can produce more or fewer than 10% of the rows because
+    groups can contain different numbers of examples.
 
     Attributes:
         path: Tensor dataset created by `MapCostDataset.save`. It contains the base
             language features and distance labels, without appended graph features.
         graph_revision: Name of the graph release used to produce the labels.
-            "unrecorded" means that this origin is unknown; it is not inferred.
+            "unrecorded" means that this origin is unknown. It is not inferred.
         embeddings_revision: Identifier for the encoder and settings that produced
             the word vectors. Use "unrecorded" if that information is unavailable.
         split_seed: Random seed for assigning groups to partitions and shuffling
             training rows. Keep this fixed when comparing different model seeds.
         structural_path: Optional file with additional graph features in the same
-            row order as `path`. Its dataset hash must match; None adds no columns.
+            row order as `path`. Its dataset hash must match. None adds no columns.
         examples_path: Optional profile_data.ExampleMetadata file with explicit
             endpoint IDs and legal-move comparisons. With this file, endpoint
             partitions use word IDs instead of inferring identities from vectors.
-        split_by: "target" holds out target embeddings; "source" holds out source
-            embeddings; "configuration" holds out whole combinations of rule flags
-            (on/off masks for base-form mode, dictionary fields, and POS tags);
-            "row" splits individual examples and can share both endpoints.
+        split_by: "target" keeps all examples for one target word together.
+            "source" does the same for source words. The group uses word IDs when
+            examples_path is supplied and exact vectors otherwise. "configuration"
+            keeps each combination of game rules together, such as definitions-only
+            with base-form links and all POS tags enabled. "row" assigns individual
+            examples, allowing both words and rule combinations in multiple sets.
         validation_fraction: Fraction of distinct groups reserved for choosing the
             best model. Must be between zero and one, excluding the endpoints.
         test_fraction: Fraction of distinct groups reserved for final evaluation.
             Together with `validation_fraction`, this must leave training groups.
         batch_size: Maximum number of examples loaded for one model call.
         workers: Number of additional DataLoader processes. Zero loads batches in
-            the training process; positive values keep those worker processes alive.
+            the training process. Positive values keep those worker processes alive.
 
     Example:
         With `split_by="target"`, all examples whose target vector represents
@@ -178,7 +186,7 @@ class GenerationSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=F
         reachable_share: Desired fraction of reachable pairs, or None to retain the
             naturally sampled balance. The reachable count is rounded down to an
             integer. Imposing a fraction changes the observed class probabilities.
-        source_sampling: "random" samples source words from the embedding pool;
+        source_sampling: "random" samples source words from the embedding pool.
             "neighbors" prefers cached words reached by a legal outgoing link and
             falls back to random pool entries when no eligible neighbor is found.
     """
@@ -204,14 +212,14 @@ class TrainingSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=Fal
     Attributes:
         epochs: Maximum number of complete passes through the training rows.
         learning_rate: Initial size of AdamW's weight updates, before cosine decay.
-        weight_decay: AdamW penalty that discourages large weights; zero disables it.
+        weight_decay: AdamW penalty that discourages large weights. Zero disables it.
         gradient_clip_val: Maximum gradient norm before an optimizer update. Zero
-            leaves gradients unclipped; clipping limits unusually large updates.
+            leaves gradients unclipped. Clipping limits unusually large updates.
         patience: Number of validation checks without improved MAE before stopping
             early. None permits all configured epochs.
-        accelerator: "cpu" or "gpu" selects the device family; "auto" lets Lightning
+        accelerator: "cpu" or "gpu" selects the device family. "auto" lets Lightning
             choose. The run uses one device.
-        precision: "32-true" uses float32; "16-mixed" and "bf16-mixed" use lower
+        precision: "32-true" uses float32. "16-mixed" and "bf16-mixed" use lower
             precision for suitable operations while retaining higher-precision state.
         seed: Seed for model initialization and training randomness. Partition
             assignment is controlled separately by `DataSettings.split_seed`.
@@ -239,14 +247,14 @@ class ExperimentSettings(BaseSettings):
     directory, not the directory containing this module.
 
     Attributes:
-        mode: "generate" writes examples; "train" fits or resumes a model;
-            "validate" evaluates a checkpoint on validation rows; "evaluate" uses
+        mode: "generate" writes examples. "train" fits or resumes a model.
+            "validate" evaluates a checkpoint on validation rows. "evaluate" uses
             test rows. The last two modes require `checkpoint`.
         data: Dataset location, partitioning rules, and batch-loading settings.
         generation: Sampling recipe used only in "generate" mode.
         training: Optimizer recipe, random seed, device, and precision settings.
-        model: Architecture and input-selection settings; see `models.ModelSettings`.
-        objective: Rules for combining distance and reachability errors; see
+        model: Architecture and input-selection settings. See `models.ModelSettings`.
+        objective: Rules for combining distance and reachability errors. See
             `objectives.ObjectiveSettings`.
         test_after_fit: Evaluate the best checkpoint on test rows after training.
             False returns validation results only. Screening plans require False.
@@ -303,8 +311,8 @@ def split_indices(
 
     Returns:
         Three one-dimensional CPU tensors of original row indices, ordered as
-        training, validation, and test. Each partition preserves original row order;
-        their union covers every input row once, with no group shared between them.
+        training, validation, and test. Each partition preserves original row order.
+        Their union covers every input row once, with no group shared between them.
 
     Raises:
         ValueError: Fewer than three groups exist, or the requested fractions leave
@@ -387,14 +395,14 @@ class CostDataModule(LightningDataModule):
 
     Graph columns are appended only after partitions are computed from the base
     features. `setup` checks the labels and optional graph-feature file before
-    creating loaders; no database connection is needed.
+    creating loaders. No database connection is needed.
 
     Attributes:
         settings: Dataset, partition, and loader options from `DataSettings`.
         seed: The value of `settings.split_seed`, shared by partitioning and loaders.
         shuffle_generator: PyTorch random generator used to reorder training rows.
             Its state is saved in full checkpoints so a resume continues that order.
-        dataset: TensorDataset containing base/graph features and labels after setup;
+        dataset: TensorDataset containing base/graph features and labels after setup.
             None before setup.
         structural_schema: Names of appended graph columns, in their stored order.
         partitions: Training, validation, and test subsets, or None before setup.
@@ -412,7 +420,7 @@ class CostDataModule(LightningDataModule):
             settings: Defines the input files, grouping seed, and loader behavior.
                 Tensors are read later by `setup`, not during construction.
             ranking: Include partner examples during training. Requires explicit
-                endpoint/comparison metadata; evaluation loaders remain ordinary pairs.
+                endpoint/comparison metadata. Evaluation loaders remain ordinary pairs.
         """
         super().__init__()
         self.settings, self.seed = settings, settings.split_seed
@@ -436,7 +444,7 @@ class CostDataModule(LightningDataModule):
 
         Args:
             stage: Lightning lifecycle stage. All stages share the same loaded tensors
-                and indices; this implementation does not select different input files.
+                and indices. This implementation does not select different input files.
 
         Raises:
             ValueError: Features/labels contain nonfinite values, a negative label is
@@ -616,18 +624,18 @@ class CostMetrics(nn.Module):
     Distance metrics use only labels >= 0. Classification includes all rows and
     predicts reachable when the logit is >= 0, equivalent to probability >= 0.5.
     Metrics are computed after all batches so short batches receive the correct
-    weight. Undefined regression values are NaN; `metrics_json` writes them as null.
+    weight. Undefined regression values are NaN. `metrics_json` writes them as null.
 
     Attributes:
         regression: Running absolute-error and squared-error statistics.
         r2: State for R², which compares squared error with a constant-mean predictor.
-        macro_mae: Equal-weight average of error across observed distance groups;
-            see `objectives.DistanceMacroMAE`.
+        macro_mae: Equal-weight average of error across observed distance groups.
+            See `objectives.DistanceMacroMAE`.
         bias: Running mean of predicted distance minus true distance.
         reachable_count: Number of reachable examples accumulated so far.
         classification: Counts used for precision, recall, and specificity.
-            Precision asks how many predicted reachable pairs are reachable; recall
-            asks how many reachable pairs are found; specificity concerns unreachable
+            Precision asks how many predicted reachable pairs are reachable. Recall
+            asks how many reachable pairs are found. Specificity concerns unreachable
             pairs correctly classified as unreachable.
     """
 
@@ -660,7 +668,7 @@ class CostMetrics(nn.Module):
             labels: Exact move counts, with -1 marking unreachable pairs. The row order
                 must match `prediction`.
         """
-        # Classification sees every example; the distance metric excludes unreachable
+        # Classification sees every example. The distance metric excludes unreachable
         # labels.
         reachable = labels >= 0
         self.macro_mae.update(prediction.cost, labels)
@@ -681,9 +689,9 @@ class CostMetrics(nn.Module):
         """Return named metrics over all accumulated rows.
 
         Regression reports MAE, R², and population standard deviation of distance
-        residuals. With no reachable rows these are NaN; R² is also NaN with only one.
+        residuals. With no reachable rows these are NaN. R² is also NaN with only one.
         Undefined classification precision/recall use the metrics' zero convention.
-        Calling this method does not clear totals; call `reset` before a new partition.
+        Calling this method does not clear totals. Call `reset` before a new partition.
         """
         # Compute final partition statistics rather than averaging per-batch scores.
         count = self.reachable_count.compute()
@@ -732,7 +740,7 @@ class CostTask(LightningModule):
         model: `models.ExperimentModel` producing distance and reachability outputs.
         loss: `objectives.DistanceObjective` combining the two training errors.
         validation_metrics: Accumulated statistics for choosing a checkpoint.
-        test_metrics: Separate statistics for final assessment; these do not select
+        test_metrics: Separate statistics for final assessment. These do not select
             the checkpoint.
     """
 
@@ -791,7 +799,7 @@ class CostTask(LightningModule):
 
         Args:
             batch: Feature matrix and aligned distance labels for training rows.
-            batch_idx: Zero-based batch number supplied by Lightning; unused here.
+            batch_idx: Zero-based batch number supplied by Lightning. Unused here.
 
         Returns:
             The combined scalar distance/reachability loss. Lightning performs the
@@ -837,7 +845,7 @@ class CostTask(LightningModule):
 
         Args:
             batch: Feature matrix and labels from the fixed validation partition.
-            batch_idx: Lightning's zero-based batch number; unused here.
+            batch_idx: Lightning's zero-based batch number. Unused here.
         """
         features, labels = batch
         self.validation_metrics.update(self(features), labels)
@@ -847,7 +855,7 @@ class CostTask(LightningModule):
 
         Args:
             batch: Feature matrix and labels from the fixed test partition.
-            batch_idx: Lightning's zero-based batch number; unused here.
+            batch_idx: Lightning's zero-based batch number. Unused here.
         """
         features, labels = batch
         self.test_metrics.update(self(features), labels)
@@ -956,7 +964,7 @@ def metrics_json(results: list[Mapping[str, float]]) -> str:
 
     Args:
         results: Lightning-style list of metric-name to float mappings. NaN and
-            infinity become null; finite values retain their numeric values.
+            infinity become null. Finite values retain their numeric values.
 
     Returns:
         Indented JSON string suitable for saving in validation/test report files.
@@ -979,8 +987,8 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
 
     Returns:
         An empty list for generation, otherwise Lightning's list of named metrics.
-        Training returns validation metrics unless `test_after_fit` is enabled;
-        explicit "validate"/"evaluate" modes return validation/test metrics.
+        Training returns validation metrics unless `test_after_fit` is enabled.
+        Explicit "validate"/"evaluate" modes return validation/test metrics.
 
     Side effects:
         Generation queries PostgreSQL and writes a dataset plus a JSON recipe.
@@ -994,7 +1002,7 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
             would reuse an output directory without a checkpoint.
         ValueError: Dataset, feature schema, split, or checkpoint checks fail.
     """
-    # Seed model/training randomness; dataset partition randomness has its own setting.
+    # Seed model/training randomness. Dataset partition randomness has its own setting.
     seed_everything(settings.training.seed, workers=True)
     # Category supervision and model outputs must describe the same training task.
     if bool(settings.model.distance_categories) != bool(

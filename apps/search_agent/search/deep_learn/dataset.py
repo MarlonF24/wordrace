@@ -2,7 +2,7 @@
 
 A feature row contains numeric model inputs for one example. Its label is the
 value the model should learn to predict. `GeneratedIterTensorDataset` produces
-batches indefinitely; `MapTensorDataset` retains a finite set that supports
+batches indefinitely. `MapTensorDataset` retains a finite set that supports
 indexing, summaries, and saving/loading. Distance-specific sampling and the -1
 unreachable label are defined in `cost_apprx.MapCostDataset`.
 
@@ -106,7 +106,7 @@ def sample_nonempty_mask(
     Returns:
         Dense binary mask with exactly ``size`` entries.
     """
-    # Sample independently first; the fallback prevents a graph with no enabled options.
+    # Sample independently first. The fallback prevents a graph with no enabled options.
     mask = (rng.random(size) < prob_yes).astype(np.float32)
     if not mask.any():
         mask[int(rng.integers(size))] = 1.0
@@ -126,7 +126,7 @@ def load_embedding_cache(
     Returns:
         Sampled words and their embeddings in matching order.
     """
-    # Load a reusable database sample; its ordering is controlled by PostgreSQL
+    # Load a reusable database sample. Its ordering is controlled by PostgreSQL
     # random().
     stmt = (
         select(Embeddings.word, Embeddings.embedding)
@@ -207,7 +207,9 @@ def sample_cost_search_settings(
         if bool(enabled)
     }
     available_pos = {
-        tag for tag, enabled in zip(WINK_POS_TAGS, pos_mask, strict=True) if bool(enabled)
+        tag
+        for tag, enabled in zip(WINK_POS_TAGS, pos_mask, strict=True)
+        if bool(enabled)
     }
     return CostSearchSettings(
         lemmatized=bool(rng.integers(lemmatized_choice_count)),
@@ -251,7 +253,7 @@ class GenerationThroughput(NamedTuple):
         instances: Total labeled examples returned by those timed calls.
         embedding_cache_size: Number of word/vector rows loaded into the reused pool.
         seconds: Wall-clock seconds spent generating the measured batches.
-        instances_per_second: instances / seconds; initial database and graph-loading
+        instances_per_second: instances / seconds. Initial database and graph-loading
             work is outside this timing window.
     """
 
@@ -273,7 +275,7 @@ def make_index_batch_sampler(
 
     Args:
         data_source: The exact dataset or Subset passed to the DataLoader. Indices
-            are local to this object; using the original dataset for a subset would
+            are local to this object. Using the original dataset for a subset would
             select the wrong rows.
         batch_size: Maximum number of row indices in each yielded group.
         shuffle: Use random order when True, sequential order otherwise.
@@ -299,7 +301,7 @@ class GeneratedIterTensorDataset[TF: FeatureBatch, TL: LabelBatch](
 
     Subclasses define the embedding-pool size required for one batch and implement
     `generate_batch`. Each iterator opens its own database session and graph caches.
-    It is not a finite row-indexed dataset; consumers must stop after enough batches.
+    It is not a finite row-indexed dataset. Consumers must stop after enough batches.
 
     Attributes:
         rng_seed: Optional seed for NumPy sampling. Worker IDs offset the base seed
@@ -536,7 +538,7 @@ class LabelDescription(NamedTuple):
         stats: Numeric summary of all labels, including any sentinel value.
         sentinel_label: Special marker being counted, or None if none is configured.
         sentinel_count: Number of labels equal to the marker, or None without one.
-        sentinel_ratio: Fraction of all labels equal to the marker; zero for an empty
+        sentinel_ratio: Fraction of all labels equal to the marker. Zero for an empty
             dataset, or None when no marker is configured.
         non_sentinel: Numeric summary excluding the special marker, or None when
             no marker is configured.
@@ -645,7 +647,7 @@ class MapTensorDataset[TF: FeatureBatch, TL: LabelBatch](Dataset[TensorSample]):
         KIND: Dataset-type identifier checked when reading a saved tensor file.
             Subclasses provide their own value when their feature contract differs.
         SENTINEL_LABEL: Optional special label value, such as -1 for unreachable.
-            Summary/plot methods use it by default; None treats all labels numerically.
+            Summary/plot methods use it by default. None treats all labels numerically.
         features: Float32 matrix (examples, feature_columns).
         labels: Float32 labels aligned to the first dimension of features.
 
@@ -703,7 +705,9 @@ class MapTensorDataset[TF: FeatureBatch, TL: LabelBatch](Dataset[TensorSample]):
         """Return a feature/label batch for batched tensor-compatible indices."""
         ...
 
-    def __getitem__(self, index: int | TensorIndexBatch) -> TensorSample | tuple[TF, TL]:
+    def __getitem__(
+        self, index: int | TensorIndexBatch
+    ) -> TensorSample | tuple[TF, TL]:
         """Return one sample for an integer index or one batch for batched indices."""
         features = self.features[index]
         labels = self.labels[index]
@@ -744,7 +748,9 @@ class MapTensorDataset[TF: FeatureBatch, TL: LabelBatch](Dataset[TensorSample]):
             sentinel/non-sentinel balance information.
         """
         # Choose the dataset's marker by default, then summarize all label values first.
-        label_sentinel = self.SENTINEL_LABEL if sentinel_label is None else sentinel_label
+        label_sentinel = (
+            self.SENTINEL_LABEL if sentinel_label is None else sentinel_label
+        )
         labels = self.labels.detach().cpu()
         stats = describe_numeric_tensor(labels)
         if label_sentinel is None:
@@ -810,21 +816,23 @@ class MapTensorDataset[TF: FeatureBatch, TL: LabelBatch](Dataset[TensorSample]):
         """Plot ordinary numeric labels separately from any special class marker.
 
         Args:
-            sentinel_label: Marker to separate from numeric targets; None uses the
+            sentinel_label: Marker to separate from numeric targets. None uses the
                 dataset's SENTINEL_LABEL. When no marker exists, show one histogram.
             bins: Number of histogram intervals for ordinary labels.
-            path: Optional image destination. An existing image may be overwritten;
-                the parent directory must exist.
+            path: Optional image destination. An existing image may be overwritten.
+                The parent directory must exist.
             show: Display the figure through matplotlib when True. False still returns
                 the figure and saves it when a path is supplied.
 
         Returns:
             Matplotlib Figure. With a marker, it contains a target histogram and a bar
-            chart comparing marker/non-marker counts; otherwise it has one histogram.
+            chart comparing marker/non-marker counts. Otherwise it has one histogram.
         """
         import matplotlib.pyplot as plt
 
-        label_sentinel = self.SENTINEL_LABEL if sentinel_label is None else sentinel_label
+        label_sentinel = (
+            self.SENTINEL_LABEL if sentinel_label is None else sentinel_label
+        )
         labels = self.labels.detach().cpu()
         histogram_figure_size = (10.0, 4.0)
         diagnostic_figure_size = (12.0, 4.0)
@@ -953,7 +961,7 @@ class MapTensorDataset[TF: FeatureBatch, TL: LabelBatch](Dataset[TensorSample]):
         Returns:
             A dataset with n_examples rows when the source supplies enough data. A
             finite
-            source that ends early produces fewer rows; an empty source cannot be
+            source that ends early produces fewer rows. An empty source cannot be
             joined.
             This method does not rebalance reachable/unreachable labels.
         """

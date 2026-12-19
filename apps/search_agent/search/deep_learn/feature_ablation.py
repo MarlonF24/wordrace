@@ -2,9 +2,11 @@
 
 Captum assigns one repeated attribution to every column in an ablated group.
 Keep one column per group, not the sum over its width. Zero ablation can create
-unrealistic masks or embeddings; this measures model sensitivity rather than
+unrealistic masks or embeddings. This measures model sensitivity rather than
 causal importance or the value of removing a feature and retraining.
 """
+
+from __future__ import annotations
 
 from collections.abc import Iterable
 
@@ -58,8 +60,8 @@ def feature_attributions(
         device: Device for model execution and Captum perturbations.
 
     The supplied model is moved to device and switched to evaluation mode.
-    Appended graph columns, when present, are ablated together as graph_features;
-    base-feature groups follow COST_FEATURE_SLICES.
+    Appended graph columns, when present, are ablated together as graph_features.
+    Base-feature groups follow COST_FEATURE_SLICES.
 
     Returns:
         One row per head/group, with row count, mean absolute attribution, and
@@ -72,7 +74,7 @@ def feature_attributions(
     ablator = FeatureAblation(PredictionHeads(model))
     attributes: dict[str, list[Tensor]] = {"cost": [], "reachability_logit": []}
 
-    # Append each batch once; unequal final batches retain their correct row weight.
+    # Append each batch once. Unequal final batches retain their correct row weight.
     for features, _ in batches:
         groups = dict(COST_FEATURE_SLICES)
         if features.shape[1] > COST_FEATURE_COUNT:

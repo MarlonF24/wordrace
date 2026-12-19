@@ -4,6 +4,8 @@ This diagnostic writes predictions and errors by distance, game settings, and
 graph-identity coverage. It never evaluates the test partition or selects a model.
 """
 
+from __future__ import annotations
+
 import hashlib
 import json
 from pathlib import Path
@@ -31,14 +33,14 @@ class EvaluationSettings(BaseSettings):
         candidate_dir: Completed run to compare with that baseline. It may include
             graph features, but must have identical saved validation indices.
         dataset: Local location of the original base tensor dataset. Its contents
-            must match both saved hashes; its path can differ from training paths.
+            must match both saved hashes. Its path can differ from training paths.
         structural_path: Candidate's exact graph-feature file, or None for a
             language-only candidate. Its content hash must match the candidate run.
         output_dir: Directory receiving validation predictions, grouped error CSVs,
             comparison.json, and the distance-prediction plot. Existing files of
             those names are overwritten.
         batch_size: Maximum number of validation examples predicted together.
-        device: CPU or CUDA device used for prediction; this does not change which
+        device: CPU or CUDA device used for prediction. This does not change which
             validation examples are evaluated.
     """
 
@@ -74,7 +76,7 @@ def predict_validation(
     Returns:
         NumPy matrix with one row per requested index: predicted distance in column
         zero and sigmoid reachability probability in column one. No model weights
-        or labels are updated; dropout is disabled by the bundle loader.
+        or labels are updated. Dropout is disabled by the bundle loader.
     """
     model = load_model(run_dir / "candidate_model.pt", torch.device(settings.device))
     predictions = []
@@ -101,7 +103,7 @@ def compare_validation(settings: EvaluationSettings) -> None:
     identity coverage. Classification probabilities are retained in the Parquet.
 
     The reported interval resamples complete held-out groups 2000 times with seed
-    42. It estimates the candidate-minus-baseline MAE difference; negative values
+    42. It estimates the candidate-minus-baseline MAE difference. Negative values
     favor the candidate. It remains exploratory because model selection uses these
     same validation rows. Neither test indices nor test predictions are evaluated.
 

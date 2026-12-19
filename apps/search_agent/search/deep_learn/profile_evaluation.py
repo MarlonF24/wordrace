@@ -5,6 +5,8 @@ only after the round has frozen its candidate list. Word IDs, source cohorts and
 held-out target groups remain attached to every saved prediction and query.
 """
 
+from __future__ import annotations
+
 import gc
 import json
 from collections.abc import Sequence
@@ -31,7 +33,7 @@ from search_agent.search.profiles import game_profiles
 
 
 def candidate_data(directory: Path) -> DataSettings:
-    """Read the common data contract from a neural or boosted-tree recipe."""
+    """Read which dataset, graph measurements and partitions a saved model used."""
     return DataSettings.model_validate(
         json.loads((directory / "config.json").read_text())["data"]
     )
@@ -50,7 +52,7 @@ def prediction_diagnostics(
 ) -> pl.DataFrame:
     """Save all predictions and errors by profile, cohort and distance for one partition.
 
-    Partition 1 is validation; partition 2 is final test. Callers must freeze test
+    Partition 1 is validation. Partition 2 is final test. Callers must freeze test
     candidates before requesting partition 2. Grouped target-bootstrap comparisons
     are written alongside the row-level evidence.
     """
@@ -364,7 +366,7 @@ def bootstrap_search_comparison(rows: pl.DataFrame, output: Path, budget: int) -
     """Estimate paired search-success differences by resampling complete target words.
 
     Intervals pool reachable query rows across profiles and cohorts. The selection
-    score instead gives equal weight to each profile/cohort; both aggregations are
+    score instead gives equal weight to each profile/cohort. Both aggregations are
     identified explicitly so their values are interpreted in the correct context.
     """
     # Match each candidate to BFS on the exact same reachable queries and budget.
@@ -453,7 +455,7 @@ def plot_results(
     )
     axes[0].legend(fontsize="small")
 
-    # Plot overall query latency; preserve equal-profile/cohort success weighting.
+    # Plot overall query latency. Preserve equal-profile/cohort success weighting.
     summary = (
         summarize_routes(routes)
         .filter(pl.col("budget") == budget)
@@ -483,7 +485,7 @@ def plot_results(
 
 
 def markdown_table(frame: pl.DataFrame) -> str:
-    """Render a small result table without adding a Markdown/table dependency."""
+    """Format the supplied column names and rows as a Markdown table."""
     values = [
         [f"{value:.4f}" if isinstance(value, float) else str(value) for value in row]
         for row in frame.iter_rows()

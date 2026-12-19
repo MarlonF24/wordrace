@@ -5,6 +5,8 @@ Revises:
 Create Date: 2026-05-16 12:29:04.350390
 
 """
+
+from __future__ import annotations
 from typing import Sequence, Union
 
 from alembic import op

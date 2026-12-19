@@ -15,6 +15,8 @@ feature preparation never reads labels or fits statistics to evaluation outcomes
 This known-graph setting is often called transductive learning.
 """
 
+from __future__ import annotations
+
 import hashlib
 import json
 import subprocess
@@ -50,7 +52,7 @@ class PreparationSettings(BaseSettings):
         dataset: Tensor file containing base feature rows and labels. Preparation
             reads the features to recover endpoints and the word/base-form setting.
         embeddings_dump: PostgreSQL archive containing ml.embeddings. `pg_restore`
-            streams its COPY text locally; a running database is not required.
+            streams its COPY text locally. A running database is not required.
         output_dir: Directory for reusable vertex/endpoint caches, input hashes,
             mapping coverage, and the two graph-feature sidecars. It must not be
             reused with different dataset, archive, or graph contents.
@@ -78,14 +80,14 @@ def export_embeddings(dump: Path, nodes: pl.DataFrame, destination: Path) -> np.
         dump: PostgreSQL custom-format archive containing COPY ml.embeddings with
             word, graph_id, and embedding columns. Requires pg_restore on PATH.
         nodes: Graph-node table containing word and contiguous zero-based node_id
-            columns. IDs determine matrix rows; the archived graph_id is not used.
-        destination: NumPy cache file. An existing file is memory-mapped read-only;
-            a new file is built under a temporary name and renamed after success.
+            columns. IDs determine matrix rows. The archived graph_id is not used.
+        destination: NumPy cache file. An existing file is memory-mapped read-only.
+            A new file is built under a temporary name and renamed after success.
 
     Returns:
         Float32 matrix of shape (graph_vertices, EMBEDDING_DIMENSION). Rows without
         an exact word-name match remain NaN. COPY-escaped word names are not decoded
-        here; names that differ from the graph vocabulary remain unmatched.
+        here. Names that differ from the graph vocabulary remain unmatched.
 
     Raises:
         ValueError: Archive schema or vector width/values are invalid.
@@ -96,7 +98,7 @@ def export_embeddings(dump: Path, nodes: pl.DataFrame, destination: Path) -> np.
     # Reuse an archive cache only after prepare has verified its source fingerprints.
     if destination.exists():
         return np.load(destination, mmap_mode="r")
-    # Align words with exported vertex IDs; archived graph_id is not authoritative here.
+    # Align words with exported vertex IDs. Archived graph_id is not authoritative here.
     mapping = dict(zip(nodes["word"].to_list(), nodes["node_id"].to_list()))
     partial = destination.with_suffix(".partial.npy")
     matrix = np.lib.format.open_memmap(
@@ -165,12 +167,12 @@ def match_endpoint_ids(
         A pair: an integer matrix of shape (examples, 2), then mapping counts.
         Columns are source and target IDs. -1 means no unique identity was recovered.
         Counts distinguish repeated endpoint occurrences from distinct vector types:
-        endpoint_occurrences counts both endpoints of every row;
-        matched_unique_occurrences counts those mapped to exactly one vertex;
-        unmatched_vector_types counts vectors absent from the archive; and
+        endpoint_occurrences counts both endpoints of every row.
+        Matched_unique_occurrences counts those mapped to exactly one vertex.
+        Unmatched_vector_types counts vectors absent from the archive. And
         ambiguous_vector_types counts vectors shared by multiple archived words.
 
-    A SHA-256 digest locates candidates; exact bytes confirm the match. Two words
+    A SHA-256 digest locates candidates. Exact bytes confirm the match. Two words
     with identical vectors remain ambiguous even when every archived row is present.
     """
     # Index distinct endpoint vectors while remembering every row's two references.
@@ -186,7 +188,7 @@ def match_endpoint_ids(
             hashes[row, side] = digest
             representatives.setdefault(digest, (row, side))
     print("Unique endpoint vectors:", len(representatives), flush=True)
-    # Collect every matching word ID; several words can share exactly the same vector.
+    # Collect every matching word ID. Several words can share exactly the same vector.
     matches: dict[bytes, list[int]] = {}
     for node_id, vector in enumerate(embeddings):
         if not np.isfinite(vector[0]):
@@ -236,7 +238,7 @@ def pair_structural_features(
         names, landmark column names, and the chosen landmark vertex IDs. All rows
         retain `node_pairs` order, and both feature matrices use float32.
 
-        Degrees count incoming/outgoing moves; component size counts mutually
+        Degrees count incoming/outgoing moves. Component size counts mutually
         reachable vertices. The 13 local columns contain, for source then target:
         log(1 + incoming degree), log(1 + outgoing degree), log(1 + component size),
         no outgoing moves, no incoming moves, and missing identity. The last column
@@ -250,7 +252,7 @@ def pair_structural_features(
     The lower bound uses the maximum nonnegative finite difference d(L,t)-d(L,s)
     or d(s,L)-d(t,L), computed before logarithms. For example, if a landmark reaches
     s in 2 moves and t in 5, s needs at least 3 moves to reach t. Numeric component
-    IDs are compared only for equality; their numerical difference has no meaning.
+    IDs are compared only for equality. Their numerical difference has no meaning.
     """
     # Build once for this preparation batch, using the established random landmarks.
     index = GraphFeatureIndex.build(graph, landmark_count, seed, "random")
@@ -274,7 +276,7 @@ def prepare(settings: PreparationSettings) -> None:
     Side effects:
         Reads the embeddings archive and both raw/lemma graph modes. Writes input
         hashes, reusable NumPy caches, endpoint mapping counts, and two tensor files:
-        local_features.pt holds local connectivity columns; all_features.pt adds
+        local_features.pt holds local connectivity columns. All_features.pt adds
         landmark columns. Both include features, schema, dataset_sha256, graph/archive
         fingerprints, mapping coverage, scope, and landmark IDs for both modes.
 
@@ -313,7 +315,7 @@ def prepare(settings: PreparationSettings) -> None:
         np.save(ids_path, node_pairs)
         (settings.output_dir / "mapping.json").write_text(json.dumps(report, indent=2))
     print("Mapping:", report, flush=True)
-    # Entirely absent vectors indicate incompatible inputs; shared vectors stay flagged
+    # Entirely absent vectors indicate incompatible inputs. Shared vectors stay flagged
     # missing.
     if report["unmatched_vector_types"]:
         raise ValueError(

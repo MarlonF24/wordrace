@@ -1,5 +1,7 @@
 """Define reproducible budgets and matched hypotheses for the profile experiment round."""
 
+from __future__ import annotations
+
 import json
 from pathlib import Path
 from typing import Literal
@@ -36,7 +38,7 @@ class RoundSettings(BaseSettings):
             distance-stratified sources and actual legal-next-move sources.
         test_cases_per_cohort: Corresponding final-test query count. Case identities
             come only from the fixed held-out partition.
-        accelerator: CPU for small end-to-end checks; GPU for server training.
+        accelerator: CPU for small end-to-end checks. GPU for server training.
         tree_iterations: Maximum boosting rounds for each tree control.
         route_budgets: Equal maximum neighbour inspections used by bounded candidates.
         query_seconds: Soft per-query wall-time limit, checked between expansions.
@@ -67,7 +69,12 @@ def freeze_json(path: Path, value: str) -> None:
 
 
 def screening_plan(settings: RoundSettings) -> ExperimentPlan:
-    """Build matched controls that isolate geometry, token construction and supervision."""
+    """Create training recipes that compare graph inputs, model architecture and training losses.
+
+    Recipes share the same examples and evaluation partitions. Each hypothesis
+    states which inputs, architecture or loss settings differ from the controls.
+    The returned plan can be saved and executed by experiments.execute.
+    """
     root, data = settings.root, settings.root / "data"
     inputs = json.loads((data / "inputs.json").read_text())
     shared = DataSettings(

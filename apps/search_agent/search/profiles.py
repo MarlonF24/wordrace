@@ -5,6 +5,8 @@ profiles describe graph edges; start/target validation remains the web service's
 responsibility. Both modes can use user-selected lexical fields.
 """
 
+from __future__ import annotations
+
 from search_agent.db import SelectableLexicalKey, WinkPosTag
 from search_agent.search.contracts import EdgeConstraints
 

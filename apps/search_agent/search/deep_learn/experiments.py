@@ -5,6 +5,8 @@ one inference artifact. Failed trials are recorded without hiding the failure
 or discarding successful trials. Test evaluation is an explicit separate action.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import subprocess
@@ -29,7 +31,7 @@ class Trial(BaseModel, extra="forbid", frozen=True):
 
     Attributes:
         name: Unique identifier used to choose the trial and name its log file.
-            Use lowercase letters, digits, underscores, and hyphens; start with a
+            Use lowercase letters, digits, underscores, and hyphens. Start with a
             letter or digit. The trial's output path is supplied in `settings`.
         hypothesis: Plain-language explanation of what this run is intended to test.
         settings: Complete `training.ExperimentSettings` for fitting the model.
@@ -90,12 +92,12 @@ class SuiteSettings(BaseSettings):
     Attributes:
         manifest: JSON file containing an `ExperimentPlan`, including every trial's
             fully specified settings and paths valid on the execution machine.
-        action: "run" executes unfinished trials sequentially; "train-one" fits or
-            resumes one named trial; "summarize" rebuilds validation tables;
+        action: "run" executes unfinished trials sequentially. "train-one" fits or
+            resumes one named trial. "summarize" rebuilds validation tables.
             "test-selected" explicitly evaluates one named trial's best checkpoint.
         name: Trial identifier required for train-one and test-selected. It does not
-            affect run or summarize. Test selection is an explicit caller decision;
-            the command does not automatically select a winner.
+            affect run or summarize. Test selection is an explicit caller decision.
+            The command does not automatically select a winner.
     """
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
@@ -204,7 +206,7 @@ def execute(settings: SuiteSettings) -> None:
 
     # Separate logs and status files let completed trials survive queue interruptions.
     plan.output_dir.mkdir(parents=True, exist_ok=True)
-    # Reject recipe edits after execution has begun; comparisons need fixed inputs.
+    # Reject recipe edits after execution has begun. Comparisons need fixed inputs.
     recorded_manifest = plan.output_dir / "executed_manifest.json"
     if recorded_manifest.exists():
         if ExperimentPlan.model_validate_json(recorded_manifest.read_text()) != plan:

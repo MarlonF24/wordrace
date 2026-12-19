@@ -3,8 +3,10 @@
 Trees receive cosine similarity, Euclidean distance and dot product, but not the
 384 values of each word vector or their elementwise interactions. This is a
 deliberate tabular baseline, not an input-matched neural architecture comparison.
-Only training rows fit trees; explicit grouped validation rows control stopping.
+Only training rows fit trees. Explicit grouped validation rows control stopping.
 """
+
+from __future__ import annotations
 
 import json
 from dataclasses import dataclass
@@ -38,9 +40,13 @@ class TreeSettings(BaseSettings):
     """Define one tree control using the same files and partitions as neural trials.
 
     Attributes:
-        data: Dataset, exact-profile structural sidecar and explicit endpoint IDs.
+        data: Locations of the labeled examples, the separate file of graph
+            measurements for those examples, and the source/target word IDs.
+            See training.DataSettings for how these files are checked and split.
         output_dir: Fresh directory for fitted estimators, recipe and validation metrics.
-        leaves: Maximum terminal regions per tree; controls the interaction complexity.
+        leaves: Maximum number of leaves in each tree. A leaf gives the prediction
+            for examples that follow one sequence of decisions through the tree.
+            More leaves allow the tree to distinguish more combinations of inputs.
         iterations: Maximum boosting rounds, with validation-based early stopping.
         seed: Random seed supplied to both estimators.
     """
@@ -59,7 +65,7 @@ class TreeBundle:
 
     Attributes:
         distance: Regressor trained on reachable rows, in directed move units.
-        reachability: Classifier trained on all training rows; it never prunes search.
+        reachability: Classifier trained on all training rows. It never prunes search.
         columns: Original base/structure column indices accepted by predict.
         structural_width: Number of additional graph columns expected after base inputs.
     """

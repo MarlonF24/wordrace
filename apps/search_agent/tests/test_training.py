@@ -1,5 +1,7 @@
 """Regression tests for data partitioning, complete-set metrics, and artifacts."""
 
+from __future__ import annotations
+
 from pathlib import Path
 
 import numpy as np

@@ -1,5 +1,7 @@
 """Generated and persisted datasets for cost-approximation training."""
 
+from __future__ import annotations
+
 import math
 from itertools import chain
 from pathlib import Path
@@ -43,7 +45,7 @@ class IterCostDataset(GeneratedIterTensorDataset[CostFeatureBatch, CostLabelBatc
     Attributes:
         source_batch_size: Number of source endpoints per generated distance matrix.
         target_batch_size: Number of targets compared with each source endpoint.
-        source_sampling: "random" samples endpoints directly; "neighbors" replaces
+        source_sampling: "random" samples endpoints directly. "neighbors" replaces
             source anchors with eligible cached outgoing neighbors where possible.
 
     Inherited sampling/cache settings are defined on GeneratedIterTensorDataset.
@@ -141,7 +143,7 @@ class IterCostDataset(GeneratedIterTensorDataset[CostFeatureBatch, CostLabelBatc
 
         Returns:
             EmbeddingBatch with sources and targets. Random sampling uses disjoint pool
-            rows; neighbor replacement can produce repeated or overlapping words.
+            rows. Neighbor replacement can produce repeated or overlapping words.
         """
         # Keep strategy selection separate from how exact pair distances are labeled.
         if self.source_sampling == "neighbors":
@@ -165,7 +167,9 @@ class IterCostDataset(GeneratedIterTensorDataset[CostFeatureBatch, CostLabelBatc
         sample_count = self.source_batch_size + self.target_batch_size
         # Sampling without replacement prevents a row from being both source
         # and target inside the same distance matrix.
-        indices = rng.choice(len(embedding_cache.words), size=sample_count, replace=False)
+        indices = rng.choice(
+            len(embedding_cache.words), size=sample_count, replace=False
+        )
         words = tuple(embedding_cache.words[index] for index in indices)
         embeddings = embedding_cache.embeddings[indices]
         return self.EmbeddingBatch(
@@ -194,13 +198,15 @@ class IterCostDataset(GeneratedIterTensorDataset[CostFeatureBatch, CostLabelBatc
         Returns:
             EmbeddingBatch of final sources and targets. Each random anchor is replaced
             by one of its cached legal neighbors if available, otherwise retained. Only
-            final-source-to-target distances become labels; the anchor adds no move to
+            final-source-to-target distances become labels. The anchor adds no move to
             that distance. Replacements can repeat words or overlap target words.
         """
         # Choose random anchors and targets before replacing anchors with legal
         # neighbors.
         sample_count = self.source_batch_size + self.target_batch_size
-        indices = rng.choice(len(embedding_cache.words), size=sample_count, replace=False)
+        indices = rng.choice(
+            len(embedding_cache.words), size=sample_count, replace=False
+        )
         fallback_start_words = tuple(
             embedding_cache.words[index] for index in indices[: self.source_batch_size]
         )
@@ -341,7 +347,7 @@ class MapCostDataset(MapTensorDataset[CostFeatureBatch, CostLabelBatch]):
     """Store word-pair feature rows and exact directed move-count labels.
 
     The feature order is defined by `cost_model.COST_FEATURE_SLICES`. A label >= 0
-    is an exact distance; SENTINEL_LABEL (-1) means no allowed route exists. Tensor
+    is an exact distance. SENTINEL_LABEL (-1) means no allowed route exists. Tensor
     files do not retain endpoint word IDs, so embedding collisions cannot later be
     resolved without additional source information.
 
@@ -361,7 +367,7 @@ class MapCostDataset(MapTensorDataset[CostFeatureBatch, CostLabelBatch]):
 
         Args:
             feature_count: Stored or constructed column count. It must equal
-                cost_model.COST_FEATURE_COUNT; graph columns are attached separately by
+                cost_model.COST_FEATURE_COUNT. Graph columns are attached separately by
                 CostDataModule rather than saved into this base dataset format.
         """
         assert feature_count == COST_FEATURE_COUNT, (
@@ -422,7 +428,7 @@ class MapCostDataset(MapTensorDataset[CostFeatureBatch, CostLabelBatch]):
             iterable_dataset: produces batches of features and labels to sample from.
             n_examples: total number of rows to collect, including both classes.
             reachable_share: Fraction of reachable rows, in [0, 1]. Their count is
-                floor(n_examples * reachable_share); the other rows are unreachable.
+                floor(n_examples * reachable_share). The other rows are unreachable.
             path: Optional path used to save the collected dataset.
             rng_seed: Optional seed for the final row shuffle.
             description: Progress-bar label.
@@ -436,7 +442,7 @@ class MapCostDataset(MapTensorDataset[CostFeatureBatch, CostLabelBatch]):
             f"reachable_share must be in [0, 1], got {reachable_share}."
         )
 
-        # Round the reachable quota down; the remaining rows belong to the unreachable
+        # Round the reachable quota down. The remaining rows belong to the unreachable
         # class.
         reachable_target_count = math.floor(n_examples * reachable_share)
         unreachable_target_count = n_examples - reachable_target_count
@@ -535,21 +541,21 @@ class MapCostDataset(MapTensorDataset[CostFeatureBatch, CostLabelBatch]):
             target_batch_size: Number of targets compared with every source in that
                 matrix. Their product is the generated batch's example count.
             batches_in_embedding_cache: Multiplier of the sources-plus-targets count
-                used to size the cached embedding pool; larger pools use more RAM.
+                used to size the cached embedding pool. Larger pools use more RAM.
             lexical_field_prob_yes: Per-field enabling probability before ensuring at
                 least one dictionary field remains selected.
             pos_prob_yes: Corresponding probability for each Wink POS tag.
             reachable_share: Desired fraction of reachable rows. The reachable count is
-                floor(n_examples * reachable_share); None preserves the sampled balance.
-            source_sampling: Random source-pool sampling or legal-neighbor replacement;
-                see IterCostDataset.sample_embeddings for the two strategies.
+                floor(n_examples * reachable_share). None preserves the sampled balance.
+            source_sampling: Random source-pool sampling or legal-neighbor replacement.
+                See IterCostDataset.sample_embeddings for the two strategies.
 
         Returns:
             A finite MapCostDataset. Generation opens PostgreSQL and loads graph
             snapshots.
             With a class quota, sampling continues until both requested counts are
-            filled;
-            it can take a long time if a requested class is rare or absent.
+            filled.
+            It can take a long time if a requested class is rare or absent.
         """
         iterable_dataset = IterCostDataset(
             rng_seed=rng_seed,
@@ -561,7 +567,7 @@ class MapCostDataset(MapTensorDataset[CostFeatureBatch, CostLabelBatch]):
             pos_prob_yes=pos_prob_yes,
             source_sampling=source_sampling,
         )
-        # Use class quotas only when explicitly requested; otherwise retain natural
+        # Use class quotas only when explicitly requested. Otherwise retain natural
         # sampling balance.
         if reachable_share is not None:
             return cls.generate_from_iterable_with_reachable_share(

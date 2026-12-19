@@ -1,5 +1,7 @@
 """Check generic runtime rendering and deployment-file selection without a server."""
 
+from __future__ import annotations
+
 import importlib.util
 import json
 import os

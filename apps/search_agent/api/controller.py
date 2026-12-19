@@ -1,5 +1,7 @@
 """FastAPI boundary for regular and collide word-graph search."""
 
+from __future__ import annotations
+
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException

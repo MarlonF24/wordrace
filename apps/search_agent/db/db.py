@@ -4,6 +4,8 @@ Asynchronous sessions serve HTTP/database search. Synchronous sessions support
 example generation and bulk embedding reads. Connection callbacks register the
 pgvector conversions needed to exchange numeric vectors with PostgreSQL.
 """
+
+from __future__ import annotations
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker

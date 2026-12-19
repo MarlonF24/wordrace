@@ -3,9 +3,11 @@
 These measurements include pair-feature lookup and CPU model scoring, but exclude
 HTTP, database access and graph loading. The compiled igraph reference is timed
 separately without an expansion limit. Learned reachability never prunes a route.
-The named collide profiles here restrict legal POS tags; the evaluated objective
+The named collide profiles here restrict legal POS tags. The evaluated objective
 is directed start-to-target search, not the two-outgoing-lane meeting objective.
 """
+
+from __future__ import annotations
 
 import heapq
 import itertools
@@ -62,7 +64,7 @@ class RouteOutcome:
     Attributes:
         status: Success, a proven exhausted frontier, expansion-limit exhaustion,
             or a soft deadline checked between node expansions.
-        path: Exported vertex IDs including both endpoints; empty on failure.
+        path: Exported vertex IDs including both endpoints. Empty on failure.
         expansions: Number of popped vertices whose outgoing links were inspected,
             including repeat inspections after a better path reopens a vertex.
         scored: Number of candidate states passed to the heuristic.
@@ -93,7 +95,7 @@ def bounded_search(
         source: Initial vertex ID.
         target: Destination vertex ID.
         heuristic: Batched remaining-distance estimates. Zero produces breadth-first
-            traversal through the same heap-based engine; ALT yields admissible A*.
+            traversal through the same heap-based engine. ALT yields admissible A*.
         expansion_budget: Maximum outgoing-neighbour inspections, excluding the goal.
         seconds_budget: Positive soft deadline in seconds, checked between expansions.
         weight: Multiplier of the heuristic in g + weight*h. Learned estimates and
@@ -127,7 +129,7 @@ def bounded_search(
     expansions, scored = 0, 1
     status: Literal["exhausted", "expansion_limit", "time_limit"] = "exhausted"
 
-    # Discard stale paths; a genuinely better path can reopen a previously expanded word.
+    # Discard stale paths. A genuinely better path can reopen a previously expanded word.
     while queue:
         _, _, distance, node = heapq.heappop(queue)
         if distance != distances[node]:
@@ -197,7 +199,7 @@ class ModelHeuristic:
         constraints: Rules encoded by these masks and the supplied graph index.
         batch_size: Maximum candidate rows scored in one forward pass.
         reachability_penalty: Additional move units multiplied by the predicted
-            probability of unreachability. Zero uses distance alone; this is a
+            probability of unreachability. Zero uses distance alone. This is a
             soft priority penalty and never removes a legal candidate.
     """
 
@@ -232,7 +234,7 @@ class ModelHeuristic:
 
     @torch.inference_mode()
     def __call__(self, sources: np.ndarray, target: int) -> np.ndarray:
-        """Score finite-vector candidates; use ALT for words without stored vectors.
+        """Score finite-vector candidates. Use ALT for words without stored vectors.
 
         Source/target identity comes directly from vertex IDs. A missing vector never
         removes a legal move, and a learned negative reachability score never prunes it.
@@ -297,7 +299,7 @@ def benchmark_routes(
 
     Cases contain source ID, target ID, exact distance (-1 for unreachable), and
     source-cohort code from ExampleMetadata.kinds. All candidates share the heap
-    search engine; igraph's unrestricted compiled search is a separate reference.
+    search engine. Igraph's unrestricted compiled search is a separate reference.
     Completed query rows are saved after each case so failures preserve evidence.
     """
     rows = []

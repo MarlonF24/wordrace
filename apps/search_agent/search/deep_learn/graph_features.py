@@ -1,9 +1,11 @@
 """Precompute directed graph measurements and gather features for arbitrary pairs.
 
-One index belongs to one exact set of game rules. Building it traverses the graph;
-looking up another word pair only reads arrays. The same lookup serves dataset
+Each GraphFeatureIndex stores measurements for one set of game rules. Building
+it traverses the graph. Later word-pair lookups read the saved arrays. The same lookup serves dataset
 generation and offline route search, so inference never recomputes components.
 """
+
+from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,7 +29,7 @@ LANDMARK_PAIR_WIDTH = 8
 
 
 def landmarks_from_width(width: int) -> int:
-    """Recover the landmark count from the canonical pair-feature width.
+    """Calculate how many landmarks are represented by a graph-feature row.
 
     Local-only features contain LOCAL_PAIR_WIDTH columns. Complete features add
     eight columns per landmark and one final lower-bound column. Other widths
@@ -42,12 +44,12 @@ def landmarks_from_width(width: int) -> int:
 
 
 def endpoint_feature_columns(width: int) -> tuple[list[int], list[int]]:
-    """Locate each endpoint's own local/landmark columns within a pair-feature row.
+    """Locate the graph columns describing the source word and the target word.
 
     Shared same-component and lower-bound columns remain in pair context. Returned
     indices start at the first graph column, before any language-column offset.
     """
-    # Keep token ownership aligned with the canonical pair-feature serialization.
+    # Assign each word its own measurements in the order written by GraphFeatureIndex.pairs.
     per_endpoint = len(LOCAL_FEATURE_NAMES)
     landmark_values = landmarks_from_width(width) * (LANDMARK_PAIR_WIDTH // 2)
     source = [
@@ -65,11 +67,18 @@ def endpoint_feature_columns(width: int) -> tuple[list[int], list[int]]:
 
 @dataclass
 class GraphFeatureIndex:
-    """Store measurements indexed by the exported dictionary vertex ID.
+    """Store graph measurements for each word, using its exported vertex ID.
+
+    A landmark is a fixed reference word. Distances from and to these reference
+    words help estimate how many directed moves separate another pair of words.
+    A strongly connected component is a set of words where every word can reach
+    every other word by following outgoing links.
 
     Attributes:
-        local: Float32 matrix with log(1 + in-degree), log(1 + out-degree),
-            log(1 + strong-component size), no successors, and no predecessors.
+        local: Float32 matrix with one row per word. Its five columns contain
+            log(1 + incoming link count), log(1 + outgoing link count),
+            log(1 + number of words in its strongly connected component),
+            whether it has no outgoing links, and whether it has no incoming links.
         components: Strong-component identifier for each vertex. Only equality
             between these identifiers has meaning.
         forward: Matrix (vertices, landmarks) of directed distances from each
@@ -77,8 +86,11 @@ class GraphFeatureIndex:
         reverse: Matching distances from each vertex to each landmark.
         landmarks: Vertex IDs of the reference words, in matrix-column order.
 
-    Pair features contain six local values per endpoint, a same-component flag,
-    four values per landmark per endpoint, and the log-transformed ALT bound.
+    Each pair receives six local values for its source word and six for its
+    target word. Another value indicates whether the two words belong to the same
+    strongly connected component. Each landmark adds four values for each word.
+    The final value is log(1 + a proven minimum number of remaining moves), using
+    the distance differences described in lower_bound.
     The sixth local value marks an unknown endpoint, represented by ID -1.
     """
 
@@ -100,7 +112,7 @@ class GraphFeatureIndex:
 
         Args:
             graph: Simple directed graph with stable exported vertex IDs.
-            count: Number of reference vertices; must fit in the largest component.
+            count: Number of reference vertices. Must fit in the largest component.
             seed: Random seed for the first landmark and random selection.
             selection: "random" samples without replacement. "spread" repeatedly
                 chooses the vertex furthest from its nearest chosen landmark,
@@ -129,7 +141,7 @@ class GraphFeatureIndex:
             )
         ).astype(np.float32)
 
-        # Keep each computed distance column; spread selection needs no extra BFS calls.
+        # Keep each computed distance column. Spread selection needs no extra BFS calls.
         rng = np.random.default_rng(seed)
         random_order = rng.choice(core, size=count, replace=False)
         nearest = np.full(len(core), np.inf)
@@ -166,7 +178,7 @@ class GraphFeatureIndex:
         """Name columns for all landmarks or a prefix, in the order returned by pairs.
 
         Args:
-            count: Number of leading landmarks to describe; None uses every saved
+            count: Number of leading landmarks to describe. None uses every saved
                 landmark. The count must be between one and the saved count.
         """
         # Generate the requested format directly, preserving endpoint and direction order.
@@ -225,8 +237,8 @@ class GraphFeatureIndex:
         """Gather float32 features for ordered (source, target) vertex IDs.
 
         Args:
-            node_pairs: Integer matrix (examples, 2). ID -1 marks an unknown word;
-                other IDs must exist in the indexed graph.
+            node_pairs: Integer matrix (examples, 2). ID -1 marks an unknown word.
+                Other IDs must exist in the indexed graph.
             count: Use the first this many landmarks, or all landmarks when None.
                 Prefixes allow controlled eight-versus-32-landmark comparisons.
 
@@ -287,7 +299,7 @@ class GraphFeatureIndex:
         )
 
     def save(self, path: Path) -> None:
-        """Save topology-derived arrays; keep graph fingerprints in the dataset manifest."""
+        """Save topology-derived arrays. Keep graph fingerprints in the dataset manifest."""
         np.savez(
             path,
             local=self.local,

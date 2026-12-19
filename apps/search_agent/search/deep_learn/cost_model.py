@@ -5,7 +5,7 @@ relationships, and game-rule flags. The column order is defined once by
 COST_FEATURE_WIDTHS/COST_FEATURE_SLICES and is reused by generation, prediction,
 partitioning, and ablation. Changing that order changes what saved weights mean.
 
-The difference vector is target minus source; product is elementwise
+The difference vector is target minus source. Product is elementwise
 multiplication. Scalar features measure cosine similarity, Euclidean distance,
 and dot product. The remaining fields encode displayed/base-form links and
 selected dictionary sections/contextual token tags in enum declaration order.
@@ -14,6 +14,8 @@ This module imports no Lightning or TorchMetrics, so the serving model can be
 loaded without training dependencies. Experimental architectures and their
 metadata-bearing bundles are defined separately in models.py.
 """
+
+from __future__ import annotations
 
 from itertools import accumulate
 from pathlib import Path
@@ -30,7 +32,11 @@ from search_agent.db import (
     NUM_WINK_POS_TAGS,
 )
 
-# Column order is the shared dataset, model, splitting, and ablation contract.
+# Each item gives the number of input columns used to describe one aspect of a
+# source/target word pair. Insertion order determines where these values go in a row.
+# For example, the source vector comes first, followed by the target vector.
+# build_cost_features writes this order, and COST_FEATURE_SLICES locates each group
+# when training, predicting, separating evaluation examples, or testing feature removal.
 COST_FEATURE_WIDTHS = {
     "current_embedding": EMBEDDING_DIMENSION,
     "target_embedding": EMBEDDING_DIMENSION,
@@ -70,15 +76,23 @@ class CostPrediction(NamedTuple):
     """Return distance and reachability outputs aligned with the supplied examples.
 
     Attributes:
-        cost: One predicted remaining move count per row. These are unrounded,
-            unconstrained real outputs, not guaranteed exact distances or lower bounds.
-        reachable_logit: One raw binary-classification score per row. Applying sigmoid
-            gives the estimated probability of reachability; logit >= 0 corresponds
-            to probability >= 0.5. Training uses logits directly for numerical
-            stability.
-        distance_logits: Optional scores for distance categories 0 through the final
-            overflow category. Experimental category models use these for training;
-            ordinary regression and serving models leave this as None.
+        cost: Estimated number of directed moves remaining from each source word
+            to its target word. Direct distance models can return any real value.
+            Models with distance_logits average the distance-group indices using
+            their predicted probabilities. This estimate can be above or below
+            the actual shortest route length.
+        reachable_logit: One score per word pair indicating whether a directed route
+            to the target exists. sigmoid(score) converts it to an estimated
+            probability. A score of zero gives probability 0.5. Training compares
+            the score directly with the known reachable/unreachable answer.
+        distance_logits: Optional matrix with one row per word pair and one score
+            per possible distance group. With 17 columns, columns 0 through 15
+            represent those exact numbers of moves. Column 16 represents every
+            distance of 16 moves or more. Applying softmax across a row turns its
+            scores into probabilities for these groups. Reachability is predicted
+            separately by reachable_logit. Models that predict a distance directly
+            leave this field as None. See ModelSettings.distance_categories in
+            models.py for how these probabilities produce the cost estimate.
     """
 
     cost: CostLabelBatch

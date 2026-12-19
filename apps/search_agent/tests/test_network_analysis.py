@@ -1,5 +1,7 @@
 """Verify graph filtering and game-distance interpretation on a small snapshot."""
 
+from __future__ import annotations
+
 import os
 import subprocess
 import sys

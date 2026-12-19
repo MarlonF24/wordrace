@@ -1,5 +1,7 @@
 """Public search contracts and implementations."""
 
+from __future__ import annotations
+
 from search_agent.search.contracts import (
     CollideSearchResult,
     EdgeConstraints,

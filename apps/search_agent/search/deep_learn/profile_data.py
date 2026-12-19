@@ -6,6 +6,8 @@ and legal neighbours of sampled sources. These cohorts stay identifiable so a
 deliberately difficult sample is never presented as ordinary gameplay prevalence.
 """
 
+from __future__ import annotations
+
 import gc
 import hashlib
 import json
@@ -39,7 +41,7 @@ from search_agent.search.profiles import game_profiles
 
 
 class SourceCohort(IntEnum):
-    """Identify how an example's source word was chosen; values are saved in kinds.
+    """Identify how an example's source word was chosen. Values are saved in kinds.
 
     UNIFORM samples source words directly. DISTANCE_STRATIFIED samples a distance
     before choosing a source at that distance. NEXT_WORD_CHOICES pairs two outgoing
@@ -60,7 +62,7 @@ class ExampleMetadata(TypedDict):
         dataset_sha256: Content hash of the matching base feature/label file.
         node_pairs: Integer tensor (rows, 2), with exported source ID then target ID.
         profile_ids: Integer index into profiles for every row.
-        profiles: Ordered names from game_profiles; these also name index files.
+        profiles: Ordered names from game_profiles. These also name index files.
         kinds: SourceCohort code describing how each row's source word was chosen.
         ranking_partner: Row index of the other next-word choice from the same
             parent, goal and rules. A row points to itself without a comparison.
@@ -83,15 +85,15 @@ class ProfileDataSettings(BaseSettings):
     Attributes:
         graph_dir: Directory containing the exported node and edge Parquets.
         embeddings: NumPy matrix indexed by exported vertex ID. Unknown rows contain
-            NaN; inputs must be the archived vectors used by the recorded cache.
+            NaN. Inputs must be the archived vectors used by the recorded cache.
         output_dir: Fresh or matching resumable directory for tensors, indexes and
             manifests. Completed profiles are reused only with identical input hashes.
         goals: Number of distinct target words shared across every profile. Targets
             have an incoming link in the default definitions/base-form profile.
-        rows_per_goal: Rows per target per profile; must be divisible by eight. Half
+        rows_per_goal: Rows per target per profile. Must be divisible by eight. Half
             use uniform sources, a quarter distance groups, and a quarter next-word
             choices paired as one minimum-distance option and one other legal option.
-        landmarks: Maximum landmarks per profile; prefixes also supply eight-landmark
+        landmarks: Maximum landmarks per profile. Prefixes also supply eight-landmark
             controls. The largest strong component must contain this many vertices.
         seed: Seed for goals, sources, neighbours and reference-vertex selection.
     """
@@ -118,8 +120,8 @@ def sample_goal_rows(
 
     Returns source IDs, exact labels (-1 for unreachable), cohort codes, local
     partner-row indices, and parent vertex IDs. Random and distance-stratified
-    sources exclude the target itself; a legal next move can reach the target.
-    Source sampling is with replacement; repeated rows remain visible.
+    sources exclude the target itself. A legal next move can reach the target.
+    Source sampling is with replacement. Repeated rows remain visible.
     """
     # One reversed search labels every source, including all of their neighbours.
     distances = np.asarray(
@@ -179,7 +181,7 @@ def audit_embeddings(embeddings: np.ndarray, words: list[str]) -> dict[str, obje
     """Count exact vector reuse and show examples without guessing its cause.
 
     Hashes locate repeated byte strings. Exact equality confirms each reported
-    repeat; word IDs remain distinct even if their language vectors are identical.
+    repeat. Word IDs remain distinct even if their language vectors are identical.
     """
     # Compare finite archived rows and retain a bounded set of readable examples.
     first: dict[bytes, int] = {}
@@ -214,7 +216,7 @@ def generate(settings: ProfileDataSettings) -> None:
 
     The manifest fingerprints the graph and vector cache before any reuse. A
     completed profile owns a metadata shard, graph index and base/structure arrays.
-    The final ready.json is written last; training must not consume partial output.
+    The final ready.json is written last. Training must not consume partial output.
     """
     # Reject source changes before accepting an existing profile or landmark cache.
     root = settings.output_dir
