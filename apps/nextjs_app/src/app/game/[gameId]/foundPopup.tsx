@@ -33,7 +33,9 @@ export function FoundPopup({ game, gamePlayerLink }: { game: InferSelectModel<ty
                     
                     <div className="flex flex-row  gap-5">
                         <Button onClick={() => {
-                            startGameAction(game)
+                            // Omit the id for the new game to get a new one
+                            const { id, ...settings } = game;
+                            startGameAction(settings);
                             }
                         }>Same Settings</Button>
                         <Button onClick={() => redirect("/")} >Welcome Page</Button>
