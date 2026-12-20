@@ -18,15 +18,23 @@ from search_agent.search.deep_learn.models.config import (
     DenseMLPSettings,
     EndpointAttentionSettings,
     EndpointMLPSettings,
+    IQESettings,
     ModelSettings,
     ResidualMLPSettings,
 )
 from search_agent.search.deep_learn.models.dense import DenseDistanceModel
 from search_agent.search.deep_learn.models.endpoint import EndpointDistanceModel
 from search_agent.search.deep_learn.models.legacy import LegacyModelSettings
+from search_agent.search.deep_learn.models.outputs import InferenceModel
+from search_agent.search.deep_learn.models.quasimetric import IQEDistanceModel
 from search_agent.search.deep_learn.models.residual import ResidualDistanceModel
 
-type NeuralModel = DenseDistanceModel | ResidualDistanceModel | EndpointDistanceModel
+type NeuralModel = (
+    DenseDistanceModel
+    | ResidualDistanceModel
+    | EndpointDistanceModel
+    | IQEDistanceModel
+)
 
 
 def build_model(settings: ModelSettings) -> NeuralModel:
@@ -39,6 +47,8 @@ def build_model(settings: ModelSettings) -> NeuralModel:
             return ResidualDistanceModel(settings)
         case EndpointMLPSettings() | EndpointAttentionSettings():
             return EndpointDistanceModel(settings)
+        case IQESettings():
+            return IQEDistanceModel(settings)
         case _:
             assert_never(settings)
 
@@ -176,3 +186,54 @@ def load_model(
     # Require matching parameter names/shapes, then disable training-only dropout.
     model.load_state_dict(saved.state_dict)
     return model.to(device).eval()
+
+
+def load_inference(
+    path: Path, device: torch.device, *, expected_graph_columns: tuple[str, ...] = ()
+) -> InferenceModel:
+    """Load one neural or classical artifact and check its graph-column meanings.
+
+    Classical estimators execute on the CPU. Their saved feature selection tells
+    serving whether language vectors must be gathered. No alternate model is tried
+    when a file fails validation.
+    """
+    from search_agent.search.deep_learn.models.config import FeatureInputs
+    from search_agent.search.deep_learn.models.outputs import InferenceModel
+
+    # Classical artifacts retain their own input columns and semantic graph schema.
+    if path.suffix == ".joblib":
+        from search_agent.search.deep_learn.models.trees import TreeBundle
+
+        if device.type != "cpu":
+            raise ValueError("Classical models require CPU inference.")
+        model = TreeBundle.load(path)
+        if model.graph_columns != expected_graph_columns:
+            raise ValueError(
+                "Classical model graph columns differ from prepared inputs."
+            )
+        from search_agent.search.deep_learn.features.language import (
+            COST_FEATURE_SLICES,
+            FeatureGroup,
+        )
+
+        language = bool(
+            (model.columns < COST_FEATURE_SLICES[FeatureGroup.LEMMATIZED].start).any()
+        )
+        return InferenceModel(
+            model,
+            FeatureInputs(
+                language="all" if language else "none",
+                graph_feature_count=model.structural_width,
+            ),
+            device,
+            None,
+        )
+
+    # Neural reconstruction remains owned by the versioned tensor artifact loader.
+    neural = load_model(path, device, expected_graph_columns=expected_graph_columns)
+    return InferenceModel(
+        neural,
+        neural.settings.features,
+        device,
+        sum(parameter.numel() for parameter in neural.parameters()),
+    )

@@ -23,7 +23,6 @@ from search_agent.search.scoring import (
     TargetBoundScorer,
 )
 
-
 MIN_EDGE_COST = 1.0
 
 
@@ -88,8 +87,7 @@ async def get_links(
                 # Resolve display-oriented surface forms to canonical vertices
                 # before deduplication and later dictionary lookups.
                 target_words.update(
-                    target.lower()
-                    for target in pos_links.get(target_pos.value, ())
+                    target.lower() for target in pos_links.get(target_pos.value, ())
                 )
 
         links_by_word[source_word] = tuple(
@@ -413,6 +411,8 @@ class GeneralizedShortestPathSearch:
             Discarding entries limits completeness even if the scorer is accurate.
         batch_size: Maximum queued words expanded together; None expands the whole
             current queue before admitting its children.
+        balance_collide_lanes: Alternate nonempty Collide lanes independently of score scale.
+        solution_observer: Optional callback when a first valid solution is discovered.
         max_cost: Exclusive move-cost limit for a regular path or each collide lane.
             With unit moves, 8 permits at most 7 moves per lane. A collide solution
             can therefore contain more than 7 moves across its two lanes combined.
@@ -426,6 +426,8 @@ class GeneralizedShortestPathSearch:
         scorer: Scorer,
         queue_limit: int | None = None,
         batch_size: int | None = 1,
+        balance_collide_lanes: bool = False,
+        solution_observer: Callable[[], None] | None = None,
         max_cost: float = 8.0,
     ):
         """Configure frontier ordering, retention, and solution limits.
@@ -456,6 +458,8 @@ class GeneralizedShortestPathSearch:
         self.scorer = scorer
         self.queue_limit = queue_limit
         self.batch_size = batch_size
+        self.balance_collide_lanes = balance_collide_lanes
+        self.solution_observer = solution_observer
         self.max_cost = max_cost
 
     @property
@@ -508,6 +512,7 @@ class GeneralizedShortestPathSearch:
     def _select_frontier(
         frontiers: CollideFrontiers,
         previous: Frontier,
+        alternate: bool = False,
     ) -> Frontier | None:
         """Select the next collide frontier by live minimum priority.
 
@@ -520,6 +525,12 @@ class GeneralizedShortestPathSearch:
             ``previous`` when both minima are equal, or ``None`` when exhausted.
         """
         available = [frontier for frontier in frontiers if frontier]
+        # Alternation prevents opposite-root score scales from starving one lane.
+        if alternate:
+            opposite = frontiers.opposite(previous)
+            if opposite:
+                return opposite
+            return previous if previous else None
         if not available:
             return None
 
@@ -651,6 +662,7 @@ class GeneralizedShortestPathSearch:
         frontier = Frontier(start)
         score_is_lower_bound = self.scorer.is_regular_lower_bound
         terminal_words = frozenset({target})
+        solution_recorded = False
         await frontier.enqueue(
             (start,),
             node_scorer,
@@ -678,6 +690,10 @@ class GeneralizedShortestPathSearch:
             # Admission may establish a cheaper target. Apply that tightened
             # threshold before scoring or retaining any admitted continuation.
             cost_threshold = self._regular_cost_threshold(frontier, target)
+            if not solution_recorded and target in frontier.best_by_word:
+                solution_recorded = True
+                if self.solution_observer is not None:
+                    self.solution_observer()
             await frontier.enqueue(
                 admitted,
                 node_scorer,
@@ -750,7 +766,9 @@ class GeneralizedShortestPathSearch:
         previous_frontier = frontiers.target
 
         while (
-            frontier := self._select_frontier(frontiers, previous_frontier)
+            frontier := self._select_frontier(
+                frontiers, previous_frontier, self.balance_collide_lanes
+            )
         ) is not None:
             previous_frontier = frontier
             cost_threshold = self._collide_cost_threshold(best_solution)
@@ -768,9 +786,16 @@ class GeneralizedShortestPathSearch:
                 frontier, frontiers, start_scorer, target_scorer
             )
             admitted = frontier.admit(children, cost_threshold)
+            previous_solution = best_solution
             best_solution = self._record_collisions(
                 frontiers, frontier, admitted, best_solution
             )
+            if (
+                previous_solution is None
+                and best_solution is not None
+                and self.solution_observer is not None
+            ):
+                self.solution_observer()
             cost_threshold = self._collide_cost_threshold(best_solution)
             await frontier.enqueue(
                 admitted,

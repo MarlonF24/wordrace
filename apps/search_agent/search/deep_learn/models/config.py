@@ -20,6 +20,7 @@ from pydantic import (
 )
 
 from search_agent.search.deep_learn.features.graph import landmarks_from_width
+from search_agent.search.deep_learn.features.lookup import GraphFeatureSettings
 
 
 class FeatureInputs(BaseModel):
@@ -131,17 +132,34 @@ class EndpointSettings(NeuralSettings):
     Attributes:
         endpoint: How source, target and shared context become numerical vectors.
         width: Number of hidden values after joining the three representations.
+        graph_feature_setting: Explicit layout for per-word graph measurements.
+        include_pair_features: Include similarities and joint graph measurements in
+            context. False retains rule flags alone for a matched IQE input comparison.
     """
 
     endpoint: EndpointProjection = Field(default_factory=EndpointProjection)
     width: PositiveInt = 256
+    graph_feature_setting: GraphFeatureSettings | None = None
+    include_pair_features: bool = True
 
     @model_validator(mode="after")
     def require_endpoint_inputs(self) -> Self:
         """Require language vectors and a recognized graph layout when assigned to words."""
-        if self.features.language == "none":
-            raise ValueError("Endpoint models require language vectors.")
-        if self.endpoint.include_graph:
+        if self.features.language == "none" and not (
+            self.endpoint.include_graph and self.graph_feature_setting
+        ):
+            raise ValueError(
+                "Endpoint models require language vectors or explicit per-word graph inputs."
+            )
+        if (
+            self.graph_feature_setting
+            and self.graph_feature_setting.column_count
+            != self.features.graph_feature_count
+        ):
+            raise ValueError(
+                "Endpoint graph settings differ from the declared feature width."
+            )
+        if self.endpoint.include_graph and self.graph_feature_setting is None:
             landmarks_from_width(self.features.graph_feature_count)
         return self
 
@@ -177,11 +195,62 @@ class EndpointAttentionSettings(EndpointSettings):
         return self
 
 
+class IQESettings(NeuralSettings):
+    """Estimate directed distances with a rule-conditioned shared word encoder.
+
+    An interval quasimetric embedding (IQE) represents asymmetric distances while
+    obeying the triangle inequality. These constraints apply separately for each
+    fixed set of rules. They do not guarantee accurate or admissible graph distances.
+
+    Attributes:
+        architecture: Select the official torchqmet IQE distance component.
+        graph: Layout of independent per-word graph inputs, or None without graph inputs.
+            Pair-dependent graph values are excluded from the distance encoder.
+        width: Number of values in the shared encoder's hidden layer.
+        latent_width: Number of encoded values describing a word under fixed rules.
+        dimensions_per_component: Number of latent coordinates combined into one IQE
+            component. Must divide latent_width. See torchqmet.IQE.
+        reduction: Combine component distances by their sum or the library's learned
+            convex combination of their maximum and mean.
+    """
+
+    architecture: Literal["iqe"] = "iqe"
+    graph: GraphFeatureSettings | None = None
+    width: PositiveInt = 128
+    latent_width: PositiveInt = 128
+    dimensions_per_component: PositiveInt = 16
+    reduction: Literal["sum", "maxmean"] = "maxmean"
+
+    @model_validator(mode="after")
+    def require_distance_inputs(self) -> Self:
+        """Check endpoint layout and scalar-distance requirements before constructing layers."""
+        # The IQE head outputs one continuous distance, with no categorical projection.
+        if self.distance_categories is not None:
+            raise ValueError("IQE predicts continuous distances directly.")
+        if self.latent_width % self.dimensions_per_component:
+            raise ValueError(
+                "IQE latent_width must be divisible by dimensions_per_component."
+            )
+
+        # Require enough per-word information and one authoritative graph layout.
+        expected = self.graph.column_count if self.graph else 0
+        if self.features.graph_feature_count != expected:
+            raise ValueError(
+                "IQE graph settings must match the declared graph feature count."
+            )
+        if not self.graph and self.features.language == "none":
+            raise ValueError(
+                "IQE needs language vectors or graph inputs to distinguish words."
+            )
+        return self
+
+
 type ModelSettings = Annotated[
     DenseMLPSettings
     | ResidualMLPSettings
     | EndpointMLPSettings
-    | EndpointAttentionSettings,
+    | EndpointAttentionSettings
+    | IQESettings,
     Field(discriminator="architecture"),
 ]
 MODEL_SETTINGS = TypeAdapter(ModelSettings)

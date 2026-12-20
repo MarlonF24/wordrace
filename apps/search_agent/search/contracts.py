@@ -7,9 +7,9 @@ follows links outward from both endpoints until the two paths reach one word.
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from search_agent.db import SelectableLexicalKey, WinkPosTag
 
@@ -111,3 +111,36 @@ class SearchAlgorithm(Protocol):
             is found. Resource-limited implementations need not prove unreachability.
         """
         ...
+
+
+class SearchPolicy(BaseModel):
+    """Select search ordering without selecting or replacing the fitted model.
+
+    Attributes:
+        ordering: A-star includes moves already spent. Greedy ordering uses the
+            remaining-cost estimate alone.
+        heuristic_weight: Multiplier of predicted remaining moves in A-star ordering.
+            Zero uses uniform-cost search and avoids unnecessary model calls.
+        unreachable_penalty: Additional move units times predicted unreachability.
+            It changes ordering and never removes a legal candidate.
+        balance_collide_lanes: Alternate nonempty Collide lanes independently of score scale.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    ordering: Literal["astar", "greedy"] = "astar"
+    heuristic_weight: float = Field(default=1, ge=0)
+    unreachable_penalty: float = Field(default=0, ge=0)
+    balance_collide_lanes: bool = False
+
+
+class SearchPolicies(BaseModel):
+    """Use objective-specific ordering with the same configured prediction model.
+
+    Attributes:
+        regular: Priorities for a fixed destination.
+        collide: Priorities and lane balance for finding a common outgoing descendant.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    regular: SearchPolicy = Field(default_factory=SearchPolicy)
+    collide: SearchPolicy = Field(default_factory=SearchPolicy)

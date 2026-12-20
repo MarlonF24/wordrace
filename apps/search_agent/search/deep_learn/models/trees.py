@@ -10,9 +10,11 @@ import numpy as np
 import torch
 from pydantic import BaseModel, ConfigDict
 from sklearn.ensemble import (
+    ExtraTreesRegressor,
     HistGradientBoostingClassifier,
     HistGradientBoostingRegressor,
 )
+from sklearn.linear_model import Ridge
 
 from search_agent.search.deep_learn.models.outputs import CostPrediction
 
@@ -26,14 +28,17 @@ class TreeBundle(BaseModel):
         reachability: Classifier trained on all training rows. It never prunes search.
         columns: Original base/structure column indices accepted by __call__.
         structural_width: Number of additional graph columns expected after base inputs.
+        graph_columns: Ordered meanings of those columns, checked before serving.
+            Archived artifacts without names remain available for offline analysis.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
     format_version: Literal[1] = 1
-    distance: HistGradientBoostingRegressor
+    distance: HistGradientBoostingRegressor | ExtraTreesRegressor | Ridge
     reachability: HistGradientBoostingClassifier
     columns: np.ndarray
     structural_width: int
+    graph_columns: tuple[str, ...] = ()
 
     @classmethod
     def load(cls, path: Path) -> TreeBundle:

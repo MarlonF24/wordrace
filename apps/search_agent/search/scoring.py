@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from search_agent.db import (
     Embeddings,
 )
-from search_agent.search.contracts import EdgeConstraints
+from search_agent.search.contracts import EdgeConstraints, SearchPolicy
 from search_agent.search.deep_learn.features.embeddings import (
     get_semantic_embedding,
     get_semantic_embeddings,
@@ -44,27 +44,6 @@ type TargetBoundScorer = Callable[[Collection[SearchNode]], Awaitable[NodeScores
 
 
 COSINE_NORM_EPSILON = 1e-12
-
-
-async def get_graph_embeddings(
-    session: AsyncSession,
-    word: str,
-) -> Float[np.ndarray, " dims"] | None:
-    """Reserve the graph-embedding heuristic interface.
-
-    Args:
-        session: Session available to a future graph-embedding implementation.
-        word: Word whose graph embedding would be fetched.
-
-    Raises:
-        NotImplementedError: Graph embeddings are not implemented.
-    """
-    del session, word
-    raise NotImplementedError(
-        "Graph-based heuristics are not implemented. A future embedder could "
-        "learn graph structure rather than word semantics."
-    )
-
 
 _GLOBAL_MEAN_CACHE: dict[int, Float[np.ndarray, " dims"]] = {}
 
@@ -135,7 +114,7 @@ class Scorer(ABC):
         session: AsyncSession,
         edge_constraints: EdgeConstraints,
     ) -> TargetBoundScorer:
-        """Prepare scoring for one fixed target.
+        """Prepare a function scoring a batch of nodes for one fixed target node.
 
         Args:
             target: Target node reused across scored batches.
@@ -144,7 +123,7 @@ class Scorer(ABC):
                 features.
 
         Returns:
-            Batch scorer accepting only candidate nodes.
+            A function that scores a batch of nodes against the fixed target.
         """
 
     @property
@@ -159,14 +138,12 @@ class Scorer(ABC):
 
     def __repr__(self) -> str:
         """Return the scorer name and its configured options."""
-        options = (
-            f" ({', '.join(self.options_display)})" if self.options_display else ""
-        )
+        options = f" ({', '.join(self.options_display)})" if self.options_display else ""
         return f"{self.__class__.__name__}{options}"
 
 
 class UninformedScorer(Scorer):
-    """Score nodes without inspecting the target or graph settings."""
+    """Score nodes without using domain knowledge to assess whether a candidate node is promising."""
 
     @abstractmethod
     def score_node(self, node: SearchNode) -> float:
@@ -176,7 +153,8 @@ class UninformedScorer(Scorer):
         self,
         nodes: Collection[SearchNode],
     ) -> NodeScores:
-        """Calculate priorities for nodes without consulting a target or database.
+        """Implementation of the batch scoring function for uninformed scorers.
+            Runs score_node individually on each node and returns a dictionary of scores.
 
         Args:
             nodes: Candidate SearchNode paths to pass through score_node.
@@ -263,9 +241,8 @@ class Heuristic(Scorer):
     """Provide target-dependent estimates to a queue-ordering strategy.
 
     Attributes:
-        is_admissible: Whether the caller guarantees every estimate is at most the
-            true remaining regular-route cost. False is appropriate for learned
-            predictions and semantic similarity. This flag does not validate scores.
+        is_admissible: Whether the heuristic guarantees that every estimate is at most the
+            true remaining regular-route cost. This flag does not validate scores.
     """
 
     def __init__(self, is_admissible: bool = False):
@@ -280,51 +257,31 @@ class Heuristic(Scorer):
 
 
 def cosine_similarity(
-    nodes: Float[np.ndarray, "... dims"],
-    target: Float[np.ndarray, " dims"],
+    candidate_embeddings: Float[np.ndarray, "... dims"],
+    target_embedding: Float[np.ndarray, " dims"],
 ) -> Float[np.ndarray, " ..."]:
     """Measure the alignment of each candidate meaning vector with the target.
 
     Args:
-        nodes: Two-dimensional array with one candidate embedding per row.
-        target: One target vector with the same number of columns.
+        candidate_embeddings: Two-dimensional array with one candidate embedding per row.
+        target_embedding: One target vector with the same number of columns.
 
     Returns:
         Similarity per row: aligned nonzero vectors approach 1, opposite directions
         approach -1. A small denominator offset prevents division by zero.
     """
     # Compare vector direction rather than raw vector magnitude.
-    dot_products = np.dot(nodes, target)
-    norms = np.linalg.norm(nodes, axis=1) * np.linalg.norm(target)
+    dot_products = np.dot(candidate_embeddings, target_embedding)
+    norms = np.linalg.norm(candidate_embeddings, axis=1) * np.linalg.norm(target_embedding)
     return dot_products / (norms + COSINE_NORM_EPSILON)
 
 
-def negative_euclidean_distance(
-    nodes: Float[np.ndarray, "... dims"],
-    target: Float[np.ndarray, " dims"],
-) -> Float[np.ndarray, " ..."]:
-    """Use the negative straight-line gap between embeddings as a similarity.
-
-    Args:
-        nodes: Candidate embedding matrix, one vector per row.
-        target: Target vector broadcast against those rows.
-
-    Returns:
-        Negative L2 distance for each row, so closer vectors have larger values.
-        EmbeddingSimilarityHeuristic negates this again to obtain queue costs.
-    """
-    return -np.linalg.norm(nodes - target, axis=1)
-
-
-class EmbeddingSimilarityHeuristic(Heuristic):
-    """Order words by negating their semantic similarity to a fixed target.
-
-    An embedding is the stored numeric representation of word meaning. Similarity
-    is not an exact dictionary-link distance and supplies no shortest-path guarantee.
+class WordEmbeddingHeuristic(Heuristic):
+    """Order words by scoring on embeddings with the embedding of the target word.
 
     Attributes:
-        similarity_func: Vectorized function taking candidate vectors and one target
-            vector. Larger returned values must mean greater similarity.
+        similarity_func: Vectorized function taking an array of candidate embeddings and one target embedding and returning a similarity .
+        Larger returned values must mean greater similarity.
         use_global_mean: Subtract a cached database-sample mean from both endpoint
             vectors before comparison, when true.
         not_found_value: Score for a candidate without a stored embedding, normally
@@ -423,10 +380,7 @@ class EmbeddingSimilarityHeuristic(Heuristic):
 
             similarities = self.similarity_func(embeddings, target_embedding)
             word_scores.update(
-                {
-                    word: -float(similarity)
-                    for word, similarity in zip(found_words, similarities)
-                }
+                {word: -float(similarity) for word, similarity in zip(found_words, similarities)}
             )
 
         word_scores[target.word] = 0.0
@@ -507,7 +461,7 @@ class LearnedCostHeuristic(Heuristic):
             not_found_value: Priority when required prediction inputs are unavailable.
             unreachable_penalty: Multiplier of one minus the reachability probability.
                 Zero uses the distance estimate alone.
-            is_admissible: Whether the caller guarantees that the complete score
+            is_admissible: Whether the caller heuristic guarantees that the complete score
                 never exceeds the true remaining distance. Defaults to False.
         """
         super().__init__(is_admissible=is_admissible)
@@ -535,9 +489,7 @@ class LearnedCostHeuristic(Heuristic):
         zero even when its prediction inputs are unavailable.
         """
         # Prepare the prediction provider once for all batches in this search.
-        predict = await self.predictor.bind_target(
-            target.word, session, edge_constraints
-        )
+        predict = await self.predictor.bind_target(target.word, session, edge_constraints)
 
         async def score_nodes(nodes: Collection[SearchNode]) -> NodeScores:
             """Convert remaining distances and reachability into path priorities."""
@@ -748,3 +700,14 @@ class AStarScorer(InformedScorer):
             f"HeuristicWeight: {self.heuristic_weight}",
             f"RegularLowerBound: {self.is_regular_lower_bound}",
         ]
+
+
+def make_policy_scorer(heuristic: Heuristic, policy: SearchPolicy) -> Scorer:
+    """Construct the declared priority rule, avoiding unused model work at zero weight."""
+    if policy.heuristic_weight == 0:
+        return UniformCostScorer()
+    match policy.ordering:
+        case "astar":
+            return AStarScorer(heuristic, policy.heuristic_weight)
+        case "greedy":
+            return GreedyScorer(heuristic)

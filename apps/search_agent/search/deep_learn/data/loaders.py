@@ -214,6 +214,28 @@ class CostDataModule(LightningDataModule):
             self.seed,
             metadata["node_pairs"] if metadata is not None else None,
         )
+        # Restrict fitting rows while keeping the same target-held-out assessment rows.
+        training, validation, test = self.indices
+        if self.settings.training_cohorts is not None:
+            if metadata is None or "kinds" not in metadata:
+                raise ValueError(
+                    "Training-cohort selection requires source-group metadata."
+                )
+            allowed = torch.tensor(
+                [int(kind) for kind in self.settings.training_cohorts]
+            )
+            training = training[torch.isin(metadata["kinds"][training], allowed)]
+        if (
+            self.settings.max_training_rows is not None
+            and len(training) > self.settings.max_training_rows
+        ):
+            order = torch.randperm(
+                len(training), generator=torch.Generator().manual_seed(self.seed)
+            )
+            training = training[order[: self.settings.max_training_rows]].sort().values
+        if not len(training):
+            raise ValueError("Training filters leave no fitting rows.")
+        self.indices = training, validation, test
         features, labels = dataset.features, dataset.labels
         # Attach graph data only after verifying that it belongs to these exact dataset
         # rows.

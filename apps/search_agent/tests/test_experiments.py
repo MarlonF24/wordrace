@@ -34,24 +34,36 @@ from search_agent.search.deep_learn.training.objectives import (
 
 
 @pytest.mark.parametrize(
-    "architecture", ["dense_mlp", "residual_mlp", "endpoint_mlp", "endpoint_attention"]
+    ("architecture", "graph_width"),
+    [
+        ("dense_mlp", 3),
+        ("residual_mlp", 3),
+        ("endpoint_mlp", 3),
+        ("endpoint_attention", 3),
+        ("iqe", 0),
+    ],
 )
 def test_model_export_preserves_predictions_and_isolates_examples(
-    tmp_path: Path, architecture: str
+    tmp_path: Path, architecture: str, graph_width: int
 ) -> None:
     """All models preserve predictions across export and batch reordering."""
     model = build_model(
         MODEL_SETTINGS.validate_python(
-            {"architecture": architecture, "features": {"graph_feature_count": 3}}
+            {
+                "architecture": architecture,
+                "features": {"graph_feature_count": graph_width},
+            }
         )
     ).eval()
-    features = torch.randn(4, COST_FEATURE_COUNT + 3)
+    features = torch.randn(4, COST_FEATURE_COUNT + graph_width)
     with torch.inference_mode():
         expected = model(features)
         reordered = model(features.flip(0))
     torch.testing.assert_close(expected.cost, reordered.cost.flip(0))
     artifact = tmp_path / "model.pt"
-    export_model(model, artifact, graph_columns=("first", "second", "third"))
+    export_model(
+        model, artifact, graph_columns=tuple(f"feature_{i}" for i in range(graph_width))
+    )
     restored = load_model(artifact, torch.device("cpu"))
     with torch.inference_mode():
         actual = restored(features)
@@ -135,3 +147,58 @@ def test_structural_sidecar_preserves_rows_and_partitions(tmp_path: Path) -> Non
     torch.save(payload | {"dataset_sha256": "other"}, sidecar)
     with pytest.raises(ValueError, match="different dataset"):
         CostDataModule(augmented.settings).setup()
+
+
+def test_iqe_graph_encoder_keeps_word_representations_independent_of_the_other_word() -> (
+    None
+):
+    """Rule-conditioned graph encoding preserves the IQE contract across ordered pairs."""
+    from search_agent.search.deep_learn.features.lookup import GraphFeatureSettings
+    from search_agent.search.deep_learn.models.config import FeatureInputs, IQESettings
+
+    # Construct consistent per-word inputs while varying values shared by each pair.
+    graph = GraphFeatureSettings(landmarks=2)
+    source_columns, target_columns = graph.endpoint_columns()
+    model = build_model(
+        IQESettings(
+            features=FeatureInputs(
+                language="none", graph_feature_count=graph.column_count
+            ),
+            graph=graph,
+            width=16,
+            latent_width=16,
+            dimensions_per_component=8,
+        )
+    )
+    pairs = [(0, 0), (0, 1), (1, 2), (0, 2)]
+    words = torch.randn(3, len(source_columns))
+    features = torch.randn(len(pairs), COST_FEATURE_COUNT + graph.column_count)
+    features[
+        :, COST_FEATURE_SLICES[FeatureGroup.LEMMATIZED].start : COST_FEATURE_COUNT
+    ] = 1
+    for row, (source, target) in enumerate(pairs):
+        features[row, [COST_FEATURE_COUNT + index for index in source_columns]] = words[
+            source
+        ]
+        features[row, [COST_FEATURE_COUNT + index for index in target_columns]] = words[
+            target
+        ]
+    result = model(features)
+    assert result.cost[0].abs() < 1e-6
+    assert result.cost[3] <= result.cost[1] + result.cost[2] + 1e-6
+
+    # Pair-dependent background values must not change the distance between encoded words.
+    changed = features.clone()
+    endpoint_columns = set(source_columns + target_columns)
+    shared_columns = [
+        COST_FEATURE_COUNT + index
+        for index in range(graph.column_count)
+        if index not in endpoint_columns
+    ]
+    changed[:, shared_columns] += 100
+    torch.testing.assert_close(result.cost, model(changed).cost)
+    (result.cost.mean() + result.reachable_logit.mean()).backward()
+    assert all(
+        parameter.grad is None or torch.isfinite(parameter.grad).all()
+        for parameter in model.parameters()
+    )

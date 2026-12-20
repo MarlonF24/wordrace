@@ -2587,6 +2587,19 @@ wheels = [
 ]
 
 [[package]]
+name = "torchqmet"
+version = "0.1.0"
+source = { url = "https://github.com/quasimetric-learning/torch-quasimetric/archive/0365394d4ecbd614f38775787af724d8b142c9d2.tar.gz" }
+dependencies = [
+    { name = "torch", version = "2.14.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'aarch64' or sys_platform != 'linux'" },
+    { name = "torch", version = "2.14.1+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "platform_machine == 'aarch64' and sys_platform == 'linux'" },
+]
+sdist = { hash = "sha256:80a3fc1ae20f71c5ea37f4addf1308d80c8d6991bb8fa2d87b4a26492943b198" }
+
+[package.metadata]
+requires-dist = [{ name = "torch", specifier = ">=1.11.0" }]
+
+[[package]]
 name = "tornado"
 version = "6.6.2"
 source = { registry = "https://pypi.org/simple" }
@@ -2881,15 +2894,18 @@ dependencies = [
     { name = "igraph" },
     { name = "jaxtyping" },
     { name = "numpy" },
+    { name = "packaging" },
     { name = "pgvector" },
     { name = "polars" },
     { name = "pqdict" },
     { name = "psycopg2-binary" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
+    { name = "scikit-learn" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "torch", version = "2.14.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'aarch64' or sys_platform != 'linux'" },
     { name = "torch", version = "2.14.1+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "platform_machine == 'aarch64' and sys_platform == 'linux'" },
+    { name = "torchqmet" },
     { name = "tqdm" },
     { name = "typer" },
 ]
@@ -2907,7 +2923,6 @@ dev = [
     { name = "pyarrow" },
     { name = "pyright", extra = ["nodejs"] },
     { name = "pytest" },
-    { name = "scikit-learn" },
     { name = "sqlacodegen", extra = ["pgvector"] },
     { name = "torchmetrics" },
 ]
@@ -2920,15 +2935,18 @@ requires-dist = [
     { name = "igraph", specifier = ">=1.0.0" },
     { name = "jaxtyping", specifier = ">=0.3.10" },
     { name = "numpy", specifier = ">=2.4.4" },
+    { name = "packaging", specifier = ">=26.2" },
     { name = "pgvector", specifier = ">=0.4.2" },
     { name = "polars", specifier = ">=1.40.1" },
     { name = "pqdict", specifier = ">=1.5.1" },
     { name = "psycopg2-binary", specifier = ">=2.9.12" },
     { name = "pydantic", specifier = ">=2.13.3" },
     { name = "pydantic-settings", specifier = ">=2.14.0" },
+    { name = "scikit-learn", specifier = ">=1.10.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.49" },
     { name = "torch", marker = "platform_machine != 'aarch64' or sys_platform != 'linux'" },
     { name = "torch", marker = "platform_machine == 'aarch64' and sys_platform == 'linux'", index = "https://download.pytorch.org/whl/cpu" },
+    { name = "torchqmet", url = "https://github.com/quasimetric-learning/torch-quasimetric/archive/0365394d4ecbd614f38775787af724d8b142c9d2.tar.gz" },
     { name = "tqdm", specifier = ">=4.68.1" },
     { name = "typer", specifier = ">=0.26.8" },
 ]
@@ -2946,7 +2964,6 @@ dev = [
     { name = "pyarrow", specifier = ">=24.0.0" },
     { name = "pyright", extras = ["nodejs"] },
     { name = "pytest", specifier = ">=8.4.2" },
-    { name = "scikit-learn", specifier = ">=1.10.0" },
     { name = "sqlacodegen", extras = ["pgvector"], specifier = ">=4.0.3" },
     { name = "torchmetrics", specifier = ">=1.9.0" },
 ]

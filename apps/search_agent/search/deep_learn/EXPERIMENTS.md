@@ -1,6 +1,6 @@
 # Model experiments
 
-The experiment round compares feature sets and neural architectures under the same
+The experiment round compares feature sets, neural architectures and classical regressors under the same
 labels and target partitions. Every candidate accepts arbitrary dictionary-field,
 part-of-speech and word-form settings. The meaning of the inputs is defined in
 [README.md](README.md#concepts-and-inputs).
@@ -19,34 +19,44 @@ From `apps/`, with the search-agent Python environment active:
 ```bash
 # Use a fresh output directory for this experiment's data and frozen settings.
 python -m search_agent.search.deep_learn.experiments.round \
-  --root /path/to/experiment --inputs /path/to/input-round
+  --root /path/to/experiment --inputs /path/to/input-round \
+  --previous /path/to/completed-round \
+  --teacher /path/to/completed-round/confirmation/shared32-seed42/candidate_model.pt \
+  --baseline /path/to/exact-deployed-model.pt
 ```
 
-`--mode prepare` stops after dataset preparation. `--mode fit --trial recipe.json`
-runs one saved `FitRecipe`. `--mode serve-check` reloads the exported candidate in
+`--mode prepare` stops after dataset preparation. To fit one saved `FitRecipe`,
+run `python -m search_agent.search.deep_learn.training.fit --recipe recipe.json`. `--mode serve-check` reloads the exported candidate in
 a separate process to measure loading and memory. Run `--help` for resource budgets.
 Individual training remains available through `training.runner` and classical tree
 training through `training.trees`. Their Pydantic settings define the accepted inputs.
 
 ## Data and selection
 
-1. `data.route_examples` freezes standard, single-field and randomly mixed rule
-   cases. Both word forms of each held-out field/POS combination stay outside
-   training. Validation and final-test rule families are also disjoint.
-2. A reverse breadth-first search from each target labels every possible source.
-   Half of the retained examples use ordinary random sources. A quarter sample
-   across observed distances, so long routes remain represented. A quarter compare
-   legal next-word choices from a shared parent. The sampling group is saved per row.
+1. `data.route_examples` freezes standard, single-field, single-POS and randomly
+   mixed rule cases. Defaults produce 678 configurations, including both word
+   forms. Validation and final-test masks are disjoint from training masks.
+2. A target pool of 512 new dictionary words excludes the preceding round's
+   targets. Sampling includes multiword entries and words without language vectors.
+   Reverse breadth-first searches supply exact distance and reachability labels.
+   Random, distance-balanced and legal-next-word examples remain distinguishable.
+   For selected targets, actual teacher-search candidates replace some random rows.
 3. Whole target IDs enter separate training, validation and final-test partitions.
-   The same partition seed is used across model comparisons and fitting seeds.
-4. Eight screening fits compare rule flags alone, eight/32 reference words, exact
-   filtered local features, larger network capacity, language vectors and attention.
-5. Validation searches select two model families. Each is confirmed with fitting
-   seeds 42 and 84 under the longer training budget. Search success, route length
-   and CPU time determine selection. The deployed candidate uses fixed seed 42.
-6. After selection is frozen, final evaluation measures held-out targets/rules and
-   an additional independently sampled set of fresh targets. The candidate is
-   exported with the feature assets needed to reproduce its inputs.
+   Candidate fits share these partitions. Matched-volume ablations isolate the
+   contribution of the examples collected from teacher searches.
+4. Thirty-seven screening fits compare residual and dense neural networks,
+   independent word encoders, attention, IQE, histogram boosting, Extra Trees and
+   ridge regression. Features include background reference distances, exact local
+   counts, counts by field/POS, compatible stored paths and language vectors.
+5. Validation searches retain model-family diversity, then compare six regular
+   search policies and six Collide policies. Policy choices belong to each model's
+   manifest. Both modes use the same fitted model, with their own search settings.
+6. Three selected recipes are confirmed with fitting seeds 42 and 84. Validation
+   success, route length and CPU time select a fixed seed-42 candidate before any
+   final assessment. Final tests use held-out targets and rule combinations.
+7. Complete bundles are exported for the three seed-42 finalists. Frozen
+   validation queries are prepared for resource-limited production ARM checks.
+   These checks use the live database and leave the running application unchanged.
 
 Named rule cases are assessment samples. They do not restrict runtime requests.
 The saved `inputs.json`, recipes and split indices specify the exact populations
@@ -58,14 +68,16 @@ and settings of each round.
 memory-backed legal links. All compared scorers receive the same expansion budget
 and soft wall-time limit. An unlearned uniform-cost scorer provides a control.
 The path-cost ceiling is above the expansion budget so routes longer than seven
-moves remain eligible.
+moves remain eligible. An initial engine audit includes the exact deployed weights,
+the previous graph model and an exact-distance oracle. The oracle must solve at
+least 95% of its reachable queries before preparation and fitting proceed.
 
 Regular search follows directed moves from source to target. Collide expands
 outgoing moves from both roots to find a shared meeting word. Its exact reference
 answer is the minimum combined distance from the two roots to any common outgoing
 descendant. This assesses the actual two-lane engine.
 
-Reports separate known rules, unseen rules and fresh targets. Query files retain
+Reports separate known rules and unseen rules, using targets held out from fitting. Query files retain
 the source sampling group. A deliberately distance-balanced population is useful
 for stress testing and does not estimate the natural frequency of gameplay routes.
 A bounded search failure means no route was found within the budget. It does not
@@ -86,6 +98,8 @@ Language candidates also require database-inclusive checks on the production hos
 | `*-routes/search-comparison.png` | Mean success, variation across rule cases and CPU latency. |
 | `*-routes/queries.parquet` | Per-query outcomes, budgets, lengths, sampling groups and exact answers. |
 | `recipes/`, `screening/`, `confirmation/` | Frozen settings, weights, fitting logs and checkpoints. |
+| `engine-audit/`, `policy-comparison.csv` | Engine controls and validation comparisons of search settings. |
+| `production-candidates/`, `production-cases.json` | Three complete bundles and frozen live-database benchmark queries. |
 | `final-selection.json` | Selection decision recorded before final assessment. |
 | `serving-candidate/serving.json` | One model and checksummed background/adjacency assets. |
 

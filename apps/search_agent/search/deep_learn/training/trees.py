@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import torch
 from pydantic import PositiveInt
 from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
 from sklearn.ensemble import (
+    ExtraTreesRegressor,
     HistGradientBoostingClassifier,
     HistGradientBoostingRegressor,
 )
+from sklearn.linear_model import Ridge
 
 from search_agent.search.deep_learn.artifacts import metrics_json, sha256_file
 from search_agent.search.deep_learn.data.loaders import CostDataModule
@@ -39,6 +42,10 @@ class TreeSettings(BaseSettings):
             More leaves allow the tree to distinguish more combinations of inputs.
         iterations: Maximum boosting rounds, with validation-based early stopping.
         seed: Random seed supplied to both estimators.
+        family: Distance regressor. All families use the same reachability classifier.
+        loss: Distance objective used by boosting.
+        language: Include the three scalar language similarities alongside rules/graph.
+        ridge_alpha: Strength of L2 regularization for the ridge comparison.
     """
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
@@ -47,6 +54,10 @@ class TreeSettings(BaseSettings):
     leaves: PositiveInt = 31
     iterations: PositiveInt = 250
     seed: int = 42
+    family: Literal["boosting", "extra_trees", "ridge"] = "boosting"
+    loss: Literal["absolute_error", "squared_error"] = "squared_error"
+    language: bool = False
+    ridge_alpha: float = 10
 
 
 def fit_trees(settings: TreeSettings) -> None:
@@ -59,7 +70,12 @@ def fit_trees(settings: TreeSettings) -> None:
         raise RuntimeError("The data module did not create its partitions.")
     features, labels = (tensor.numpy() for tensor in data.dataset.tensors)
     columns = np.arange(
-        COST_FEATURE_SLICES[FeatureGroup.COSINE_SIMILARITY].start, features.shape[1]
+        (
+            COST_FEATURE_SLICES[FeatureGroup.COSINE_SIMILARITY].start
+            if settings.language
+            else COST_FEATURE_SLICES[FeatureGroup.LEMMATIZED].start
+        ),
+        features.shape[1],
     )
     selected = features[:, columns]
     train, validation, _ = (indices.numpy() for indices in data.indices)
@@ -69,18 +85,33 @@ def fit_trees(settings: TreeSettings) -> None:
     )
 
     # Explicit goal-held-out validation prevents internal random stopping splits from leaking targets.
-    distance = HistGradientBoostingRegressor(
-        loss="absolute_error",
-        max_iter=settings.iterations,
-        max_leaf_nodes=settings.leaves,
-        random_state=settings.seed,
-    )
-    distance.fit(
-        selected[reachable_train],
-        labels[reachable_train],
-        X_val=selected[reachable_validation],
-        y_val=labels[reachable_validation],
-    )
+    match settings.family:
+        case "boosting":
+            distance = HistGradientBoostingRegressor(
+                loss=settings.loss,
+                max_iter=settings.iterations,
+                max_leaf_nodes=settings.leaves,
+                random_state=settings.seed,
+            )
+            distance.fit(
+                selected[reachable_train],
+                labels[reachable_train],
+                X_val=selected[reachable_validation],
+                y_val=labels[reachable_validation],
+            )
+        case "extra_trees":
+            distance = ExtraTreesRegressor(
+                n_estimators=64,
+                max_depth=16,
+                min_samples_leaf=16,
+                max_features=0.7,
+                n_jobs=1,
+                random_state=settings.seed,
+            )
+            distance.fit(selected[reachable_train], labels[reachable_train])
+        case "ridge":
+            distance = Ridge(alpha=settings.ridge_alpha)
+            distance.fit(selected[reachable_train], labels[reachable_train])
     classifier = HistGradientBoostingClassifier(
         max_iter=settings.iterations,
         max_leaf_nodes=settings.leaves,
@@ -97,6 +128,7 @@ def fit_trees(settings: TreeSettings) -> None:
         reachability=classifier,
         columns=columns,
         structural_width=features.shape[1] - COST_FEATURE_COUNT,
+        graph_columns=data.structural_schema,
     )
 
     # Record the same partition IDs and comparable metrics as the neural queue.
@@ -123,7 +155,7 @@ def fit_trees(settings: TreeSettings) -> None:
                 if settings.data.structural_path
                 else None,
                 "structural_schema": data.structural_schema,
-                "regression_rounds": distance.n_iter_,
+                "regression_rounds": getattr(distance, "n_iter_", None),
                 "classification_rounds": classifier.n_iter_,
             },
             indent=2,

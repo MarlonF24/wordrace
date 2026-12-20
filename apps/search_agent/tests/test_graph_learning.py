@@ -103,6 +103,18 @@ def test_explicit_id_splits_keep_ranking_partners_out_of_held_out_rows(
     assert all(int(data.ranking_partners[row]) in training for row in training)
     assert len(next(iter(data.train_dataloader()))) == 4
     assert len(next(iter(data.val_dataloader()))) == 2
+    # Sampling ablations keep assessment rows unchanged and cap fitting volume deterministically.
+    metadata["kinds"] = torch.arange(60) % 2
+    torch.save(metadata, examples)
+    filtered = CostDataModule(
+        data.settings.model_copy(
+            update={"training_cohorts": (0,), "max_training_rows": 5}
+        )
+    )
+    filtered.setup()
+    assert filtered.indices is not None and len(filtered.indices[0]) == 5
+    torch.testing.assert_close(filtered.indices[1], data.indices[1])
+    torch.testing.assert_close(filtered.indices[2], data.indices[2])
     metadata["dataset_sha256"] = "other"
     torch.save(metadata, examples)
     with pytest.raises(ValueError, match="different dataset"):

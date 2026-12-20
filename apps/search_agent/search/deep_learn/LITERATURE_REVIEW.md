@@ -1,92 +1,248 @@
-# Search methods relevant to WordRace
+# Research directions for general WordRace search
 
-This focused review connects published methods to the current experiments. It is
-not an exhaustive survey or evidence that one method is best for WordRace.
-Published speedups on other graphs must be measured again on our graph and CPU.
+The goal is fast, reliable routes under arbitrary dictionary-field, contextual
+part-of-speech and word-form settings. A useful model must improve complete search,
+fit on the shared 6 GB production host and retain the same feature meanings between
+training and serving. The completed evidence is summarized in
+[EXPERIMENT_HISTORY.md](EXPERIMENT_HISTORY.md).
 
-## The problem we need to solve
+## Establish a matched search comparison first
 
-WordRace asks for a directed path through a dictionary graph. Game settings choose
-which links are legal. Search must return the actual sequence of words, handle
-unreachable destinations, and fit alongside other services on a server with about
-6 GB of total memory. Directed start-to-target search and the collide meeting
-objective require separate evaluation. The present experiments cover the former.
+The recent general round did not benchmark the deployed language model. Its
+unlearned control uses zero remaining-distance estimates, which produces uniform-cost
+search. In unit-cost graphs this explores by path length, like breadth-first search.
+Earlier profile-specific experiments used a different evaluator and different graph
+inputs. Their scores cannot be compared directly with the new results.
 
-Relevant research includes learned search heuristics, distance indexes for large
-networks, and shortest paths restricted to selected edge types. A search method
-that performs well on road maps need not perform well on dictionary links. A
-method that estimates distance accurately need not make efficient search decisions.
+Before selecting another architecture, compare the deployed model, zero heuristic,
+current shared-graph model and an exact-distance oracle on the same regular queries.
+An oracle uses exact remaining distances from reverse BFS, excluding that offline
+computation from scoring latency. It establishes how much the search could gain
+from an ideal heuristic under the chosen expansion budget. Audit legal returned
+edges, source/target direction, score order, missing inputs and routes longer than
+seven moves. Report solved fraction by true distance, first-solution time, full
+request time, expansions and number of words scored. Search can keep working after
+finding a route, so first-solution and full-request time measure different behavior.
 
-## Approaches and their applicability
+A small diagnostic can also separate missing information from insufficient training:
+train the same regressor on the same rows with background reference inputs and with
+exact rule-filtered reference inputs. The latter is an offline diagnostic, rather
+than an arbitrary-rule serving proposal. Earlier rounds changed both graph scope
+and target count, so their difference cannot isolate either cause.
 
-| Work | Main mechanism | What it suggests for WordRace | Important limit |
-| --- | --- | --- | --- |
-| [Goldberg and Harrelson, Computing the Shortest Path: A* Search Meets Graph Theory](https://www.microsoft.com/en-us/research/publication/computing-the-shortest-path-a-search-meets-graph-theory/) | Store distances to and from landmarks, then use triangle inequalities as lower bounds during directed A*. | This is the foundation of our ALT control. Reference coverage and bidirectional search deserve explicit comparisons. | Their strong road-network results do not establish effectiveness on our graph. More references cost memory. |
-| [Pándy et al., Learning Graph Search Heuristics, 2022](https://proceedings.mlr.press/v198/pandy22a/pandy22a.pdf) | PHIL collects search trajectories and exact distance labels, then learns a heuristic using graph representations and memory of explored nodes. | Training examples from actual search can address mistakes that random word pairs miss. We can first test this data-generation idea with existing models. | The full architecture uses a GNN and search-dependent memory. It is a larger change than collecting better examples. Their principal formulation uses greedy best-first search. |
-| [Garrett et al., Learning to Rank for Synthesizing Planning Heuristics, 2016](https://ijcai.org/proceedings/2016/438) | Learn the ordering of states in a planning problem instead of minimizing distance error alone. | Compare decisions among states that actually compete during a search. | Our search combines distance already traveled with estimated remaining distance. Arbitrary transformations preserving the order of the heuristic alone can change that combined priority. Our existing sibling-ranking trials did not establish a benefit. |
-| [Zaheer et al., Deep Sets, 2017](https://papers.neurips.cc/paper_files/paper/2017/hash/f22e4747da1aa27e363d86d40ff442fe-Abstract.html) | Encode elements with shared weights and combine them so their ordering does not affect the result. | Treat each reference word's measurements as one element. This motivates the independent-reference pooling control. | It provides a design principle, rather than evidence of better pathfinding. Our mean/max pooling variant is not a reproduction of every architecture in the paper. |
-| [Lee et al., Set Transformer, 2019](https://proceedings.mlr.press/v97/lee19d.html) | Use attention to model interactions among elements of a set. | Reference attention can combine evidence across references while remaining independent of reference order. | Our one-layer attention plus mean/max pooling is a related design, not a full reproduction. Attention overhead must be measured on the production CPU. |
-| [Wang and Isola, On the Learning and Learnability of Quasimetrics, 2022](https://arxiv.org/abs/2206.15478) | Learn distance representations that permit asymmetry and obey the triangle inequality. | Directed distance has useful mathematical structure that our unconstrained regression heads do not enforce. | Structural guarantees do not automatically make predictions lower bounds on true graph distances. Unreachable pairs and multiple rule profiles need explicit treatment. |
-| [Wang and Isola, Improved Representation of Asymmetrical Distances with Interval Quasimetric Embeddings, 2022](https://arxiv.org/abs/2211.15120) | IQE provides another parameterization of asymmetric distances, with approximation and efficiency experiments. | A structured distance head is a concrete alternative to simply enlarging an MLP or transformer. | Its graph experiments do not establish performance on our full dictionary, arbitrary game rules, or bounded searches. It remains an untested candidate here. |
-| [Akiba et al., Pruned Landmark Labeling, 2013](https://arxiv.org/pdf/1304.4661) | Precompute pruned distance labels so two vertices' labels answer an exact distance query. | Exact indexing is a serious alternative for a fixed rule profile. Section 6 covers directed graphs and path reconstruction. | Main performance experiments treat graphs as undirected. Directed labels, path information, construction memory and multiple profiles require separate measurements. |
-| [Cauvi et al., Landmark Hub Labeling, 2024](https://drops.dagstuhl.de/entities/document/10.4230/OASIcs.ATMOS.2024.1) | Improve the space/query-time tradeoff of exact hub-based distance labels. | There are alternatives between storing every pairwise distance and repeatedly traversing the whole graph. | Reduced labels on benchmark graphs do not establish that the index fits our shared server. |
-| [Hassan et al., Graph Indexing for Shortest-Path Finding over Dynamic Sub-Graphs, 2016](https://www.cs.purdue.edu/homes/aref/papers/sigmod2016.pdf) | Partition by edge labels and reuse indexed subpaths when answering queries allowing selected labels. | This directly addresses the difficulty of game settings changing the legal graph. | Its implementation relies on bounded reuse of subpaths. Cross-query caching is outside our current priority. Transfer to our particular lexical/POS rules needs validation. |
-| [Cohen et al., FastMap for Shortest Path Computations, 2018](https://www.ijcai.org/Proceedings/2018/198) | Build a geometric embedding that supplies admissible search heuristics. | It illustrates that graph geometry can supply useful distance information without sentence embeddings. | The stated method applies to undirected graphs. Applying a symmetric distance directly would discard direction. |
+Choose search priorities on validation: accumulated moves plus the estimate, a
+small set of increased heuristic weights, and greedy ordering by the estimate.
+A stronger weight changes the preference for short paths versus reaching the goal
+quickly. All comparisons must retain legal paths and measure excess route length.
+There is no general guarantee that a learned estimate is a lower bound.
 
-## Implications for the next experiments
+Also compare distance-only ordering with a small validation-selected penalty for
+predicted unreachability. This uses the already trained classifier as a soft
+preference. Class balancing can affect probability calibration, and the current
+unseen-rule classifier makes errors. Do not remove legal candidates solely because
+that classifier predicts they are unreachable.
 
-The strongest immediate data experiment is to retain states that the current
-search actually encounters. For each training target, reverse BFS already gives
-the exact remaining distance of every word. Collecting additional competing
-states therefore does not require a separate exact search from every neighbour.
-Compare a matched amount of this data against the existing sampling scheme.
-Keep validation and test targets excluded from training-data collection.
+## Train on the choices made during search
 
-If testing a ranking objective again, compare candidates from the actual search
-frontier as well as siblings. Candidates from different search depths compete
-using the distance already traveled plus the estimate of distance remaining.
-Simple pairwise ranking among siblings describes only part of that decision.
-The planning literature motivates this distinction but does not prove that a new
-ranking loss will improve our current models.
+PHIL collects search trajectories and exact distance supervision, rather than
+relying exclusively on random word pairs. Its full architecture uses a graph neural
+network and memory of explored nodes. We can test its data-collection principle
+with an ordinary regressor, without implementing that whole architecture.
+[PHIL paper](https://proceedings.mlr.press/v198/pandy22a.html).
 
-The queued reference-pooling and reference-attention models test a specific
-representation hypothesis on unchanged inputs. Their shared per-reference encoder
-receives the source and target measurements together before combining references.
-They use no learned reference IDs. The control separates the benefit of that
-grouping from the additional benefit or cost of attention. Validation results
-must precede any claim that this architecture improves search.
+For each training target and rule set, one reverse BFS gives the exact remaining
+distance for every source. Run several current search policies, record candidate
+words they actually consider, and gather labels from that same distance array.
+This does not require an exact search from every neighbour or any player traffic.
+Mix these examples with random and long-distance examples so training retains
+coverage of regions that the current policy never visits.
 
-Quasimetric heads are a promising next architecture comparison. To test them
-fairly, preserve the current graph inputs, split and training budget. Explain
-which mathematical constraints are enforced by the representation, and evaluate
-whether enforcing them improves actual routes. A finite learned head requires
-separate handling of unreachable destinations. A proof about a model family is
-not a proof of admissibility on our graph.
+Initially retain distance regression and change the sampling alone. This isolates
+whether the data distribution explains poor decisions. If distance error improves
+but search still fails, compare ranking among words that compete in the actual
+pending queue. Include the moves already spent when comparing different depths.
+Sibling-only ranking would not capture those comparisons.
 
-For deployment, exact indexing should remain a benchmark rather than assuming a
-learned model is essential. Measure directed index size and construction peak
-memory for the default profile first. Include the information needed to reconstruct
-paths. A graph restricted by game rules needs a matching index or an algorithm
-designed for those restrictions. Distances on a graph with extra edges can still
-provide lower bounds, while its paths can violate the requested game rules.
+## Increase diversity along both rules and target words
 
-## How to decide between candidates
+Twelve field switches and eighteen POS switches admit a large number of combinations.
+A useful training distribution samples broadly and deliberately covers sparse
+settings, common settings and interactions. Uniform independent switches emphasize
+medium-density masks. The current variable-density sampler covers more densities,
+but only 32 mixed training families were retained, with 128 distinct initial targets.
+Neither number has been established as sufficient.
 
-Retain the tree as a serious candidate. In the completed fixed-candidate test it
-has slightly lower mean distance error than the selected attention model. The
-attention model solves more pooled reachable queries within 500 expansions, but
-the paired target-bootstrap interval for that difference includes zero. Neither
-measurement supports dismissing the tree.
+A targeted scaling study should compare roughly 64, 256 and 512 mixed families at
+similar total labeled-row budgets, followed by increased independent target count
+for the most promising setup. Allocate fewer targets per mask to broaden coverage,
+but guarantee usable evaluation targets for each assessed mask. Keep complete target
+IDs separate across training, validation and final testing. Hold out entire rule
+families, grouping both word forms together. Preserve evaluation under familiar
+rules with new targets as well as entirely unseen rules.
 
-Compare reachable success, correct handling of unreachable cases, returned path
-length, elapsed time and memory. Report results by rule profile, source population
-and actual distance. Count failed searches in success-versus-time plots. Keep
-confidence intervals for means distinct from ranges of individual predictions.
-Treat rows sharing a target as related observations. Final production selection
-also needs measurements on the ARM CPU and a serving design that fits alongside
-the other services.
+Paired nested masks offer another useful constraint: permitting extra edges can only
+shorten the true distance between a reachable source/target pair. Compare predictions
+under restrictive and more permissive masks for the same pair. A consistency loss
+could discourage contradictions. This ordering applies within one word-form setting.
+The raw and base-form graphs are not generally nested.
 
-The immediate priority is to finish the queued comparisons and inspect their
-search failures. Then test search-derived training data and a structured directed
-distance head. An exact-index feasibility measurement is a separate engineering
-comparison. This review does not justify launching every architecture at once.
+## Add information about paths permitted by the rules
+
+Degrees, clustering, PageRank and community membership summarize a vertex or region.
+They do not necessarily reveal whether the particular route to the target survives
+filtering. Adding many such statistics should follow evidence from failed-query
+analysis, rather than assuming that a longer feature vector helps.
+
+Before dismissing exact counts on speed grounds, measure their preparation separately.
+The current pair lookup recomputes the target's filtered counts in every batch.
+Prepare fixed-target information once per request and measure how often improved
+paths cause the same word to be scored again. Query-local reuse can reduce repeated
+work without changing feature semantics. It will not eliminate the cost of scanning
+many previously unseen candidates, which is why the histogram comparison still matters.
+
+The first inexpensive feature experiment is a per-word histogram of relation labels.
+A label keeps dictionary field and contextual POS together, matching the current
+joint filtering. Projecting that histogram through the requested mask can describe
+how much of a word's connectivity remains. These are counts of labeled relations,
+which can count one neighbour multiple times. Their meaning differs from exact
+unique-neighbour degree. Compare quality and runtime before replacing existing counts.
+
+A more informative, bounded experiment is to retain a few path witnesses to and from
+reference words. A witness records an actual path's length and the fields/POS tags
+it requires. At prediction time, a bit-mask check decides whether the current rules
+permit that path. Compatible source-to-reference and reference-to-target witnesses
+supply evidence of a complete legal route. Shared-graph distances still supply
+information about the graph containing every permitted edge.
+
+This direction has direct literature support. Bonchi et al. study distances restricted
+to selected edge labels and retain useful combinations of required labels, addressing
+the exponential number of possible constraints. Hassan et al. study shortest paths
+on subgraphs selected by labels using partitioned subpaths. Their cross-query cache
+is not required for the proposed fixed-size witness-feature experiment.
+[Distance oracles in edge-labeled graphs](https://openproceedings.org/EDBT/2014/paper_269.pdf),
+[Graph indexing over dynamic subgraphs](https://www.cs.purdue.edu/homes/aref/papers/sigmod2016.pdf).
+
+A bounded witness table would be an adaptation requiring directed-graph tests, not
+an exact implementation of those indexes. A missing witness means unknown, not
+unreachable. Each retained path must use concrete joint relation labels so that
+alternatives on one edge cannot be mixed incorrectly. Limiting witnesses sacrifices
+coverage while preserving validity of the paths that remain.
+
+Memory must be budgeted before construction. For one million vertices, eight
+references, two directions, two word forms and two eight-byte witnesses per entry,
+the arrays alone require about 488 MiB. This excludes background arrays, adjacency,
+word lookup and model working memory. Start with a smaller graph/reference count,
+measure useful-path coverage and construction cost, then decide whether to scale.
+
+## Keep classical regression as a primary baseline
+
+The existing profile-specific experiments already made gradient boosting competitive.
+On the new general inputs, start with histogram gradient boosting using squared-error
+and absolute-error objectives, plus a regularized linear model as a cheap control.
+Extra Trees is secondary because the earlier comparison had worse latency. Use the
+same training rows and target-held-out stopping set for every model. Select models
+by search success and runtime rather than distance error alone.
+
+Published tabular benchmarks support taking boosted trees seriously, without proving
+that trees will win on WordRace. Their conclusions concern particular datasets and
+budget regimes. Our graph features, arbitrary masks and route-search objective need
+their own comparison.
+[Grinsztajn et al.](https://arxiv.org/abs/2207.08815),
+[scikit-learn histogram boosting](https://scikit-learn.org/stable/modules/generated/sklearn.ensemble.HistGradientBoostingRegressor.html).
+
+## IQE is a justified structured-distance experiment
+
+An interval quasimetric embedding, or IQE, represents directed distances. It permits
+different distances from A to B and B to A, gives zero distance from a representation
+to itself, and obeys the triangle inequality. These are useful properties of shortest
+path distance on reachable directed pairs. A finite head still needs a separate
+classifier for unreachable pairs.
+
+The authors provide the official `torchqmet.IQE` PyTorch component. Their experiments
+include a directed web graph with approximately 685,000 vertices and 7.6 million
+edges, making this a more relevant architecture candidate than an arbitrary increase
+in transformer size. This evidence does not establish effectiveness under WordRace
+rule filtering or its bounded search budget.
+[IQE paper and experiments](https://www.tongzhouwang.info/interval_quasimetric_embedding/),
+[official implementation](https://github.com/quasimetric-learning/torch-quasimetric).
+
+`models.quasimetric.IQEDistanceModel` uses one shared deterministic encoder
+f(word_features, rules) for both endpoints. For each fixed rule set, the same word
+has the same representation in every pair. Per-word language and graph inputs may
+be included. Pair-dependent similarity scores, same-component flags and pair bounds
+are excluded from the distance encoder. Separate source/target encoders, dropout
+between the endpoint calls or arbitrary corrections after IQE would undermine the
+intended structural guarantee. Reachability is predicted separately.
+
+The dependency is pinned to official commit
+`0365394d4ecbd614f38775787af724d8b142c9d2`. The package defaults to `maxmean`, a
+learned convex combination of component maximum and mean. `sum` is a useful second
+controlled setting. Latent width must be divisible by the number of coordinates
+per component. Use the library implementation rather than rewriting the interval
+union calculation.
+
+The official component passes CPU forward/backward checks in this environment.
+Its TorchScript implementation emits a warning about support under Python 3.14.
+GPU behavior, CPU serving latency and production ARM loading still require checks.
+The integrated model is an experimental candidate, not an already trained improvement.
+Compare a shared-endpoint MLP against IQE on identical endpoint inputs to distinguish
+the structured head's value from the change in inputs. Do not spend a large tuning
+budget before establishing search gains.
+
+## Keep NLP changes targeted
+
+The weak incremental value of current language vectors does not establish that
+all language information is useless. A word's name encoded by a sentence model
+can differ from a representation of its dictionary definitions and senses. If
+failure analysis finds a semantic distinction missing from graph inputs, compare
+an embedding of the actual entry text against the existing word vector using the
+same training rows and graph features. Account for offline encoding cost, stored
+vector size and serving latency.
+
+A pair transformer can learn interactions between the two representations, but
+it cannot recover every rule-filtered connection absent from its inputs. It also
+changes each word's representation depending on its partner. Such pair-dependent
+representations should therefore be a separate ordinary regression comparison,
+rather than being placed before IQE while claiming its global distance properties.
+Language re-encoding and larger transformers are lower priorities than the matched
+search audit, data distribution and rule-sensitive path information.
+
+## Collide needs a different objective
+
+Regular distance to the opposite root is a weak proxy for meeting anywhere. In the
+current validation, shared-graph directed heuristics substantially reduce Collide
+success relative to zero heuristic. Their opposite-root bias can also make lane
+selection unbalanced. Better ordinary distance regression alone may preserve this
+failure.
+
+First compare balanced lane expansion with the current score-based lane selection
+on fixed Collide queries. An eventual learned policy should condition on what the
+opposite lane has discovered. For a fixed opposite discovered set T with known
+path costs g(t), a useful reference value at candidate v is
+min over t in T of d(v,t) + g(t). A multi-source reverse shortest-path computation
+can label that fixed snapshot. The set changes during search, so training and serving
+must explicitly represent that state rather than treating this as a static pair score.
+This is a proposed objective requiring experiments, not an established Collide oracle
+for the complete changing search process.
+
+Do not assume the minimum combined distance to any meeting vertex is itself a
+quasimetric on the two roots. It can violate the triangle inequality on directed
+graphs. IQE is therefore primarily a regular-distance experiment. Any combined model
+would need an explicit mode/state input and separately assessed outputs, while still
+serving every valid field/POS mask through one configured model.
+
+## Order of the next experiments
+
+1. Establish matched production-model, zero and oracle comparisons. Diagnose regular
+   failures and the Collide lane-selection/objective mismatch.
+2. Compare boosting and a small MLP on current inputs, using the same evaluator.
+3. Test broader masks/targets and search-derived examples with fixed model capacity.
+4. Test inexpensive relation histograms and a bounded path-witness prototype. Measure
+   feature preparation and RAM alongside search quality.
+5. Compare the shared-endpoint MLP and official IQE head on the best feasible inputs.
+   Revisit language features only when their incremental value survives this comparison.
+
+Freeze selection before final-test access. Use target-grouped uncertainty estimates
+and separate rule/cohort results. Select on regular and actual Collide performance,
+path length, latency and resource limits. A rules-only winner is evidence that the
+word-specific guidance did not help that comparison, not a successful learned model.

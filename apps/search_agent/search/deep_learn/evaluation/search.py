@@ -4,42 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
-from collections.abc import Callable, Collection
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import polars as pl
 import torch
-from pydantic import BaseModel, ConfigDict
-from sqlalchemy.ext.asyncio import AsyncSession
+from pydantic import BaseModel, ConfigDict, Field
 from torch import Tensor
 
-from search_agent.db import SelectableLexicalKey, WinkPosTag
-from search_agent.search.contracts import EdgeConstraints
+from search_agent.search.contracts import SearchPolicies
 from search_agent.search.deep_learn.artifacts import sha256_file
 from search_agent.search.deep_learn.data.route_examples import RuleCase
-from search_agent.search.deep_learn.features.encoding import PairInputEncoder
+from search_agent.search.deep_learn.evaluation.engine import (
+    SearchPolicy,
+    VertexHeuristic,
+    search_case,
+)
 from search_agent.search.deep_learn.features.lookup import (
     GraphFeatureLookup,
     GraphFeatureSettings,
 )
-from search_agent.search.deep_learn.models.bundles import load_model
-from search_agent.search.deep_learn.serving.predictor import PREDICTION_BATCH_SIZE
+from search_agent.search.deep_learn.models.bundles import load_inference
 from search_agent.search.network_analysis import load_network
-from search_agent.search.scoring import (
-    AStarScorer,
-    Heuristic,
-    NodeScores,
-    SearchNode,
-    TargetBoundScorer,
-)
-from search_agent.search.search import (
-    GeneralizedShortestPathSearch,
-    NodePair,
-    SearchEdge,
-)
 
 
 @lru_cache(maxsize=8)
@@ -61,6 +49,10 @@ class Candidate(BaseModel):
     directory: Path
     features: GraphFeatureSettings | None
     language: bool = False
+    weights: Path = Path("candidate_model.pt")
+    control: bool = False
+    search: SearchPolicies = Field(default_factory=SearchPolicies)
+    missing_language_vectors: Literal["zero", "unavailable"] = "zero"
 
 
 def load_candidate(directory: Path) -> Candidate:
@@ -78,7 +70,7 @@ def predict_rows(
     if candidate.features:
         spec = candidate.features
         extra = torch.load(
-            dataset / f"features-{spec.landmarks}-{int(spec.filtered_local)}.pt",
+            dataset / spec.dataset_filename,
             mmap=True,
             weights_only=True,
         )
@@ -86,8 +78,8 @@ def predict_rows(
             raise ValueError("Feature sidecar differs from its dataset.")
     # Check column meanings when reconstructing the trained network.
     columns = tuple(extra["schema"]) if extra else ()
-    model = load_model(
-        candidate.directory / "candidate_model.pt",
+    model = load_inference(
+        candidate.directory / candidate.weights,
         device,
         expected_graph_columns=columns,
     )
@@ -98,7 +90,7 @@ def predict_rows(
             values = base["features"][rows]
             if extra is not None:
                 values = torch.cat((values, extra["features"][rows]), dim=1)
-            result = model(values.to(device))
+            result = model.predict(values.to(device))
             costs.append(result.cost.cpu())
             probabilities.append(result.reachable_logit.sigmoid().cpu())
     return torch.cat(costs).numpy(), torch.cat(probabilities).numpy()
@@ -145,7 +137,9 @@ def prediction_report(
     # Compare identical target partitions, including across independent fitting seeds.
     for candidate in candidates[1:]:
         other = torch.load(candidate.directory / "split_indices.pt", weights_only=True)
-        if any(not torch.equal(left, right) for left, right in zip(splits, other)):
+        if any(
+            not torch.equal(left, right) for left, right in zip(splits[1:], other[1:])
+        ):
             raise ValueError("Candidate target partitions differ.")
     summaries, groups = [], []
     for scope, dataset, indices in stages:
@@ -234,181 +228,6 @@ def plot_prediction_spread(frame: pl.DataFrame, path: Path) -> None:
     plt.close(figure)
 
 
-class IdHeuristic:
-    """Score exported vertex IDs with identical numerical encoding to word serving."""
-
-    def __init__(
-        self,
-        candidate: Candidate,
-        tables: Path,
-        embeddings: np.ndarray,
-        rules: EdgeConstraints,
-    ) -> None:
-        """Load one CPU candidate and prepare shared inputs for the selected rules."""
-        self.features = (
-            GraphFeatureLookup.load(tables, candidate.features)
-            if candidate.features
-            else None
-        )
-        self.model = load_model(
-            candidate.directory / "candidate_model.pt",
-            torch.device("cpu"),
-            expected_graph_columns=self.features.schema() if self.features else (),
-        )
-        self.embeddings, self.rules, self.language = (
-            embeddings,
-            rules,
-            candidate.language,
-        )
-        self.encoder = PairInputEncoder(candidate.language)
-        self.flags = torch.tensor(
-            [
-                [
-                    float(rules.lemmatized),
-                    *(
-                        float(field in rules.available_lexical_fields)
-                        for field in SelectableLexicalKey
-                    ),
-                    *(float(pos in rules.available_pos) for pos in WinkPosTag),
-                ]
-            ]
-        )
-
-    def __call__(self, sources: np.ndarray, target: int) -> np.ndarray:
-        """Limit each numerical prediction batch to the same size used in serving."""
-        values = np.empty(len(sources), dtype=np.float32)
-        for start in range(0, len(sources), PREDICTION_BATCH_SIZE):
-            section = slice(start, start + PREDICTION_BATCH_SIZE)
-            values[section] = self._batch(sources[section], target)
-        return values
-
-    @torch.inference_mode()
-    def _batch(self, sources: np.ndarray, target: int) -> np.ndarray:
-        """Estimate remaining costs without pruning a legal move on model confidence."""
-        if not len(sources):
-            return np.empty(0, dtype=np.float32)
-        source = torch.empty((len(sources), 0))
-        target_tensor = source
-        if self.language:
-            source = torch.from_numpy(
-                np.nan_to_num(self.embeddings[sources], nan=0, posinf=0, neginf=0)
-            )
-            target_tensor = torch.from_numpy(
-                np.nan_to_num(self.embeddings[target], nan=0, posinf=0, neginf=0)
-            ).expand_as(source)
-        graph = torch.empty((len(sources), 0))
-        if self.features:
-            pairs = np.column_stack((sources, np.full(len(sources), target)))
-            graph = torch.from_numpy(self.features.pairs(pairs, self.rules))
-        result = self.model(
-            self.encoder(
-                source, target_tensor, self.flags.expand(len(sources), -1), graph
-            )
-        )
-        values = result.cost.numpy().clip(0)
-        values[sources == target] = 0
-        return values
-
-
-class ArrayHeuristic(Heuristic):
-    """Adapt numerical vertex scoring to the production engine's word-node interface."""
-
-    def __init__(
-        self, predict: Callable[[np.ndarray, int], np.ndarray], word_ids: dict[str, int]
-    ) -> None:
-        """Store CPU predictions and the exported word mapping without database access."""
-        super().__init__(is_admissible=False)
-        self.predict, self.word_ids = predict, word_ids
-
-    async def bind_target(
-        self,
-        target: SearchNode,
-        session: AsyncSession,
-        edge_constraints: EdgeConstraints,
-    ) -> TargetBoundScorer:
-        """Bind a root ID while leaving masks inside the prepared numerical predictor."""
-        target_id = self.word_ids[target.word]
-
-        async def score(nodes: Collection[SearchNode]) -> NodeScores:
-            """Return one remaining-distance estimate for each discovered path."""
-            selected = list(nodes)
-            values = self.predict(
-                np.array(
-                    [self.word_ids[node.word] for node in selected], dtype=np.int64
-                ),
-                target_id,
-            )
-            return dict(zip(selected, map(float, values)))
-
-        return score
-
-
-async def search_case(
-    graph,
-    words: list[str],
-    word_ids: dict[str, int],
-    source: int,
-    target: int,
-    heuristic,
-    budget: int,
-    mode: str,
-    seconds: float,
-) -> dict[str, object]:
-    """Use the production search engine with memory edges, budgets and an exact oracle.
-
-    The cost ceiling follows the expansion budget rather than silently excluding
-    routes longer than seven moves. Collide uses the real two-outgoing-lane search.
-    """
-    # Share one time and expansion budget across all lanes of this query.
-    started = time.perf_counter()
-    expanded = 0
-
-    async def read_links(requested):
-        """Return legal graph edges while enforcing one shared operation budget."""
-        nonlocal expanded
-        remaining = max(0, budget - expanded)
-        selected = requested[:remaining]
-        if time.perf_counter() - started >= seconds:
-            return {}, True
-        expanded += len(selected)
-        edges = {
-            word: tuple(
-                SearchEdge(words[node])
-                for node in graph.neighbors(word_ids[word], mode="out")
-            )
-            for word in selected
-        }
-        return edges, len(selected) < len(requested)
-
-    # Use the production engine with a ceiling above the allowed expansions.
-    scorer = AStarScorer(ArrayHeuristic(heuristic, word_ids))
-    search = GeneralizedShortestPathSearch(scorer=scorer, max_cost=budget + 1)
-    roots = NodePair(SearchNode(words[source], 0, 0), SearchNode(words[target], 0, 0))
-    async with AsyncSession() as session:
-        target_scores = await scorer.bind_target(
-            roots.target, session, EdgeConstraints()
-        )
-        if mode == "regular":
-            solution = await search._search_regular(
-                roots.start, words[target], read_links, target_scores
-            )
-            length = len(solution.path) - 1 if solution else None
-        else:
-            source_scores = await scorer.bind_target(
-                roots.start, session, EdgeConstraints()
-            )
-            solution = await search._search_collide(
-                roots, read_links, target_scores, source_scores
-            )
-            length = solution.start.depth + solution.target.depth if solution else None
-    return {
-        "success": solution is not None,
-        "length": length,
-        "expansions": expanded,
-        "seconds": time.perf_counter() - started,
-    }
-
-
 def route_report(
     candidates: list[Candidate],
     root: Path,
@@ -419,47 +238,82 @@ def route_report(
     budget: int,
     modes: tuple[str, ...] = ("regular",),
     fresh: Path | None = None,
+    case_limit: int | None = None,
+    include_oracle: bool = False,
+    query_counts: tuple[int, int, int] = (8, 8, 4),
 ) -> pl.DataFrame:
-    """Compare fixed cases under identical budgets, with exact directed/meeting labels."""
+    """Compare fixed cases through the production engine with each candidate's policies.
+
+    Rule cases and held-out targets are frozen independently of the models. The
+    same queries apply to every candidate. query_counts specifies random reachable,
+    distance-stratified reachable and random unreachable samples per rule case.
+    Exact reference computations and model/table loading are excluded from timing.
+    """
+    if include_oracle and modes != ("regular",):
+        raise ValueError("The directed-distance oracle is a regular-search diagnostic.")
     output.mkdir(parents=True, exist_ok=True)
-    # Fresh assessment has independent case IDs and target words.
     config = json.loads(
         ((fresh if fresh else root / "data") / "inputs.json").read_text()
     )
     cases = [RuleCase.model_validate(case) for case in config["cases"]]
-    known = root / "data/training"
-    metadata = torch.load(known / "examples.pt", weights_only=True)
+    metadata = torch.load(root / "data/training/examples.pt", weights_only=True)
     splits = torch.load(candidates[0].directory / "split_indices.pt", weights_only=True)
     goals = metadata["node_pairs"][splits[partition], 1].unique()
-    selected_cases = [
-        case
-        for case in cases
-        if case.stage == ("validation" if partition == 1 else "test")
-        or (
-            case.stage == "training"
-            and (case.identifier < 8 or case.identifier % 8 == 0)
+
+    # Include familiar rules and wholly unseen masks, with an explicit optional screening cap.
+    selected_cases = (
+        cases
+        if fresh
+        else [
+            case
+            for case in cases
+            if case.stage == ("validation" if partition == 1 else "test")
+            or (
+                case.stage == "training"
+                and (case.identifier < 8 or case.identifier % 8 == 0)
+            )
+        ]
+    )
+    if case_limit:
+        known = [case for case in selected_cases if case.stage == "training"]
+        unknown = [case for case in selected_cases if case.stage != "training"]
+        selected_cases = (
+            known[: case_limit // 2] + unknown[: case_limit - case_limit // 2]
         )
-    ]
-    if fresh:
-        selected_cases = cases
     nodes = pl.read_parquet(graph_dir / "wiktionary_nodes.parquet").sort("node_id")
     words = nodes["word"].to_list()
     word_ids = dict(zip(words, range(len(words))))
     embeddings = np.load(embeddings_path, mmap_mode="r")
+
+    # Share immutable model/table objects. Query-local feature caches are created separately.
+    providers = {
+        spec: GraphFeatureLookup.load(root / "data/tables", spec)
+        for spec in {
+            candidate.features
+            for candidate in candidates
+            if candidate.features is not None
+        }
+    }
+    prepared = [
+        (
+            candidate,
+            load_inference(
+                candidate.directory / candidate.weights,
+                torch.device("cpu"),
+                expected_graph_columns=providers[candidate.features].schema()
+                if candidate.features
+                else (),
+            ),
+        )
+        for candidate in candidates
+    ]
     frames = []
     for case in selected_cases:
         path = output / f"case-{case.identifier}.parquet"
         if path.exists():
             frames.append(pl.read_parquet(path))
             continue
-        stage = (
-            "training"
-            if case.stage == "training"
-            else ("validation" if partition == 1 else "test")
-        )
-        directory = root / "data" / stage
-        if fresh:
-            directory = fresh / "test"
+        directory = fresh / "test" if fresh else root / "data" / case.stage
         rows = torch.load(directory / "examples.pt", weights_only=True)
         labels = torch.load(directory / "dataset.pt", mmap=True, weights_only=True)[
             "labels"
@@ -468,14 +322,14 @@ def route_report(
         if not fresh:
             selected &= torch.isin(rows["node_pairs"][:, 1], goals)
         selected = selected.nonzero().flatten()
-        # Sample distinct pairs across target words, keeping random and hard groups identifiable.
+
+        # Sample distinct pairs across target words, keeping natural and hard populations identifiable.
         queries, used = [], set()
-        counts = (4, 4, 2) if budget < 500 else (8, 8, 4)
         rng = np.random.default_rng(6251 + case.identifier)
         for cohort, reachable, count in (
-            (0, True, counts[0]),
-            (1, True, counts[1]),
-            (0, False, counts[2]),
+            (0, True, query_counts[0]),
+            (1, True, query_counts[1]),
+            (0, False, query_counts[2]),
         ):
             eligible = selected[
                 (rows["kinds"][selected] == cohort)
@@ -491,39 +345,65 @@ def route_report(
                 accepted += 1
                 if accepted == count:
                     break
-        # Exact reference answers use the same legal links supplied to search.
         graph = load_network(case.constraints, graph_dir)
-        oracles = {}
+
+        # Only Collide needs two forward BFS arrays per query. Regular labels already exist.
+        oracles, reverse_distances = {}, {}
         for (source, target), row in queries:
-            regular = float(labels[row])
-            distances = np.asarray(
-                graph.distances(source=[source, target], mode="out"), dtype=np.float32
-            )
-            meeting = float((distances[0] + distances[1]).min())
-            oracles[(source, target)] = {
-                "regular": regular,
-                "collide": meeting if np.isfinite(meeting) else -1,
-            }
+            values = {"regular": float(labels[row])}
+            if "collide" in modes:
+                distances = np.asarray(
+                    graph.distances(source=[source, target], mode="out"),
+                    dtype=np.float32,
+                )
+                meeting = float((distances[0] + distances[1]).min())
+                values["collide"] = meeting if np.isfinite(meeting) else -1
+            if include_oracle and target not in reverse_distances:
+                reverse_distances[target] = np.asarray(
+                    graph.distances(source=[target], mode="in")[0], dtype=np.float32
+                )
+            oracles[(source, target)] = values
+
+        # Controls are algorithms, not replacement trained models.
         records = []
-        # Uniform-cost search is an unlearned control under the same expansion budget.
-        scorers: list[tuple[str, Callable[[np.ndarray, int], np.ndarray]]] = [
-            (
-                "breadth-first",
-                lambda sources, target: np.zeros(len(sources), dtype=np.float32),
-            )
+        experiments = [
+            ("breadth-first", None, None),
+            *[
+                (candidate.directory.name, candidate, model)
+                for candidate, model in prepared
+            ],
         ]
-        scorers.extend(
-            (
-                candidate.directory.name,
-                IdHeuristic(
-                    candidate, root / "data/tables", embeddings, case.constraints
-                ),
-            )
-            for candidate in candidates
-        )
-        for name, scorer in scorers:
+        if include_oracle:
+            experiments.append(("exact-distance-oracle", None, None))
+        for name, candidate, model in experiments:
             for mode in modes:
+                policy = (
+                    getattr(candidate.search, mode)
+                    if candidate is not None
+                    else SearchPolicy(heuristic_weight=0)
+                )
+                if name == "exact-distance-oracle":
+                    policy = SearchPolicy()
                 for (source, target), row in queries:
+                    if candidate is not None and model is not None:
+                        scorer = VertexHeuristic(
+                            model,
+                            providers[candidate.features]
+                            if candidate.features
+                            else None,
+                            embeddings,
+                            case.constraints,
+                            policy.unreachable_penalty,
+                            candidate.missing_language_vectors == "unavailable",
+                        )
+                    elif name == "exact-distance-oracle":
+                        scorer = lambda sources, goal, distances=reverse_distances: (
+                            np.nan_to_num(distances[goal][sources], posinf=1e6)
+                        )
+                    else:
+                        scorer = lambda sources, goal: np.zeros(
+                            len(sources), dtype=np.float32
+                        )
                     result = asyncio.run(
                         search_case(
                             graph,
@@ -535,6 +415,7 @@ def route_report(
                             budget,
                             mode,
                             2.0,
+                            policy,
                         )
                     )
                     exact = oracles[(source, target)][mode]
@@ -559,12 +440,10 @@ def route_report(
                         else None,
                     )
                     records.append(result)
-        del scorers
         frame = pl.DataFrame(records)
         frame.write_parquet(path)
         frames.append(frame)
         print(f"Route case {case.identifier} complete at budget {budget}.", flush=True)
-    # Give each rule case equal weight when combining successful-search fractions.
     results = pl.concat(frames, how="diagonal_relaxed")
     results.write_parquet(output / "queries.parquet")
     grouped = (
@@ -573,6 +452,8 @@ def route_report(
         .agg(
             pl.col("success").mean().alias("success_rate"),
             pl.col("extra_moves").mean(),
+            pl.col("scored_words").mean(),
+            (pl.col("first_solution_seconds").median() * 1000).alias("median_first_ms"),
             (pl.col("seconds").quantile(0.95) * 1000).alias("p95_ms"),
             pl.len().alias("reachable_queries"),
         )
@@ -584,6 +465,8 @@ def route_report(
             pl.col("success_rate").mean(),
             pl.col("p95_ms").mean(),
             pl.col("extra_moves").mean(),
+            pl.col("scored_words").mean(),
+            pl.col("median_first_ms").mean(),
             pl.col("reachable_queries").sum(),
         )
         .sort("success_rate", descending=True)

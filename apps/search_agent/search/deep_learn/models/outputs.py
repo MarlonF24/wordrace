@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import NamedTuple, Protocol, Self
 
 import torch as t
 
 from search_agent.search.deep_learn.features.language import CostLabelBatch
+from search_agent.search.deep_learn.models.config import FeatureInputs
 
 
 class CostPrediction(NamedTuple):
@@ -58,3 +61,20 @@ class CostPredictor(Protocol):
     def eval(self) -> Self:
         """Disable training-only behavior for prediction."""
         ...
+
+
+@dataclass(frozen=True)
+class InferenceModel:
+    """Keep a prepared prediction function and its required inputs together.
+
+    Attributes:
+        predict: CPU or device-specific callable returning distance/reachability.
+        features: Base feature selection and required appended graph width.
+        device: Device accepting the callable's input tensors.
+        parameter_count: Neural parameter count, or None for classical estimators.
+    """
+
+    predict: Callable[[t.Tensor], CostPrediction]
+    features: FeatureInputs
+    device: t.device
+    parameter_count: int | None

@@ -13,7 +13,7 @@ from search_agent.search.scoring import (
     AStarScorer,
     BreadthFirstScorer,
     DepthFirstScorer,
-    EmbeddingSimilarityHeuristic,
+    WordEmbeddingHeuristic,
     GreedyScorer,
     Heuristic,
     InformedScorer,
@@ -24,7 +24,6 @@ from search_agent.search.scoring import (
     UninformedScorer,
     UniformCostScorer,
     cosine_similarity,
-    negative_euclidean_distance,
 )
 from search_agent.search.search import (
     GeneralizedShortestPathSearch,

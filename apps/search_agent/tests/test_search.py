@@ -13,7 +13,7 @@ from search_agent.search.contracts import EdgeConstraints
 from search_agent.search.deep_learn.serving.predictor import WordPairPredictor
 from search_agent.search.scoring import (
     AStarScorer,
-    EmbeddingSimilarityHeuristic,
+    WordEmbeddingHeuristic,
     LearnedCostHeuristic,
     NodeScores,
     Scorer,
@@ -444,18 +444,10 @@ class SearchInvariantTests(unittest.IsolatedAsyncioTestCase):
         # Production learned and embedding heuristics remain conservative unless
         # a caller explicitly establishes admissibility.
         self.assertFalse(
-            AStarScorer(
-                LearnedCostHeuristic(AsyncMock(spec=WordPairPredictor))
-            ).is_regular_lower_bound
+            AStarScorer(LearnedCostHeuristic(AsyncMock(spec=WordPairPredictor))).is_regular_lower_bound
         )
-        self.assertFalse(
-            AStarScorer(EmbeddingSimilarityHeuristic()).is_regular_lower_bound
-        )
-        self.assertTrue(
-            AStarScorer(
-                EmbeddingSimilarityHeuristic(is_admissible=True)
-            ).is_regular_lower_bound
-        )
+        self.assertFalse(AStarScorer(WordEmbeddingHeuristic()).is_regular_lower_bound)
+        self.assertTrue(AStarScorer(WordEmbeddingHeuristic(is_admissible=True)).is_regular_lower_bound)
 
     def test_negative_expansion_budget_is_rejected(self) -> None:
         """The database-reader boundary rejects a negative word budget."""

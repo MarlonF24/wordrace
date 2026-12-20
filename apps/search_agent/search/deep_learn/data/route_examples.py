@@ -7,10 +7,13 @@ All rows use the same two unrestricted background graphs and tagged adjacency.
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import json
+import shutil
 import time
 from enum import IntEnum
+from functools import partial
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -25,6 +28,10 @@ from search_agent.db import SelectableLexicalKey, WinkPosTag
 from search_agent.search.contracts import EdgeConstraints
 from search_agent.search.deep_learn.artifacts import sha256_file
 from search_agent.search.deep_learn.data.sampled_pairs import MapCostDataset
+from search_agent.search.deep_learn.evaluation.engine import (
+    VertexHeuristic,
+    search_case,
+)
 from search_agent.search.deep_learn.features.graph import GraphFeatureIndex
 from search_agent.search.deep_learn.features.language import (
     COST_FEATURE_COUNT,
@@ -33,10 +40,22 @@ from search_agent.search.deep_learn.features.language import (
 from search_agent.search.deep_learn.features.lookup import (
     GraphFeatureLookup,
     GraphFeatureSettings,
+    RelationHistograms,
+    prepare_relation_histograms,
     prepare_tagged_edges,
 )
+from search_agent.search.deep_learn.features.paths import (
+    PathWitnesses,
+    prepare_path_witnesses,
+)
 from search_agent.search.network_analysis import load_network
-from search_agent.search.profiles import ALL_POS, COLLIDE_AVAILABLE_POS, game_profiles
+from search_agent.search.profiles import (
+    ALL_LEXICAL_FIELDS,
+    ALL_POS,
+    COLLIDE_AVAILABLE_POS,
+    GLOSSES_ONLY,
+    game_profiles,
+)
 
 
 class SourceCohort(IntEnum):
@@ -45,13 +64,31 @@ class SourceCohort(IntEnum):
     UNIFORM samples source words directly. DISTANCE_STRATIFIED samples a distance
     before choosing a source at that distance. NEXT_WORD_CHOICES pairs two outgoing
     neighbours of one parent. UNIFORM_FALLBACK replaces a missing neighbour choice
-    with an ordinary random source. Reports keep these populations separate.
+    with an ordinary random source. SEARCH_FRONTIER samples words scored during
+    an actual teacher-guided search. Reports keep these populations separate.
     """
 
     UNIFORM = 0
     DISTANCE_STRATIFIED = 1
     NEXT_WORD_CHOICES = 2
     UNIFORM_FALLBACK = 3
+    SEARCH_FRONTIER = 4
+
+
+def collect_scored_words(
+    observed: list[int], rng: np.random.Generator, vertices: np.ndarray
+) -> None:
+    """Append up to 256 sampled candidate IDs per scoring batch, bounded to 8192 IDs.
+
+    The caller owns the list and random generator for one target's search.
+    Sampling across batches retains later search decisions within a fixed budget.
+    """
+    if len(observed) < 8192:
+        observed.extend(
+            rng.choice(
+                vertices, min(256, len(vertices), 8192 - len(observed)), replace=False
+            ).tolist()
+        )
 
 
 class ExampleMetadata(TypedDict):
@@ -86,6 +123,7 @@ def sample_goal_rows(
     eligible_mask: np.ndarray,
     count: int,
     rng: np.random.Generator,
+    distances: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Label random sources, distance-balanced sources, and actual outgoing moves.
 
@@ -104,9 +142,10 @@ def sample_goal_rows(
     Source sampling is with replacement. Repeated rows remain visible.
     """
     # One reversed search labels every source, including all of their neighbours.
-    distances = np.asarray(
-        graph.distances(source=[goal], mode="in")[0], dtype=np.float32
-    )
+    if distances is None:
+        distances = np.asarray(
+            graph.distances(source=[goal], mode="in")[0], dtype=np.float32
+        )
     pool = eligible[eligible != goal]
     random_count, balanced_count = count // 2, count // 4
     sources = rng.choice(pool, size=random_count).tolist()
@@ -192,6 +231,15 @@ class RouteDataSettings(BaseSettings):
         rules_path: Optional frozen RuleCase list for a final fresh-target assessment.
         exclude_goals: Optional saved goal IDs excluded when sampling fresh targets.
         seed: Seed for frozen masks, goals and row sampling.
+        shared_tables: Read-only existing background/tagged arrays copied without recomputing graph measurements.
+        include_path_witnesses: Add bounded, labeled reference paths that can be
+            checked against arbitrary request masks. See features.paths.PathWitnesses.
+        include_relation_histograms: Prepare projected relation-count feature comparisons.
+        teacher_model: Frozen previous graph-only model for collecting search examples.
+        traced_targets_per_rule: Targets whose first quarter of random rows is replaced
+            by candidates considered during an actual teacher-guided search.
+        all_dictionary_words: Permit multi-word entries and sample targets using any
+            incoming background links, including a small share of isolated targets.
     """
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
@@ -207,6 +255,12 @@ class RouteDataSettings(BaseSettings):
     rules_path: Path | None = None
     exclude_goals: Path | None = None
     seed: int = 3127
+    shared_tables: Path | None = None
+    include_relation_histograms: bool = False
+    include_path_witnesses: bool = False
+    teacher_model: Path | None = None
+    traced_targets_per_rule: int = Field(default=0, ge=0)
+    all_dictionary_words: bool = False
 
 
 def rule_cases(settings: RouteDataSettings) -> list[RuleCase]:
@@ -223,7 +277,7 @@ def rule_cases(settings: RouteDataSettings) -> list[RuleCase]:
     for rules in game_profiles().values():
         family = rules.model_copy(update={"lemmatized": False})
         if family not in seen:
-            families.append(("training", family, settings.goals))
+            families.append(("training", family, min(128, settings.goals)))
             seen.add(family)
     for index, field in enumerate(SelectableLexicalKey):
         family = EdgeConstraints(
@@ -235,6 +289,16 @@ def rule_cases(settings: RouteDataSettings) -> list[RuleCase]:
             families.append(("training", family, min(64, settings.goals)))
             seen.add(family)
 
+    for pos in WinkPosTag:
+        for fields in (ALL_LEXICAL_FIELDS, GLOSSES_ONLY):
+            family = EdgeConstraints(
+                lemmatized=False,
+                available_lexical_fields=fields,
+                available_pos=frozenset({pos}),
+            )
+            if family not in seen:
+                families.append(("training", family, min(16, settings.goals)))
+                seen.add(family)
     # Mix sparse/dense field choices and both familiar and new POS restrictions.
     rng = np.random.default_rng(settings.seed)
     fields, positions = list(SelectableLexicalKey), list(WinkPosTag)
@@ -246,7 +310,7 @@ def rule_cases(settings: RouteDataSettings) -> list[RuleCase]:
     for stage in stages:
         while True:
             field_probability = rng.uniform(0.1, 0.9)
-            pos_probability = rng.uniform(0.4, 1)
+            pos_probability = rng.uniform(0.05, 0.95)
             selected_fields = frozenset(
                 field for field in fields if rng.random() < field_probability
             )
@@ -268,7 +332,7 @@ def rule_cases(settings: RouteDataSettings) -> list[RuleCase]:
                         family,
                         min(32, settings.goals)
                         if stage == "training"
-                        else settings.goals,
+                        else min(128, settings.goals),
                     )
                 )
                 break
@@ -290,6 +354,16 @@ def prepare_tables(settings: RouteDataSettings, vertices: int) -> None:
     """Reuse verified unrestricted background arrays and build one tagged edge store."""
     tables = settings.output_dir / "tables"
     tables.mkdir(exist_ok=True)
+    # Reuse immutable arrays while keeping new relation files in this round's directory.
+    if settings.shared_tables is not None:
+        origin = json.loads((settings.shared_tables.parent / "inputs.json").read_text())
+        for name, filename in (
+            ("nodes_sha256", "wiktionary_nodes.parquet"),
+            ("edges_sha256", "wiktionary_edges.parquet"),
+        ):
+            if origin[name] != sha256_file(settings.graph_dir / filename):
+                raise ValueError("Shared tables describe a different dictionary graph.")
+        shutil.copytree(settings.shared_tables, tables, dirs_exist_ok=True)
     for name in ("raw", "lemma"):
         target = tables / f"{name}.npz"
         if not target.exists():
@@ -309,6 +383,44 @@ def prepare_tables(settings: RouteDataSettings, vertices: int) -> None:
         (tables / "tagged" / "complete.json").write_text(
             json.dumps({"seconds": time.monotonic() - started})
         )
+
+    if settings.include_relation_histograms:
+        prepare_relation_histograms(tables, vertices)
+    if settings.include_path_witnesses:
+        prepare_path_witnesses(settings.graph_dir, tables, min(8, settings.landmarks))
+
+
+def feature_variants(settings: RouteDataSettings) -> list[GraphFeatureSettings]:
+    """Define matched feature files without constructing unused combinations."""
+    result = [
+        GraphFeatureSettings(landmarks=count, filtered_local=local)
+        for count in sorted({min(8, settings.landmarks), settings.landmarks})
+        for local in (False, True)
+    ]
+    if settings.include_relation_histograms:
+        result.extend(
+            GraphFeatureSettings(
+                landmarks=count, filtered_local=False, relation_histograms=True
+            )
+            for count in sorted({min(8, settings.landmarks), settings.landmarks})
+        )
+    if settings.include_path_witnesses:
+        result.extend(
+            GraphFeatureSettings(
+                landmarks=count, filtered_local=False, witness_references=min(8, count)
+            )
+            for count in sorted({min(8, settings.landmarks), settings.landmarks})
+        )
+        if settings.include_relation_histograms:
+            result.append(
+                GraphFeatureSettings(
+                    landmarks=settings.landmarks,
+                    filtered_local=False,
+                    relation_histograms=True,
+                    witness_references=min(8, settings.landmarks),
+                )
+            )
+    return result
 
 
 def assemble(settings: RouteDataSettings, cases: list[RuleCase], stage: str) -> None:
@@ -362,39 +474,43 @@ def assemble(settings: RouteDataSettings, cases: list[RuleCase], stage: str) -> 
     )
 
     # Each ablation uses its own lower bound, including the eight-reference control.
-    for count in sorted({min(8, settings.landmarks), settings.landmarks}):
-        for local in (False, True):
-            spec = GraphFeatureSettings(landmarks=count, filtered_local=local)
-            provider = GraphFeatureLookup.load(settings.output_dir / "tables", spec)
-            schema = provider.schema()
-            matrix = np.lib.format.open_memmap(
-                directory / f"features-{count}-{int(local)}.npy",
-                mode="w+",
-                dtype=np.float32,
-                shape=(rows, len(schema)),
-            )
-            for position, case in enumerate(selected):
-                shard = settings.output_dir / "shards" / str(case.identifier)
-                section = slice(offsets[position], offsets[position + 1])
-                background = np.load(shard / f"background-{count}.npy", mmap_mode="r")
-                matrix[section, : background.shape[1]] = background
-                if local:
-                    matrix[section, background.shape[1] :] = np.load(
-                        shard / "local.npy", mmap_mode="r"
-                    )
-            matrix.flush()
-            torch.save(
-                {
-                    "dataset_sha256": digest,
-                    "features": torch.from_numpy(matrix),
-                    "schema": list(schema),
-                    "feature_scope": "unrestricted_background_plus_rule_filtered_local",
-                    "spec": spec.model_dump(),
-                },
-                directory / f"features-{count}-{int(local)}.pt",
-            )
-            del matrix, provider
-            gc.collect()
+    for spec in feature_variants(settings):
+        provider = GraphFeatureLookup.load(settings.output_dir / "tables", spec)
+        schema = provider.schema()
+        path = directory / spec.dataset_filename
+        matrix = np.lib.format.open_memmap(
+            path.with_suffix(".npy"),
+            mode="w+",
+            dtype=np.float32,
+            shape=(rows, len(schema)),
+        )
+        for position, case in enumerate(selected):
+            shard = settings.output_dir / "shards" / str(case.identifier)
+            section = slice(offsets[position], offsets[position + 1])
+            blocks = [
+                np.load(shard / f"background-{spec.landmarks}.npy", mmap_mode="r")
+            ]
+            if spec.filtered_local:
+                blocks.append(np.load(shard / "local.npy", mmap_mode="r"))
+            if spec.relation_histograms:
+                blocks.append(np.load(shard / "relations.npy", mmap_mode="r"))
+            if spec.witness_references:
+                blocks.append(np.load(shard / "paths.npy", mmap_mode="r"))
+            matrix[section] = np.column_stack(blocks)
+        matrix.flush()
+        torch.save(
+            {
+                "dataset_sha256": digest,
+                "features": torch.from_numpy(matrix),
+                "schema": list(schema),
+                "feature_scope": "unrestricted_background_plus_rule_filtered_local",
+                "spec": spec.model_dump(),
+            },
+            path,
+        )
+        del matrix, provider
+        path.with_suffix(".npy").unlink()
+        gc.collect()
     (directory / "ready.json").write_text(
         json.dumps({"rows": rows, "dataset_sha256": digest})
     )
@@ -455,10 +571,16 @@ def generate(settings: RouteDataSettings) -> None:
     )
     if not np.array_equal(nodes["node_id"].to_numpy(), np.arange(len(nodes))):
         raise ValueError("Vertex IDs must be contiguous and zero based.")
-    eligible = np.flatnonzero(~nodes["word"].str.contains(r"\s").to_numpy())
+    eligible = (
+        np.arange(len(nodes))
+        if settings.all_dictionary_words
+        else np.flatnonzero(~nodes["word"].str.contains(r"\s").to_numpy())
+    )
     valid = np.zeros(len(nodes), dtype=bool)
     valid[eligible] = True
     embeddings = np.load(settings.embeddings, mmap_mode="r")
+    words = nodes["word"].to_list()
+    word_ids = dict(zip(words, range(len(words)))) if settings.teacher_model else {}
     # Prepare the shared background indices and compact relation store once.
     prepare_tables(settings, len(nodes))
     tables = GraphFeatureLookup.load(
@@ -473,23 +595,59 @@ def generate(settings: RouteDataSettings) -> None:
             landmarks=min(8, settings.landmarks), filtered_local=False
         ),
     )
+    histograms = (
+        RelationHistograms.load(root / "tables/relations")
+        if settings.include_relation_histograms
+        else None
+    )
+    witnesses = (
+        PathWitnesses.load(root / "tables/paths")
+        if settings.include_path_witnesses
+        else None
+    )
+    teacher = None
+    if settings.teacher_model is not None:
+        from search_agent.search.deep_learn.models.bundles import load_inference
+
+        teacher = load_inference(
+            settings.teacher_model,
+            torch.device("cpu"),
+            expected_graph_columns=tuple(
+                "background_" + name for name in tables.raw.schema(settings.landmarks)
+            ),
+        )
     # Sample targets independently of candidate fitting and reuse them across rule cases.
     goals_path = root / "goals.npy"
     if not goals_path.exists():
-        graph = load_network(
-            game_profiles()["normal-glosses-lemma"], settings.graph_dir
-        )
-        candidates = eligible[np.asarray(graph.degree(mode="in"))[eligible] > 0]
+        graph = None
+        if settings.all_dictionary_words:
+            incoming = np.maximum(tables.raw.local[:, 0], tables.lemma.local[:, 0])
+            candidates = eligible[incoming[eligible] > 0]
+        else:
+            graph = load_network(
+                game_profiles()["normal-glosses-lemma"], settings.graph_dir
+            )
+            candidates = eligible[np.asarray(graph.degree(mode="in"))[eligible] > 0]
         if settings.exclude_goals is not None:
             candidates = candidates[
                 ~np.isin(candidates, np.load(settings.exclude_goals))
             ]
-        np.save(
-            goals_path,
-            np.random.default_rng(settings.seed).choice(
-                candidates, settings.goals, replace=False
-            ),
-        )
+        rng = np.random.default_rng(settings.seed)
+        if settings.all_dictionary_words:
+            pool = (
+                eligible
+                if settings.exclude_goals is None
+                else eligible[~np.isin(eligible, np.load(settings.exclude_goals))]
+            )
+            count = min(len(candidates), settings.goals - max(1, settings.goals // 10))
+            chosen = rng.choice(candidates, count, replace=False)
+            remainder = rng.choice(
+                np.setdiff1d(pool, chosen), settings.goals - count, replace=False
+            )
+            selected_goals = np.concatenate((chosen, remainder))
+        else:
+            selected_goals = rng.choice(candidates, settings.goals, replace=False)
+        np.save(goals_path, selected_goals)
         del graph
     goals = np.load(goals_path)
 
@@ -525,6 +683,26 @@ def generate(settings: RouteDataSettings) -> None:
             if settings.landmarks > 8
             else full
         )
+        relation_rows = (
+            np.lib.format.open_memmap(
+                shard / "relations.npy",
+                mode="w+",
+                dtype=np.float32,
+                shape=(rows, 2 * RelationHistograms.width()),
+            )
+            if histograms
+            else None
+        )
+        path_rows = (
+            np.lib.format.open_memmap(
+                shard / "paths.npy",
+                mode="w+",
+                dtype=np.float32,
+                shape=(rows, 8 * min(8, settings.landmarks) + 2),
+            )
+            if witnesses
+            else None
+        )
         local = np.lib.format.open_memmap(
             shard / "local.npy", mode="w+", dtype=np.float32, shape=(rows, 8)
         )
@@ -544,10 +722,65 @@ def generate(settings: RouteDataSettings) -> None:
         case_goals = np.random.default_rng(settings.seed + case.identifier // 2).choice(
             goals, case.target_count, replace=False
         )
-        for position, goal in enumerate(case_goals):
-            sources, costs, cohort, partner, parent = sample_goal_rows(
-                graph, int(goal), eligible, valid, settings.rows_per_goal, rng
+        # Teacher inputs remain background-only, independent of this candidate's feature choice.
+        scorer = None
+        if teacher is not None:
+            teacher_features = GraphFeatureLookup(
+                tables.raw,
+                tables.lemma,
+                tables.incoming,
+                tables.outgoing,
+                GraphFeatureSettings(
+                    landmarks=settings.landmarks, filtered_local=False
+                ),
             )
+            scorer = VertexHeuristic(
+                teacher, teacher_features, embeddings, case.constraints
+            )
+        for position, goal in enumerate(case_goals):
+            distances = np.asarray(
+                graph.distances(source=[int(goal)], mode="in")[0], dtype=np.float32
+            )
+            sources, costs, cohort, partner, parent = sample_goal_rows(
+                graph,
+                int(goal),
+                eligible,
+                valid,
+                settings.rows_per_goal,
+                rng,
+                distances,
+            )
+            # Record real scored candidates, with exact labels from the same reverse BFS.
+            if scorer is not None and position < settings.traced_targets_per_rule:
+                observed: list[int] = []
+
+                starts = eligible[
+                    np.isfinite(distances[eligible]) & (distances[eligible] >= 3)
+                ]
+                start = int(rng.choice(starts if len(starts) else eligible))
+                asyncio.run(
+                    search_case(
+                        graph,
+                        words,
+                        word_ids,
+                        start,
+                        int(goal),
+                        scorer,
+                        32,
+                        "regular",
+                        1,
+                        observer=partial(collect_scored_words, observed, rng),
+                    )
+                )
+                if observed:
+                    count = settings.rows_per_goal // 4
+                    sources[:count] = rng.choice(observed, count)
+                    costs[:count] = np.where(
+                        np.isfinite(distances[sources[:count]]),
+                        distances[sources[:count]],
+                        -1,
+                    )
+                    cohort[:count] = SourceCohort.SEARCH_FRONTIER
             pair = np.column_stack((sources, np.full(len(sources), goal)))
             section = slice(
                 position * settings.rows_per_goal,
@@ -560,6 +793,23 @@ def generate(settings: RouteDataSettings) -> None:
                 field_mask,
                 pos_mask,
             ).numpy()
+            if relation_rows is not None and histograms is not None:
+                values = histograms.values(pair.ravel(), case.constraints).reshape(
+                    len(pair), 2, -1
+                )
+                relation_rows[section] = np.column_stack((values[:, 0], values[:, 1]))
+            if path_rows is not None and witnesses is not None:
+                path_values = witnesses.values(
+                    pair, case.constraints, min(8, settings.landmarks)
+                )
+                available = path_values[:, -1] > 0
+                if np.any(available & (costs < 0)) or np.any(
+                    np.expm1(path_values[available, -2]) + 1e-4 < costs[available]
+                ):
+                    raise ValueError(
+                        "A retained legal path contradicts the exact route label."
+                    )
+                path_rows[section] = path_values
             combined = tables.pairs(pair, case.constraints)
             full[section] = combined[:, :-8]
             local[section] = combined[:, -8:]
@@ -600,6 +850,10 @@ def generate(settings: RouteDataSettings) -> None:
             kinds.append(cohort)
             partners.append(partner + position * settings.rows_per_goal)
             parents.append(parent)
+        if path_rows is not None:
+            path_rows.flush()
+        if relation_rows is not None:
+            relation_rows.flush()
         for array in (base, full, small, local):
             array.flush()
         torch.save(
@@ -622,7 +876,7 @@ def generate(settings: RouteDataSettings) -> None:
         }
         (shard / "complete.json").write_text(json.dumps(report, indent=2))
         print(json.dumps(report), flush=True)
-        del graph, base, full, small, local, array
+        del graph, base, full, small, local, array, relation_rows, path_rows
         gc.collect()
     # Assemble aligned base/graph files separately for each rule-family partition.
     for stage in ("training", "validation", "test"):

@@ -9,6 +9,8 @@ from search_agent.db import EMBEDDING_DIMENSION
 from search_agent.search.deep_learn.features.graph import endpoint_feature_columns
 from search_agent.search.deep_learn.features.language import (
     COST_FEATURE_COUNT,
+    COST_FEATURE_SLICES,
+    FeatureGroup,
 )
 from search_agent.search.deep_learn.models.common import (
     predictions_from_heads,
@@ -56,11 +58,21 @@ class EndpointDistanceModel(nn.Module):
         columns = selected_columns(settings)
         self.register_buffer("columns", torch.tensor(columns), persistent=False)
         self.input_width = len(columns)
-        source_columns = list(range(EMBEDDING_DIMENSION))
-        target_columns = list(range(EMBEDDING_DIMENSION, 2 * EMBEDDING_DIMENSION))
+        source_columns = (
+            list(range(EMBEDDING_DIMENSION))
+            if settings.features.language != "none"
+            else []
+        )
+        target_columns = (
+            list(range(EMBEDDING_DIMENSION, 2 * EMBEDDING_DIMENSION))
+            if settings.features.language != "none"
+            else []
+        )
         if settings.endpoint.include_graph:
-            source_graph, target_graph = endpoint_feature_columns(
-                settings.features.graph_feature_count
+            source_graph, target_graph = (
+                settings.graph_feature_setting.endpoint_columns()
+                if settings.graph_feature_setting
+                else endpoint_feature_columns(settings.features.graph_feature_count)
             )
             source_columns += [COST_FEATURE_COUNT + column for column in source_graph]
             target_columns += [COST_FEATURE_COUNT + column for column in target_graph]
@@ -72,6 +84,13 @@ class EndpointDistanceModel(nn.Module):
         )
         endpoint_columns = set(source_columns + target_columns)
         context_columns = [index for index in columns if index not in endpoint_columns]
+        if not settings.include_pair_features:
+            context_columns = list(
+                range(
+                    COST_FEATURE_SLICES[FeatureGroup.LEMMATIZED].start,
+                    COST_FEATURE_COUNT,
+                )
+            )
         self.register_buffer(
             "context_columns", torch.tensor(context_columns), persistent=False
         )

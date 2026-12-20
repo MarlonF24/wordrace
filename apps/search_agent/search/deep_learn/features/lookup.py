@@ -10,24 +10,43 @@ that remain legal under the particular request's rules.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Self
 
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from search_agent.db import SelectableLexicalKey, WinkPosTag
 from search_agent.search.contracts import EdgeConstraints
-from search_agent.search.deep_learn.features.graph import GraphFeatureIndex
+from search_agent.search.deep_learn.features.graph import (
+    LANDMARK_PAIR_WIDTH,
+    LOCAL_PAIR_WIDTH,
+    GraphFeatureIndex,
+    endpoint_feature_columns,
+)
+from search_agent.search.deep_learn.features.paths import PathWitnesses
+
+ALLOWED_NEIGHBOUR_FEATURE_NAMES = (
+    "log_in_degree",
+    "log_out_degree",
+    "no_predecessors",
+    "no_successors",
+)
 
 
-class GraphFeatureSettings(BaseModel):
+class GraphFeatureSettings(BaseModel, frozen=True):
     """Select inputs that remain defined for every valid set of game rules.
 
     Attributes:
         landmarks: Number of fixed reference words whose distances are read from
             each background graph. The same ordered references are used for every request.
+        witness_references: Number of reference words with labeled path witnesses.
+            Zero omits these features. See `PathWitnesses`.
+        relation_histograms: Add counts of allowed labeled relations grouped by
+            field and POS. See `RelationHistograms` for clipping and duplicates.
         filtered_local: Include the number of distinct legal predecessors and
             successors of each word, plus indicators that either count is zero.
             Predecessors link to a word. Successors can be reached from that word.
@@ -36,6 +55,76 @@ class GraphFeatureSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     landmarks: int = Field(default=32, ge=1)
     filtered_local: bool = True
+    relation_histograms: bool = False
+    witness_references: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def require_reference_prefix(self) -> Self:
+        """Keep witness references within the selected background reference prefix."""
+        if self.witness_references > self.landmarks:
+            raise ValueError(
+                "Witness references must fit within the selected background prefix."
+            )
+        return self
+
+    @property
+    def dataset_filename(self) -> str:
+        """File containing row-aligned columns for this exact feature selection."""
+        suffix = "-relations" if self.relation_histograms else ""
+        if self.witness_references:
+            suffix += f"-paths{self.witness_references}"
+        return f"features-{self.landmarks}-{int(self.filtered_local)}{suffix}.pt"
+
+    @property
+    def column_count(self) -> int:
+        """Number of pair columns, including shared background and optional legal counts."""
+        return (
+            LOCAL_PAIR_WIDTH
+            + 1
+            + LANDMARK_PAIR_WIDTH * self.landmarks
+            + (2 * len(ALLOWED_NEIGHBOUR_FEATURE_NAMES) if self.filtered_local else 0)
+            + (2 * RelationHistograms.width() if self.relation_histograms else 0)
+            + (8 * self.witness_references + 2 if self.witness_references else 0)
+        )
+
+    def endpoint_columns(self) -> tuple[list[int], list[int]]:
+        """Locate values describing each word independently of the other endpoint.
+
+        Shared same-component and pair-distance values remain outside these lists.
+        A shared endpoint encoder can therefore represent a word consistently
+        regardless of which other word it is compared against.
+        """
+        # The background layout is defined by graph.endpoint_feature_columns.
+        background_width = LOCAL_PAIR_WIDTH + 1 + LANDMARK_PAIR_WIDTH * self.landmarks
+        source, target = endpoint_feature_columns(background_width)
+
+        # Append each word's exact filtered counts in the order used by schema().
+        if self.filtered_local:
+            width = len(ALLOWED_NEIGHBOUR_FEATURE_NAMES)
+            source.extend(range(background_width, background_width + width))
+            target.extend(range(background_width + width, background_width + 2 * width))
+        # Histogram columns describe each endpoint independently as well.
+        if self.relation_histograms:
+            start = background_width + (
+                2 * len(ALLOWED_NEIGHBOUR_FEATURE_NAMES) if self.filtered_local else 0
+            )
+            width = RelationHistograms.width()
+            source.extend(range(start, start + width))
+            target.extend(range(start + width, start + 2 * width))
+        if self.witness_references:
+            start = (
+                background_width
+                + (
+                    2 * len(ALLOWED_NEIGHBOUR_FEATURE_NAMES)
+                    if self.filtered_local
+                    else 0
+                )
+                + (2 * RelationHistograms.width() if self.relation_histograms else 0)
+            )
+            width = 4 * self.witness_references
+            source.extend(range(start, start + width))
+            target.extend(range(start + width, start + 2 * width))
+        return source, target
 
 
 @dataclass
@@ -183,6 +272,8 @@ class GraphFeatureLookup:
         lemma.schema(spec.landmarks)
         self.raw, self.lemma = raw, lemma
         self.incoming, self.outgoing, self.spec = incoming, outgoing, spec
+        self.relations: RelationHistograms | None = None
+        self.paths: PathWitnesses | None = None
 
     @classmethod
     def load(cls, directory: Path, spec: GraphFeatureSettings) -> GraphFeatureLookup:
@@ -216,7 +307,20 @@ class GraphFeatureLookup:
             raise ValueError(
                 "Tagged edges and backgrounds use different vertex mappings."
             )
-        return cls(raw, lemma, incoming, outgoing, spec)
+        result = cls(raw, lemma, incoming, outgoing, spec)
+        if spec.relation_histograms:
+            result.relations = RelationHistograms.load(directory / "relations")
+        if spec.witness_references:
+            result.paths = PathWitnesses.load(directory / "paths")
+            for form, index in enumerate((raw, lemma)):
+                if not np.array_equal(
+                    result.paths.references[form, : spec.witness_references],
+                    index.landmarks[: spec.witness_references],
+                ):
+                    raise ValueError(
+                        "Path witnesses and background indices use different reference words."
+                    )
+        return result
 
     def schema(self) -> tuple[str, ...]:
         """Name the shared-background columns separately from exact filtered-local columns."""
@@ -227,13 +331,16 @@ class GraphFeatureLookup:
             columns.extend(
                 f"{side}_allowed_{name}"
                 for side in ("source", "target")
-                for name in (
-                    "log_in_degree",
-                    "log_out_degree",
-                    "no_predecessors",
-                    "no_successors",
-                )
+                for name in ALLOWED_NEIGHBOUR_FEATURE_NAMES
             )
+        if self.spec.relation_histograms:
+            columns.extend(
+                f"{side}_relations_{name}"
+                for side in ("source", "target")
+                for name in RelationHistograms.names()
+            )
+        if self.spec.witness_references:
+            columns.extend(PathWitnesses.names(self.spec.witness_references))
         return tuple(columns)
 
     def pairs(self, pairs: np.ndarray, rules: EdgeConstraints) -> np.ndarray:
@@ -241,24 +348,169 @@ class GraphFeatureLookup:
         # Background values deliberately keep their unrestricted-graph meaning.
         index = self.lemma if rules.lemmatized else self.raw
         background = index.pairs(pairs, self.spec.landmarks)
-        if not self.spec.filtered_local:
-            return background
+        blocks = [background]
+        if self.spec.filtered_local:
+            values = self.local_values(pairs.ravel(), allowed_tags(rules)).reshape(
+                len(pairs), 2, -1
+            )
+            blocks.extend((values[:, 0], values[:, 1]))
+        if self.relations is not None:
+            values = self.relations.values(pairs.ravel(), rules).reshape(
+                len(pairs), 2, -1
+            )
+            blocks.extend((values[:, 0], values[:, 1]))
+        if self.paths is not None:
+            blocks.append(self.paths.values(pairs, rules, self.spec.witness_references))
+        return np.column_stack(blocks).astype(np.float32)
 
-        # Local values use only edges permitted by the actual requested rules.
+    def local_values(self, vertices: np.ndarray, allowed: np.ndarray) -> np.ndarray:
+        """Describe each vertex's distinct permitted incoming/outgoing neighbours."""
+        incoming = self.incoming.degree(vertices, allowed)
+        outgoing = self.outgoing.degree(vertices, allowed)
+        return np.column_stack(
+            (np.log1p(incoming), np.log1p(outgoing), incoming == 0, outgoing == 0)
+        ).astype(np.float32)
+
+    def bind_target(
+        self, target: int, rules: EdgeConstraints
+    ) -> Callable[[np.ndarray], np.ndarray]:
+        """Reuse per-word measurements within one query, including the fixed target.
+
+        The returned callable accepts source vertex IDs. Its columns match pairs().
+        Caches live for this query's rules/target and are discarded with the callable.
+        """
+        index = self.lemma if rules.lemmatized else self.raw
         allowed = allowed_tags(rules)
-        vertices = pairs.ravel()
-        incoming = self.incoming.degree(vertices, allowed).reshape(pairs.shape)
-        outgoing = self.outgoing.degree(vertices, allowed).reshape(pairs.shape)
-        local = np.column_stack(
-            [
-                value[:, side]
-                for side in (0, 1)
-                for value in (
-                    np.log1p(incoming),
-                    np.log1p(outgoing),
-                    incoming == 0,
-                    outgoing == 0,
+        local_cache: dict[int, np.ndarray] = {}
+
+        def gather(vertices: np.ndarray) -> np.ndarray:
+            """Gather exact local values once per discovered word in this query."""
+            missing = np.array(
+                [
+                    vertex
+                    for vertex in np.unique(vertices)
+                    if int(vertex) not in local_cache
+                ],
+                dtype=np.int64,
+            )
+            if len(missing):
+                values = self.local_values(missing, allowed)
+                local_cache.update(zip(map(int, missing), values))
+            return np.stack([local_cache[int(vertex)] for vertex in vertices])
+
+        def predict(sources: np.ndarray) -> np.ndarray:
+            """Construct the common graph row from cached endpoint measurements."""
+            pairs = np.column_stack((sources, np.full(len(sources), target)))
+            blocks = [index.pairs(pairs, self.spec.landmarks)]
+            if self.spec.filtered_local:
+                blocks.extend(
+                    (
+                        gather(sources),
+                        np.repeat(gather(np.array([target])), len(sources), axis=0),
+                    )
                 )
-            ]
+            if self.relations is not None:
+                values = self.relations.values(pairs.ravel(), rules).reshape(
+                    len(sources), 2, -1
+                )
+                blocks.extend((values[:, 0], values[:, 1]))
+            if self.paths is not None:
+                blocks.append(
+                    self.paths.values(pairs, rules, self.spec.witness_references)
+                )
+            return np.column_stack(blocks).astype(np.float32)
+
+        return predict
+
+
+@dataclass
+class RelationHistograms:
+    """Memory-map counts of labeled relations for arbitrary rule projections.
+
+    Attributes:
+        incoming: Counts indexed by vertex, word form, field and POS for incoming links.
+        outgoing: Corresponding outgoing counts. Each joint-labeled neighbour is
+            counted once per label, so one neighbour can contribute several times.
+            Counts per joint label are clipped at uint16's maximum before storage.
+    """
+
+    incoming: np.ndarray
+    outgoing: np.ndarray
+
+    @staticmethod
+    def width() -> int:
+        """Number of projected counts per word: each field and POS in both directions."""
+        return 2 * (len(SelectableLexicalKey) + len(WinkPosTag))
+
+    @staticmethod
+    def names() -> tuple[str, ...]:
+        """Declare field/POS order shared by schema, projection and endpoint assignment."""
+        return tuple(
+            f"{direction}_{kind}_{name.value}"
+            for direction in ("in", "out")
+            for kind, names in (("field", SelectableLexicalKey), ("pos", WinkPosTag))
+            for name in names
         )
-        return np.column_stack((background, local)).astype(np.float32)
+
+    @classmethod
+    def load(cls, directory: Path) -> RelationHistograms:
+        """Map relation arrays without loading the complete vertex table into RAM."""
+        return cls(
+            *(
+                np.load(directory / f"{name}.npy", mmap_mode="r")
+                for name in ("in", "out")
+            )
+        )
+
+    def values(self, vertices: np.ndarray, rules: EdgeConstraints) -> np.ndarray:
+        """Project joint labels through the selected mask, then log-transform counts."""
+        safe = vertices.clip(0)
+        mask = allowed_tags(rules).reshape(
+            2, len(SelectableLexicalKey), len(WinkPosTag)
+        )[int(rules.lemmatized)]
+        blocks = []
+        for counts in (self.incoming, self.outgoing):
+            selected = counts[safe, int(rules.lemmatized)].astype(np.float32) * mask
+            blocks.extend(
+                (np.log1p(selected.sum(axis=2)), np.log1p(selected.sum(axis=1)))
+            )
+        result = np.column_stack(blocks)
+        result[vertices < 0] = 0
+        return result
+
+
+def prepare_relation_histograms(tables: Path, vertices: int) -> None:
+    """Convert tagged adjacency into compact per-vertex joint-label counts once."""
+    output = tables / "relations"
+    output.mkdir(exist_ok=True)
+    width = 2 * len(SelectableLexicalKey) * len(WinkPosTag)
+    for direction in ("in", "out"):
+        path = output / f"{direction}.npy"
+        if path.exists():
+            continue
+        offsets = np.load(tables / "tagged" / f"{direction}_offsets.npy", mmap_mode="r")
+        tags = np.load(tables / "tagged" / f"{direction}_tags.npy", mmap_mode="r")
+        temporary = path.with_suffix(".building.npy")
+        counts = np.lib.format.open_memmap(
+            temporary,
+            mode="w+",
+            dtype=np.uint16,
+            shape=(vertices, 2, len(SelectableLexicalKey), len(WinkPosTag)),
+        )
+        # Chunked bincount avoids a full int64 vertex-by-label matrix in memory.
+        for start in range(0, vertices, 8192):
+            stop = min(vertices, start + 8192)
+            source = np.repeat(
+                np.arange(stop - start), np.diff(offsets[start : stop + 1])
+            )
+            selected = tags[offsets[start] : offsets[stop]]
+            values = np.bincount(
+                source * width + selected, minlength=(stop - start) * width
+            )
+            counts[start:stop] = values.reshape(counts[start:stop].shape).clip(
+                0, np.iinfo(np.uint16).max
+            )
+        counts.flush()
+        del counts
+        temporary.replace(path)
+        print(f"Relation histograms complete: {direction}", flush=True)

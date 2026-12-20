@@ -12,13 +12,14 @@ import torch
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from search_agent.db import EMBEDDING_DIMENSION, SelectableLexicalKey, WinkPosTag
-from search_agent.search.contracts import EdgeConstraints
+from search_agent.search.contracts import EdgeConstraints, SearchPolicies
 from search_agent.search.deep_learn.features.embeddings import get_semantic_embeddings
 from search_agent.search.deep_learn.features.encoding import PairInputEncoder
 from search_agent.search.deep_learn.features.lookup import (
     GraphFeatureLookup,
 )
-from search_agent.search.deep_learn.models.bundles import NeuralModel, load_model
+from search_agent.search.deep_learn.models.bundles import load_inference
+from search_agent.search.deep_learn.models.outputs import InferenceModel
 from search_agent.search.deep_learn.serving.config import ServingManifest
 
 PREDICTION_BATCH_SIZE = 512
@@ -71,21 +72,23 @@ class SavedWordPredictor:
 
     def __init__(
         self,
-        model: NeuralModel,
+        model: InferenceModel,
         word_ids: dict[str, int],
         features: GraphFeatureLookup | None,
+        policies: SearchPolicies,
     ) -> None:
         """Check input width and bind prepared model/feature objects without file lookup."""
         # Reject a model/table mismatch before a request can reach the network.
         width = len(features.schema()) if features else 0
-        if width != model.settings.features.graph_feature_count:
+        if width != model.features.graph_feature_count:
             raise ValueError("Graph feature columns do not match the model.")
         # Keep model and feature encoding on the same inference device.
-        self.model = model.eval()
+        self.model = model
+        self.policies = policies
         self.word_ids = word_ids
         self.features = features
-        self.device = next(model.parameters()).device
-        self.encoder = PairInputEncoder(model.settings.features.language != "none").to(
+        self.device = model.device
+        self.encoder = PairInputEncoder(model.features.language != "none").to(
             self.device
         )
 
@@ -94,10 +97,10 @@ class SavedWordPredictor:
         """Validate complete assets and input meaning before accepting any requests."""
         # A plain language-only weight file requires no graph assets.
         if path.suffix != ".json":
-            model = load_model(path, device)
-            if model.settings.features.graph_feature_count:
+            model = load_inference(path, device)
+            if model.features.graph_feature_count:
                 raise ValueError("A graph model requires its serving manifest.")
-            return cls(model, {}, None)
+            return cls(model, {}, None, SearchPolicies())
 
         # A manifest supplies and verifies every graph asset required by its model.
         manifest = ServingManifest.model_validate_json(path.read_text())
@@ -116,13 +119,14 @@ class SavedWordPredictor:
             else None
         )
         columns = features.schema() if features else ()
-        model = load_model(
+        model = load_inference(
             manifest.model.resolve(path.parent), device, expected_graph_columns=columns
         )
         return cls(
             model,
             dict(zip(nodes["word"].to_list(), nodes["node_id"].to_list())),
             features,
+            manifest.search,
         )
 
     async def bind_target(
@@ -135,7 +139,7 @@ class SavedWordPredictor:
         or configuration-specific graph construction is used.
         """
         # Fetch the fixed target once. Graph-only models need no embedding query.
-        use_language = self.model.settings.features.language != "none"
+        use_language = self.model.features.language != "none"
         target_rows = (
             await get_semantic_embeddings(session, [target]) if use_language else []
         )
@@ -146,6 +150,9 @@ class SavedWordPredictor:
         )
         target_id = self.word_ids.get(target, -1)
         # Preserve the rule-column order defined by features.language.
+        gather_graph = (
+            self.features.bind_target(target_id, constraints) if self.features else None
+        )
         flags = torch.tensor(
             [
                 [
@@ -192,17 +199,17 @@ class SavedWordPredictor:
                     ).expand_as(source)
                 # Gather static background values and exact counts under these rules.
                 graph = torch.empty((len(selected), 0), device=self.device)
-                if self.features is not None:
+                if gather_graph is not None:
                     pairs = np.array(
                         [(self.word_ids.get(word, -1), target_id) for word in selected],
                         dtype=np.int64,
                     )
                     graph = torch.as_tensor(
-                        self.features.pairs(pairs, constraints), device=self.device
+                        gather_graph(pairs[:, 0]), device=self.device
                     )
                 # Share numerical feature construction with training and disable gradients.
                 with torch.inference_mode():
-                    result = self.model(
+                    result = self.model.predict(
                         self.encoder(
                             source,
                             target_tensor,

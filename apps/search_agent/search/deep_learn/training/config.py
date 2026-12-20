@@ -19,6 +19,7 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from search_agent.search.deep_learn.data.route_examples import SourceCohort
 from search_agent.search.deep_learn.data.sampling import SamplingStrategy
 from search_agent.search.deep_learn.features.language import COST_FEATURE_COUNT
 from search_agent.search.deep_learn.models.config import DenseMLPSettings, ModelSettings
@@ -61,6 +62,10 @@ class DataSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=False):
         test_fraction: Fraction of distinct groups reserved for final evaluation.
             Together with `validation_fraction`, this must leave training groups.
         batch_size: Maximum number of examples loaded for one model call.
+        training_cohorts: Optional source-sampling groups retained for fitting.
+            Validation/test rows remain unchanged. See data.route_examples.SourceCohort.
+        max_training_rows: Optional deterministic row cap applied after training-group
+            filtering, allowing matched-volume data comparisons.
         workers: Number of additional DataLoader processes. Zero loads batches in
             the training process. Positive values keep those worker processes alive.
 
@@ -82,6 +87,8 @@ class DataSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=False):
     test_fraction: Annotated[float, Field(gt=0, lt=1)] = 0.1
     batch_size: PositiveInt = 512
     workers: NonNegativeInt = 0
+    training_cohorts: tuple[SourceCohort, ...] | None = None
+    max_training_rows: PositiveInt | None = None
 
     @model_validator(mode="after")
     def require_training_fraction(self) -> Self:

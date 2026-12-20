@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from search_agent.search.contracts import SearchPolicies
 from search_agent.search.deep_learn.artifacts import sha256_file
 from search_agent.search.deep_learn.features.lookup import GraphFeatureSettings
 
@@ -39,6 +40,7 @@ class ServingManifest(BaseModel):
         model: Neural bundle, including the semantic names of its input columns.
         nodes: Vertex-ID/word Parquet shared by all feature tables.
         tables: Checksummed raw/lemma background and tagged adjacency files.
+        search: Selected regular/Collide ordering for this one fitted model.
         features: Reference count and use of exact rule-filtered local measurements.
             None describes the rule-only baseline and requires no graph inputs.
     """
@@ -49,3 +51,4 @@ class ServingManifest(BaseModel):
     nodes: SavedFile
     tables: tuple[SavedFile, ...]
     features: GraphFeatureSettings | None
+    search: SearchPolicies = Field(default_factory=SearchPolicies)

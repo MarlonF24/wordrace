@@ -10,12 +10,9 @@ from pydantic import BaseModel
 from search_agent.ENV import ENV
 from search_agent.logger import logger
 from search_agent.search import (
-    AStarScorer,
     CollideSearchResult,
     EdgeConstraints,
-    GeneralizedShortestPathSearch,
     IgraphSearch,
-    LearnedCostHeuristic,
     RegularSearchResult,
     SearchAlgorithm,
 )
@@ -37,9 +34,9 @@ def _build_search_algorithm() -> SearchAlgorithm:
             predictor = SavedWordPredictor.load(
                 ENV.search_model_path, torch.device("cpu")
             )
-            return GeneralizedShortestPathSearch.best_first_search(
-                scorer=AStarScorer(heuristic=LearnedCostHeuristic(predictor)),
-            )
+            from search_agent.search.learned_search import LearnedSearch
+
+            return LearnedSearch(predictor, predictor.policies)
         case _:
             assert_never(ENV.search_algorithm)
 

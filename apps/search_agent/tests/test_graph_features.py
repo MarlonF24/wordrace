@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 import numpy as np
 import polars as pl
+import pytest
 import torch
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,6 +26,8 @@ from search_agent.search.deep_learn.features.graph import GraphFeatureIndex
 from search_agent.search.deep_learn.features.lookup import (
     GraphFeatureLookup,
     GraphFeatureSettings,
+    RelationHistograms,
+    prepare_relation_histograms,
     prepare_tagged_edges,
 )
 from search_agent.search.deep_learn.models.bundles import build_model, export_model
@@ -115,6 +118,9 @@ def test_graph_features_cover_arbitrary_masks_and_match_graph_degrees(
         )
         graph = load_network(rules, graph_dir)
         values = provider.pairs(pairs, rules)
+        np.testing.assert_array_equal(
+            provider.bind_target(3, rules)(np.arange(12)), values
+        )
         assert np.isfinite(values).all()
         for side in (0, 1):
             incoming = np.asarray(graph.degree(pairs[:, side].tolist(), mode="in"))
@@ -131,6 +137,17 @@ def test_graph_features_cover_arbitrary_masks_and_match_graph_degrees(
             background = values[:, :-8]
         if not form:
             np.testing.assert_array_equal(values[:, :-8], background)
+
+    # Joint-label histograms count each retained relation, including alternate labels on one edge.
+    prepare_relation_histograms(tables, 12)
+    histograms = RelationHistograms.load(tables / "relations")
+    projected = histograms.values(np.array([0, -1]), EdgeConstraints())
+    assert np.expm1(
+        projected[0, len(SelectableLexicalKey) + len(WinkPosTag) :][
+            : len(SelectableLexicalKey)
+        ]
+    ).sum() == pytest.approx(4)
+    assert not projected[1].any()
 
     # Word serving uses the same provider for unseen rules and never queries embeddings.
     model = build_model(
@@ -211,6 +228,33 @@ def test_route_data_keeps_unseen_rule_families_out_of_training(
         mixed_training_families=1,
         heldout_families=1,
     )
+    # Exercise trace collection and histogram sidecars through the existing full preparation test.
+    teacher_spec = GraphFeatureSettings(landmarks=2, filtered_local=False)
+    teacher_index = GraphFeatureIndex.load(backgrounds / "normal-all-raw/index.npz")
+    teacher = build_model(
+        ResidualMLPSettings(
+            features=FeatureInputs(
+                language="none", graph_feature_count=teacher_spec.column_count
+            ),
+            width=16,
+            blocks=1,
+        )
+    )
+    teacher_path = tmp_path / "teacher.pt"
+    export_model(
+        teacher,
+        teacher_path,
+        graph_columns=tuple("background_" + name for name in teacher_index.schema(2)),
+    )
+    settings = settings.model_copy(
+        update={
+            "teacher_model": teacher_path,
+            "traced_targets_per_rule": 1,
+            "include_relation_histograms": True,
+            "include_path_witnesses": True,
+            "all_dictionary_words": True,
+        }
+    )
     cases = rule_cases(settings)
     masks = {
         stage: {
@@ -246,7 +290,7 @@ def test_actual_searches_allow_long_paths_and_two_outgoing_lanes(
     tmp_path: Path,
 ) -> None:
     """Regular search can exceed seven moves, while Collide finds a common descendant."""
-    from search_agent.search.deep_learn.evaluation.search import search_case
+    from search_agent.search.deep_learn.evaluation.engine import search_case
 
     graph_dir = fixture_graph(tmp_path / "graph")
     graph = load_network(
@@ -267,8 +311,23 @@ def test_actual_searches_allow_long_paths_and_two_outgoing_lanes(
     regular = asyncio.run(
         search_case(graph, words, word_ids, 0, 9, estimate, 30, "regular", 5)
     )
+    from search_agent.search.contracts import SearchPolicy
+
     collide = asyncio.run(
-        search_case(graph, words, word_ids, 0, 9, estimate, 30, "collide", 5)
+        search_case(
+            graph,
+            words,
+            word_ids,
+            0,
+            9,
+            estimate,
+            30,
+            "collide",
+            5,
+            SearchPolicy(heuristic_weight=0, balance_collide_lanes=True),
+        )
     )
+    assert collide["scored_words"] == 0
+    assert collide["first_solution_seconds"] is not None
     assert regular["length"] == 9
     assert collide["length"] == 3
