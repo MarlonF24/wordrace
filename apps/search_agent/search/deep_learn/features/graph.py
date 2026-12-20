@@ -1,8 +1,9 @@
 """Precompute directed graph measurements and gather features for arbitrary pairs.
 
-Each GraphFeatureIndex stores measurements for one set of game rules. Building
-it traverses the graph. Later word-pair lookups read the saved arrays. The same lookup serves dataset
-generation and offline route search, so inference never recomputes components.
+Each GraphFeatureIndex stores measurements of the graph passed to `build`.
+Production features use unrestricted background graphs, as described by
+`features.lookup.GraphFeatureLookup`. Building traverses the graph once. Later
+word-pair lookups read saved arrays without recomputing connected components.
 """
 
 from __future__ import annotations
@@ -90,7 +91,8 @@ class GraphFeatureIndex:
     target word. Another value indicates whether the two words belong to the same
     strongly connected component. Each landmark adds four values for each word.
     The final value is log(1 + a proven minimum number of remaining moves), using
-    the distance differences described in lower_bound.
+    directed triangle inequalities. A reference word can establish that at least
+    a certain number of moves remain from the source to the target.
     The sixth local value marks an unknown endpoint, represented by ID -1.
     """
 
@@ -198,40 +200,6 @@ class GraphFeatureIndex:
             for index in range(count)
         ] + ["log_landmark_lower_bound"]
         return local_names + geometry_names
-
-    def lower_bound(self, sources: np.ndarray, target: int) -> np.ndarray:
-        """Return directed ALT lower bounds from each known source to one target.
-
-        Only differences between finite distances contribute. A zero bound means
-        no informative difference was available, not that the endpoints coincide.
-        """
-        # Apply the triangle inequality separately in the two directed orientations.
-        differences = []
-        for left, right in (
-            (self.forward[sources], self.forward[target]),
-            (self.reverse[target], self.reverse[sources]),
-        ):
-            valid = np.isfinite(left) & np.isfinite(right)
-            delta = np.zeros_like(self.forward[sources])
-            np.subtract(right, left, out=delta, where=valid)
-            differences.append(delta.max(axis=1))
-        return np.maximum(0, np.maximum(*differences))
-
-    def proves_unreachable(self, sources: np.ndarray, target: int) -> np.ndarray:
-        """Prove some negative cases using directed landmark reachability.
-
-        If a landmark reaches s but cannot reach t, s cannot reach t. Likewise,
-        if t reaches a landmark that s cannot reach, s cannot reach t. False
-        means unknown, not reachable. These proofs require this exact graph.
-        """
-        # A hypothetical source-to-target path must preserve both implications.
-        forward = np.isfinite(self.forward[sources]) & ~np.isfinite(
-            self.forward[target]
-        )
-        reverse = ~np.isfinite(self.reverse[sources]) & np.isfinite(
-            self.reverse[target]
-        )
-        return (forward | reverse).any(axis=1)
 
     def pairs(self, node_pairs: np.ndarray, count: int | None = None) -> np.ndarray:
         """Gather float32 features for ordered (source, target) vertex IDs.

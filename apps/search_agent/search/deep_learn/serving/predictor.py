@@ -1,10 +1,4 @@
-"""Translate words and rules into the inputs required by a saved neural model.
-
-Search consumes WordPairPredictor. SavedWordPredictor reads either the original
-plain dense weights, a neural bundle without graph inputs, or a serving manifest
-that supplies graph tables as well. Training and search share GraphFeatureIndex
-for graph measurements and the same base column layout for language inputs.
-"""
+"""Turn word pairs and game rules into distance and reachability predictions."""
 
 from __future__ import annotations
 
@@ -13,16 +7,21 @@ from pathlib import Path
 from typing import NamedTuple, Protocol
 
 import numpy as np
+import polars as pl
 import torch
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from search_agent.db import SelectableLexicalKey, WinkPosTag
+from search_agent.db import EMBEDDING_DIMENSION, SelectableLexicalKey, WinkPosTag
 from search_agent.search.contracts import EdgeConstraints
 from search_agent.search.deep_learn.features.embeddings import get_semantic_embeddings
 from search_agent.search.deep_learn.features.encoding import PairInputEncoder
+from search_agent.search.deep_learn.features.lookup import (
+    GraphFeatureLookup,
+)
 from search_agent.search.deep_learn.models.bundles import NeuralModel, load_model
 from search_agent.search.deep_learn.serving.config import ServingManifest
-from search_agent.search.deep_learn.serving.graph_lookup import GraphFeatureLookup
+
+PREDICTION_BATCH_SIZE = 512
 
 
 class WordPrediction(NamedTuple):
@@ -51,92 +50,103 @@ class WordPairPredictor(Protocol):
         """Return a predictor for these rules and target, using the open DB session.
 
         The returned callable maps source words to distance and reachability.
-        Words missing a required language vector are omitted. Graph models use the
-        explicit missing-word indicators defined by GraphFeatureIndex for unknown IDs.
+        Missing language vectors are represented by zero vectors. Graph inputs mark
+        words absent from the exported dictionary through the missing-word values
+        defined by `GraphFeatureIndex.pairs`.
         """
         ...
 
 
 class SavedWordPredictor:
-    """Prepare the numerical inputs required by a loaded neural model.
+    """Predict arbitrary valid rule masks with one loaded neural model.
 
     Attributes:
-        model: Selected neural family in evaluation mode.
-        graph: Saved word-to-ID mapping and rule-specific graph measurements, or
-            None for a model that uses language vectors and rules alone.
-        device: Device holding the model parameters and prediction inputs.
-        encoder: Torch operations that construct the common numerical input row.
-        uses_embeddings: Whether the model's declared features include language inputs.
+        model: Model trained with the same shared graph semantics as features.
+        word_ids: Stable exported vertex ID for each dictionary word.
+        features: Shared graph measurements, or None for models using rules and
+            optional language vectors without graph measurements.
+        encoder: Torch implementation of the common language/rule input layout.
+        device: Device holding the trained parameters and prediction tensors.
     """
 
     def __init__(
-        self, model: NeuralModel, graph: GraphFeatureLookup | None = None
+        self,
+        model: NeuralModel,
+        word_ids: dict[str, int],
+        features: GraphFeatureLookup | None,
     ) -> None:
-        """Bind prepared components and verify the model's input requirements.
-
-        Args:
-            model: Network whose settings declare the feature groups it consumes.
-            graph: Required when the model consumes graph measurements. Its column
-                count must agree with the model's settings. load additionally checks
-                the saved semantic schema and verifies the lookup files.
-        """
-        # Reject incompatible components before a search can request predictions.
-        width = len(graph.columns) if graph is not None else 0
+        """Check input width and bind prepared model/feature objects without file lookup."""
+        # Reject a model/table mismatch before a request can reach the network.
+        width = len(features.schema()) if features else 0
         if width != model.settings.features.graph_feature_count:
-            raise ValueError(
-                "The model requires matching graph lookup tables and column names."
-            )
-
+            raise ValueError("Graph feature columns do not match the model.")
+        # Keep model and feature encoding on the same inference device.
         self.model = model.eval()
-        self.graph = graph
+        self.word_ids = word_ids
+        self.features = features
         self.device = next(model.parameters()).device
-        self.encoder = PairInputEncoder(self.uses_embeddings).to(self.device)
-
-    @property
-    def uses_embeddings(self) -> bool:
-        """Read whether language vectors belong to the loaded model's feature selection."""
-        return self.model.settings.features.language != "none"
+        self.encoder = PairInputEncoder(model.settings.features.language != "none").to(
+            self.device
+        )
 
     @classmethod
     def load(cls, path: Path, device: torch.device) -> SavedWordPredictor:
-        """Read a neural weight file or JSON manifest and construct prepared components.
+        """Validate complete assets and input meaning before accepting any requests."""
+        # A plain language-only weight file requires no graph assets.
+        if path.suffix != ".json":
+            model = load_model(path, device)
+            if model.settings.features.graph_feature_count:
+                raise ValueError("A graph model requires its serving manifest.")
+            return cls(model, {}, None)
 
-        Plain and versioned weights are read by models.bundles.load_model. A graph
-        model requires a manifest containing its exact node table and reference
-        arrays. Unsupported game rules are rejected by GraphFeatureLookup.
-        """
-        # File-format selection belongs at the loading boundary. Constructed
-        # predictors hold components, without retaining alternate source forms.
-        match path.suffix:
-            case ".json":
-                manifest = ServingManifest.model_validate_json(path.read_text())
-                model = load_model(
-                    manifest.model.resolve(path.parent),
-                    device,
-                    expected_graph_columns=manifest.inputs.graph_columns,
-                )
-                manifest.inputs.require_layout(
-                    model.settings.features.graph_feature_count
-                )
-                graph = (
-                    GraphFeatureLookup.load(manifest, path.parent)
-                    if manifest.inputs.graph_columns
-                    else None
-                )
-                return cls(model, graph)
-            case _:
-                return cls(load_model(path, device))
+        # A manifest supplies and verifies every graph asset required by its model.
+        manifest = ServingManifest.model_validate_json(path.read_text())
+        # Word IDs must select the same rows in every packaged table.
+        nodes = pl.read_parquet(manifest.nodes.resolve(path.parent)).sort("node_id")
+        if not np.array_equal(
+            nodes["node_id"].to_numpy(), np.arange(len(nodes))
+        ) or nodes["word"].n_unique() != len(nodes):
+            raise ValueError("Graph nodes require unique words and contiguous IDs.")
+        # Verify file contents before loading any numerical graph measurements.
+        for table in manifest.tables:
+            table.resolve(path.parent)
+        features = (
+            GraphFeatureLookup.load(path.parent / "tables", manifest.features)
+            if manifest.features
+            else None
+        )
+        columns = features.schema() if features else ()
+        model = load_model(
+            manifest.model.resolve(path.parent), device, expected_graph_columns=columns
+        )
+        return cls(
+            model,
+            dict(zip(nodes["word"].to_list(), nodes["node_id"].to_list())),
+            features,
+        )
 
     async def bind_target(
         self, target: str, session: AsyncSession, constraints: EdgeConstraints
     ) -> BoundWordPredictor:
-        """Prepare rule flags, graph measurements and any target vector once.
+        """Prepare one target and masks, accepting arbitrary field/POS combinations.
 
-        Graph-only models perform no embedding queries. For a language model with
-        no target vector, the returned callable omits every requested source word.
+        Missing language vectors become zero vectors, matching dataset preparation.
+        Graph-only models perform no embedding queries. No configuration catalogue
+        or configuration-specific graph construction is used.
         """
-        # Preserve the enum declaration order used when training data was written.
-        rules = torch.tensor(
+        # Fetch the fixed target once. Graph-only models need no embedding query.
+        use_language = self.model.settings.features.language != "none"
+        target_rows = (
+            await get_semantic_embeddings(session, [target]) if use_language else []
+        )
+        target_vector = (
+            target_rows[0][1]
+            if target_rows
+            else np.zeros(EMBEDDING_DIMENSION, dtype=np.float32)
+        )
+        target_id = self.word_ids.get(target, -1)
+        # Preserve the rule-column order defined by features.language.
+        flags = torch.tensor(
             [
                 [
                     float(constraints.lemmatized),
@@ -149,56 +159,68 @@ class SavedWordPredictor:
             ],
             device=self.device,
         )
-        gather_graph = (
-            self.graph.bind_target(target, constraints) if self.graph else None
-        )
-        target_rows = (
-            await get_semantic_embeddings(session, [target])
-            if self.uses_embeddings
-            else []
-        )
-        target_vector = target_rows[0][1] if target_rows else None
 
         async def predict(words: Collection[str]) -> dict[str, WordPrediction]:
-            """Predict a source batch while reusing the target and rules prepared above."""
-            # Missing required language inputs produce the documented absent result.
-            if not words or (self.uses_embeddings and target_vector is None):
+            """Predict one batch with the same feature computation used during training."""
+            if not words:
                 return {}
-            selected = list(dict.fromkeys(words))
-            if self.uses_embeddings:
-                rows = await get_semantic_embeddings(session, selected)
-                if not rows:
-                    return {}
-                selected = [word for word, _ in rows]
-                source = torch.as_tensor(
-                    np.stack([vector for _, vector in rows]), device=self.device
-                )
-                target_tensor = torch.as_tensor(
-                    target_vector, device=self.device
-                ).expand_as(source)
-            else:
+            # Score each distinct word once and bound temporary tensor memory.
+            unique_words = list(dict.fromkeys(words))
+            predictions: dict[str, WordPrediction] = {}
+            for offset in range(0, len(unique_words), PREDICTION_BATCH_SIZE):
+                selected = unique_words[offset : offset + PREDICTION_BATCH_SIZE]
+                # Gather optional language vectors and replace absent values consistently.
                 source = torch.empty((len(selected), 0), device=self.device)
                 target_tensor = source
-
-            # Gather static measurements using word IDs. No graph traversal or
-            # database query is needed to prepare graph-only model inputs.
-            graph = torch.empty((len(selected), 0), device=self.device)
-            if gather_graph is not None:
-                graph = torch.as_tensor(gather_graph(selected), device=self.device)
-
-            # Keep numerical feature construction with the Torch prediction step.
-            with torch.inference_mode():
-                features = self.encoder(
-                    source, target_tensor, rules.expand(len(selected), -1), graph
+                if use_language:
+                    vectors = dict(await get_semantic_embeddings(session, selected))
+                    values = np.stack(
+                        [
+                            vectors.get(
+                                word, np.zeros(EMBEDDING_DIMENSION, dtype=np.float32)
+                            )
+                            for word in selected
+                        ]
+                    )
+                    source = torch.as_tensor(
+                        np.nan_to_num(values, nan=0, posinf=0, neginf=0),
+                        device=self.device,
+                    )
+                    target_tensor = torch.as_tensor(
+                        np.nan_to_num(target_vector, nan=0, posinf=0, neginf=0),
+                        device=self.device,
+                    ).expand_as(source)
+                # Gather static background values and exact counts under these rules.
+                graph = torch.empty((len(selected), 0), device=self.device)
+                if self.features is not None:
+                    pairs = np.array(
+                        [(self.word_ids.get(word, -1), target_id) for word in selected],
+                        dtype=np.int64,
+                    )
+                    graph = torch.as_tensor(
+                        self.features.pairs(pairs, constraints), device=self.device
+                    )
+                # Share numerical feature construction with training and disable gradients.
+                with torch.inference_mode():
+                    result = self.model(
+                        self.encoder(
+                            source,
+                            target_tensor,
+                            flags.expand(len(selected), -1),
+                            graph,
+                        )
+                    )
+                    distances = result.cost.cpu().tolist()
+                    probabilities = result.reachable_logit.sigmoid().cpu().tolist()
+                # Associate each output with its requested word, independent of DB order.
+                predictions.update(
+                    {
+                        word: WordPrediction(distance, probability)
+                        for word, distance, probability in zip(
+                            selected, distances, probabilities
+                        )
+                    }
                 )
-                output = self.model(features)
-                distances = output.cost.cpu().tolist()
-                probabilities = output.reachable_logit.sigmoid().cpu().tolist()
-            return {
-                word: WordPrediction(distance, probability)
-                for word, distance, probability in zip(
-                    selected, distances, probabilities
-                )
-            }
+            return predictions
 
         return predict

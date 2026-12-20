@@ -445,7 +445,7 @@ class MapTensorDataset[TF: FeatureBatch, TL: LabelBatch](Dataset[TensorSample]):
         Returns:
             Dataset instance containing the saved features and labels.
         """
-        payload = t.load(Path(path), map_location="cpu", weights_only=True)
+        payload = t.load(Path(path), map_location="cpu", weights_only=True, mmap=True)
         # Stored metadata prevents accidentally training one model on another
         # model's feature layout or an incompatible serialization format.
         assert (found_kind := payload.get("kind")) == cls.KIND, (

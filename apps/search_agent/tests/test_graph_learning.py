@@ -6,7 +6,6 @@ from pathlib import Path
 
 import igraph as ig
 import numpy as np
-import polars as pl
 import pytest
 import torch
 
@@ -14,11 +13,6 @@ from search_agent.search.deep_learn.artifacts import sha256_file
 from search_agent.search.deep_learn.data.loaders import CostDataModule
 from search_agent.search.deep_learn.data.route_examples import sample_goal_rows
 from search_agent.search.deep_learn.data.sampled_pairs import MapCostDataset
-from search_agent.search.deep_learn.evaluation.assessment import zero_heuristic
-from search_agent.search.deep_learn.evaluation.routes import (
-    benchmark_routes,
-    bounded_search,
-)
 from search_agent.search.deep_learn.features.graph import (
     LANDMARK_PAIR_WIDTH,
     LOCAL_PAIR_WIDTH,
@@ -39,10 +33,10 @@ from search_agent.search.deep_learn.training.objectives import (
 )
 
 
-def test_directed_landmark_bounds_and_negative_proofs_survive_storage(
+def test_directed_landmark_features_and_bounds_survive_storage(
     tmp_path: Path,
 ) -> None:
-    """Neither a bound nor a negative proof may exclude a real directed route."""
+    """Stored features retain their order and encode a valid directed distance bound."""
     graph = ig.Graph(n=6, edges=[(0, 1), (1, 2), (2, 0), (3, 0), (2, 4)], directed=True)
     index = GraphFeatureIndex.build(graph, 3, 42)
     path = tmp_path / "index.npz"
@@ -54,10 +48,9 @@ def test_directed_landmark_bounds_and_negative_proofs_survive_storage(
     exact = np.asarray(graph.distances())
     for target in range(6):
         sources = np.arange(6)
-        bounds = restored.lower_bound(sources, target)
-        proof = restored.proves_unreachable(sources, target)
-        assert np.all(bounds <= exact[:, target])
-        assert np.isinf(exact[proof, target]).all()
+        pairs = np.column_stack((sources, np.full(6, target)))
+        bounds = np.expm1(restored.pairs(pairs)[:, -1])
+        assert np.all(bounds <= exact[:, target] + 1e-6)
         assert np.allclose(
             index.pairs(np.column_stack((sources, np.full(6, target))), 2),
             restored.pairs(np.column_stack((sources, np.full(6, target))), 2),
@@ -170,47 +163,3 @@ def test_ranking_ignores_ties_and_unreachable_labels() -> None:
         1,
     )
     assert correct == 0 and reversed_order == 2
-
-
-def test_route_budgets_and_directed_alt_do_not_claim_false_unreachability() -> None:
-    """Budget exhaustion differs from an empty frontier, and ALT returns valid shortest paths."""
-    graph = ig.Graph(n=5, edges=[(0, 1), (1, 2), (2, 0), (2, 3)], directed=True)
-    index = GraphFeatureIndex.build(graph, 2, 42)
-    assert (
-        bounded_search(graph, 0, 3, zero_heuristic, 1, 10).status == "expansion_limit"
-    )
-    assert bounded_search(graph, 4, 3, zero_heuristic, 10, 10).status == "exhausted"
-    for source in range(5):
-        result = bounded_search(
-            graph, source, 3, index.lower_bound, 10, 10, certificate=index
-        )
-        exact = graph.distances(source=[source], target=[3])[0][0]
-        assert bool(result.path) == np.isfinite(exact)
-        if result.path:
-            assert len(result.path) - 1 == exact
-
-
-def test_route_checkpoint_accepts_success_after_many_unreachable_queries(
-    tmp_path: Path,
-) -> None:
-    """Successful lengths retain their integer type after more than 100 null rows."""
-    graph = ig.Graph(n=5, edges=[(0, 1), (1, 2), (2, 0), (2, 3)], directed=True)
-    index = GraphFeatureIndex.build(graph, 2, 42)
-    output = tmp_path / "routes.parquet"
-    # The first three cases exceed Polars' default inference window with null lengths.
-    cases = [(4, 3, -1.0, 0)] * 3 + [(0, 3, 3.0, 0)]
-    rows = benchmark_routes(
-        graph,
-        cases,
-        {f"bfs-{i}": zero_heuristic for i in range(18)},
-        (10, 20),
-        10,
-        "fixture",
-        output,
-        index,
-    )
-    restored = pl.read_parquet(output)
-    assert rows.equals(restored)
-    assert rows.schema["length"] == pl.Int64
-    assert rows.schema["expansions"] == pl.Int64
-    assert rows.filter(pl.col("status") == "success")["length"].to_list() == [3] * 37

@@ -1,0 +1,274 @@
+"""Verify arbitrary-mask features and the complete general-model preparation path."""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import json
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import numpy as np
+import polars as pl
+import torch
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from search_agent.db import EMBEDDING_DIMENSION, SelectableLexicalKey, WinkPosTag
+from search_agent.search.contracts import EdgeConstraints
+from search_agent.search.deep_learn.artifacts import sha256_file
+from search_agent.search.deep_learn.data.route_examples import (
+    RouteDataSettings,
+    generate,
+    rule_cases,
+)
+from search_agent.search.deep_learn.features.graph import GraphFeatureIndex
+from search_agent.search.deep_learn.features.lookup import (
+    GraphFeatureLookup,
+    GraphFeatureSettings,
+    prepare_tagged_edges,
+)
+from search_agent.search.deep_learn.models.bundles import build_model, export_model
+from search_agent.search.deep_learn.models.config import (
+    FeatureInputs,
+    ResidualMLPSettings,
+)
+from search_agent.search.deep_learn.serving.config import SavedFile, ServingManifest
+from search_agent.search.deep_learn.serving.predictor import SavedWordPredictor
+from search_agent.search.network_analysis import load_network
+
+
+def fixture_graph(root: Path) -> Path:
+    """Write stable vertex IDs and overlapping labels that expose incorrect tag mixing."""
+    root.mkdir()
+    pl.DataFrame(
+        {"node_id": range(12), "word": [f"word{index}" for index in range(12)]}
+    ).write_parquet(root / "wiktionary_nodes.parquet")
+    rows = []
+    fields = list(SelectableLexicalKey)
+    for form in (0, 1):
+        for source in range(12):
+            rows.extend(
+                [
+                    (
+                        source,
+                        (source + 1) % 12,
+                        fields.index(SelectableLexicalKey.GLOSSES),
+                        form,
+                        "NOUN",
+                    ),
+                    (
+                        source,
+                        (source + 2) % 12,
+                        fields.index(SelectableLexicalKey.SYNONYMS),
+                        form,
+                        "VERB",
+                    ),
+                ]
+            )
+        rows.extend(
+            [
+                (0, 3, fields.index(SelectableLexicalKey.GLOSSES), form, "VERB"),
+                (0, 3, fields.index(SelectableLexicalKey.SYNONYMS), form, "NOUN"),
+            ]
+        )
+    pl.DataFrame(
+        rows,
+        schema=[
+            ("source_id", pl.Int32),
+            ("target_id", pl.Int32),
+            ("edge_type", pl.Int16),
+            ("lemmatized", pl.Int16),
+            ("target_pos", pl.String),
+        ],
+        orient="row",
+    ).write_parquet(root / "wiktionary_edges.parquet")
+    return root
+
+
+def test_graph_features_cover_arbitrary_masks_and_match_graph_degrees(
+    tmp_path: Path,
+) -> None:
+    """All field/POS subsets preserve relation pairing, deduplicate targets and stay finite."""
+    graph_dir = fixture_graph(tmp_path / "graph")
+    tables = tmp_path / "tables"
+    tables.mkdir()
+    for form, name in ((False, "raw"), (True, "lemma")):
+        graph = load_network(EdgeConstraints(lemmatized=form), graph_dir)
+        GraphFeatureIndex.build(graph, 2, 42).save(tables / f"{name}.npz")
+    prepare_tagged_edges(graph_dir / "wiktionary_edges.parquet", tables / "tagged", 12)
+    provider = GraphFeatureLookup.load(tables, GraphFeatureSettings(landmarks=2))
+    pairs = np.column_stack((np.arange(12), np.full(12, 3)))
+    fields = [SelectableLexicalKey.GLOSSES, SelectableLexicalKey.SYNONYMS]
+    positions = [WinkPosTag.NOUN, WinkPosTag.VERB]
+    background = None
+    for form, field_bits, pos_bits in itertools.product(
+        (False, True), range(4), range(4)
+    ):
+        rules = EdgeConstraints(
+            lemmatized=form,
+            available_lexical_fields=frozenset(
+                field for i, field in enumerate(fields) if field_bits & (1 << i)
+            ),
+            available_pos=frozenset(
+                pos for i, pos in enumerate(positions) if pos_bits & (1 << i)
+            ),
+        )
+        graph = load_network(rules, graph_dir)
+        values = provider.pairs(pairs, rules)
+        assert np.isfinite(values).all()
+        for side in (0, 1):
+            incoming = np.asarray(graph.degree(pairs[:, side].tolist(), mode="in"))
+            outgoing = np.asarray(graph.degree(pairs[:, side].tolist(), mode="out"))
+            expected = np.column_stack(
+                (np.log1p(incoming), np.log1p(outgoing), incoming == 0, outgoing == 0)
+            )
+            np.testing.assert_allclose(
+                values[:, -8 + 4 * side : None if side == 1 else -4],
+                expected,
+                atol=1e-6,
+            )
+        if background is None:
+            background = values[:, :-8]
+        if not form:
+            np.testing.assert_array_equal(values[:, :-8], background)
+
+    # Word serving uses the same provider for unseen rules and never queries embeddings.
+    model = build_model(
+        ResidualMLPSettings(
+            features=FeatureInputs(
+                language="none", graph_feature_count=len(provider.schema())
+            ),
+            width=16,
+            blocks=1,
+        )
+    )
+    # Reload the complete serving package, including semantic columns and asset hashes.
+    weights = tmp_path / "model.pt"
+    export_model(model, weights, graph_columns=provider.schema())
+    node_path = graph_dir / "wiktionary_nodes.parquet"
+    manifest = ServingManifest(
+        model=SavedFile(path=weights, sha256=sha256_file(weights)),
+        nodes=SavedFile(path=node_path, sha256=sha256_file(node_path)),
+        tables=tuple(
+            SavedFile(path=path, sha256=sha256_file(path))
+            for path in sorted(tables.rglob("*"))
+            if path.is_file()
+        ),
+        features=GraphFeatureSettings(landmarks=2),
+    )
+    manifest_path = tmp_path / "serving.json"
+    manifest_path.write_text(manifest.model_dump_json())
+    predictor = SavedWordPredictor.load(manifest_path, torch.device("cpu"))
+
+    async def predict() -> None:
+        """Exercise empty and unusual selections through the public word interface."""
+        with patch(
+            "search_agent.search.deep_learn.serving.predictor.get_semantic_embeddings",
+            new_callable=AsyncMock,
+        ) as fetch:
+            for rules in (
+                EdgeConstraints(available_lexical_fields=frozenset()),
+                EdgeConstraints(available_pos=frozenset({WinkPosTag.NOUN})),
+            ):
+                bound = await predictor.bind_target(
+                    "word3", AsyncMock(spec=AsyncSession), rules
+                )
+                result = await bound(["word0", "unknown"])
+                assert set(result) == {"word0", "unknown"}
+                assert all(np.isfinite(value.distance) for value in result.values())
+            fetch.assert_not_awaited()
+
+    asyncio.run(predict())
+
+
+def test_route_data_keeps_unseen_rule_families_out_of_training(
+    tmp_path: Path,
+) -> None:
+    """Complete preparation preserves target IDs and source hashes across all data stages."""
+    graph_dir = fixture_graph(tmp_path / "graph")
+    backgrounds = tmp_path / "backgrounds"
+    for form, name in ((False, "raw"), (True, "lemma")):
+        path = backgrounds / f"normal-all-{name}"
+        path.mkdir(parents=True)
+        GraphFeatureIndex.build(
+            load_network(EdgeConstraints(lemmatized=form), graph_dir), 2, 42
+        ).save(path / "index.npz")
+    embeddings = tmp_path / "embeddings.npy"
+    np.save(
+        embeddings,
+        np.random.default_rng(42)
+        .normal(size=(12, EMBEDDING_DIMENSION))
+        .astype(np.float32),
+    )
+    settings = RouteDataSettings(
+        graph_dir=graph_dir,
+        embeddings=embeddings,
+        background_dir=backgrounds,
+        output_dir=tmp_path / "data",
+        goals=3,
+        rows_per_goal=8,
+        landmarks=2,
+        mixed_training_families=1,
+        heldout_families=1,
+    )
+    cases = rule_cases(settings)
+    masks = {
+        stage: {
+            (case.constraints.available_lexical_fields, case.constraints.available_pos)
+            for case in cases
+            if case.stage == stage
+        }
+        for stage in ("training", "validation", "test")
+    }
+    assert masks["training"].isdisjoint(masks["validation"] | masks["test"])
+    assert masks["validation"].isdisjoint(masks["test"])
+    generate(settings)
+    # A new Python process may serialize the same rule sets in another order.
+    manifest_path = settings.output_dir / "inputs.json"
+    manifest = json.loads(manifest_path.read_text())
+    for case in manifest["cases"]:
+        for field in ("available_lexical_fields", "available_pos"):
+            case["constraints"][field].reverse()
+    manifest_path.write_text(json.dumps(manifest))
+    generate(settings)
+    for stage in ("training", "validation", "test"):
+        directory = settings.output_dir / stage
+        metadata = torch.load(directory / "examples.pt", weights_only=True)
+        extra = torch.load(directory / "features-2-1.pt", weights_only=True)
+        assert extra["features"].shape == (
+            len(metadata["node_pairs"]),
+            len(extra["schema"]),
+        )
+        assert metadata["dataset_sha256"] == extra["dataset_sha256"]
+
+
+def test_actual_searches_allow_long_paths_and_two_outgoing_lanes(
+    tmp_path: Path,
+) -> None:
+    """Regular search can exceed seven moves, while Collide finds a common descendant."""
+    from search_agent.search.deep_learn.evaluation.search import search_case
+
+    graph_dir = fixture_graph(tmp_path / "graph")
+    graph = load_network(
+        EdgeConstraints(
+            available_lexical_fields=frozenset({SelectableLexicalKey.GLOSSES}),
+            available_pos=frozenset({WinkPosTag.NOUN}),
+        ),
+        graph_dir,
+    )
+    words = graph.vs["name"]
+    word_ids = dict(zip(words, range(len(words))))
+
+    def estimate(sources: np.ndarray, target: int) -> np.ndarray:
+        """Use uniform-cost search so the test depends on search semantics alone."""
+        return np.zeros(len(sources), dtype=np.float32)
+
+    # The cycle needs nine forward moves, or three from the opposite root.
+    regular = asyncio.run(
+        search_case(graph, words, word_ids, 0, 9, estimate, 30, "regular", 5)
+    )
+    collide = asyncio.run(
+        search_case(graph, words, word_ids, 0, 9, estimate, 30, "collide", 5)
+    )
+    assert regular["length"] == 9
+    assert collide["length"] == 3

@@ -42,3 +42,11 @@ def metrics_json(results: list[Mapping[str, float]]) -> str:
         for metrics in results
     ]
     return json.dumps(report, indent=2, allow_nan=False)
+
+
+def freeze_json(path: Path, value: str) -> None:
+    """Write a decision once, rejecting a different recipe on subsequent attempts."""
+    if path.exists() and json.loads(path.read_text()) != json.loads(value):
+        raise ValueError(f"Refusing to change the frozen experiment record: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(value)

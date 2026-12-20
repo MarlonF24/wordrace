@@ -219,7 +219,10 @@ class CostDataModule(LightningDataModule):
         # rows.
         if self.settings.structural_path is not None:
             sidecar = torch.load(
-                self.settings.structural_path, map_location="cpu", weights_only=True
+                self.settings.structural_path,
+                map_location="cpu",
+                weights_only=True,
+                mmap=True,
             )
             if sidecar["dataset_sha256"] != sha256_file(self.settings.path):
                 raise ValueError("Structural features belong to a different dataset.")

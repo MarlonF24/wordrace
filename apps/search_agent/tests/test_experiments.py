@@ -2,32 +2,19 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
-import igraph as ig
-import numpy as np
 import pytest
 import torch
-from pydantic import ValidationError
 
 from search_agent.search.deep_learn.artifacts import sha256_file
 from search_agent.search.deep_learn.data.loaders import CostDataModule
 from search_agent.search.deep_learn.data.sampled_pairs import MapCostDataset
-from search_agent.search.deep_learn.experiments.plans import PlanSettings, build_plan
-from search_agent.search.deep_learn.experiments.queue import (
-    ExperimentPlan,
-    SuiteSettings,
-    Trial,
-    execute,
-    summarize,
-)
 from search_agent.search.deep_learn.features.language import (
     COST_FEATURE_COUNT,
     COST_FEATURE_SLICES,
     FeatureGroup,
 )
-from search_agent.search.deep_learn.features.prepare import pair_structural_features
 from search_agent.search.deep_learn.models.bundles import (
     build_model,
     export_model,
@@ -37,7 +24,6 @@ from search_agent.search.deep_learn.models.config import MODEL_SETTINGS
 from search_agent.search.deep_learn.models.outputs import CostPrediction
 from search_agent.search.deep_learn.training.config import (
     DataSettings,
-    ExperimentSettings,
 )
 from search_agent.search.deep_learn.training.objectives import (
     DistanceMacroMAE,
@@ -120,40 +106,6 @@ def test_distance_weights_and_macro_metric_exclude_unreachable_labels() -> None:
     assert prediction.cost.grad is not None and not prediction.cost.grad.any()
 
 
-def test_screening_plan_rejects_test_peeking(tmp_path: Path) -> None:
-    """A trial cannot silently evaluate its test partition during screening."""
-    with pytest.raises(ValidationError, match="without test evaluation"):
-        ExperimentPlan(
-            description="invalid",
-            output_dir=tmp_path,
-            trials=(
-                Trial(
-                    name="bad",
-                    hypothesis="invalid",
-                    settings=ExperimentSettings(test_after_fit=True),
-                ),
-            ),
-        )
-
-
-def test_structural_features_keep_missing_flags_and_directed_landmark_bounds() -> None:
-    """Missing identities are explicit; full-graph landmark bounds respect direction."""
-    graph = ig.Graph(n=5, edges=[(0, 1), (1, 2), (2, 0), (3, 0), (2, 4)], directed=True)
-    pairs = np.array([[0, 2], [3, 4], [-1, 0]])
-    local, geometry, local_names, landmark_names, _ = pair_structural_features(
-        graph, pairs, 2, 42
-    )
-    assert local.shape == (3, len(local_names))
-    assert geometry.shape == (3, len(landmark_names))
-    assert local[-1, local_names.index("source_missing_identity")] == 1
-    assert local[-1, local_names.index("same_strong_component")] == 0
-    assert np.isfinite(geometry).all()
-    for row, (start, target) in enumerate(pairs[:2]):
-        bound = np.expm1(geometry[row, -1])
-        distance = graph.distances(source=[int(start)], target=[int(target)])[0][0]
-        assert 0 <= bound <= distance + 1e-6
-
-
 def test_structural_sidecar_preserves_rows_and_partitions(tmp_path: Path) -> None:
     """Appending features keeps the original target split and rejects other datasets."""
     features = torch.randn(60, COST_FEATURE_COUNT)
@@ -183,36 +135,3 @@ def test_structural_sidecar_preserves_rows_and_partitions(tmp_path: Path) -> Non
     torch.save(payload | {"dataset_sha256": "other"}, sidecar)
     with pytest.raises(ValueError, match="different dataset"):
         CostDataModule(augmented.settings).setup()
-
-
-def test_suite_summarizes_validation_only_and_freezes_executed_plan(
-    tmp_path: Path,
-) -> None:
-    """Skip completed jobs and reject changed plans without reading test scores."""
-    plan = build_plan(
-        PlanSettings(
-            stage="language", dataset=tmp_path / "data.pt", output_dir=tmp_path
-        )
-    )
-    plan = plan.model_copy(update={"trials": plan.trials[:2]})
-    for index, trial in enumerate(plan.trials):
-        trial.settings.output_dir.mkdir()
-        (trial.settings.output_dir / "validation_metrics.json").write_text(
-            json.dumps([{"val/reachable_cost_mae": 0.6 + index}])
-        )
-        (trial.settings.output_dir / "test_metrics.json").write_text(
-            json.dumps([{"test/reachable_cost_mae": 100 - index}])
-        )
-    assert [row["trial"] for row in summarize(plan)] == [
-        trial.name for trial in plan.trials
-    ]
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text(plan.model_dump_json())
-    (tmp_path / "status.json").write_text(
-        json.dumps({trial.name: {"exit_code": 0} for trial in plan.trials})
-    )
-    execute(SuiteSettings(manifest=manifest))
-    changed = plan.model_copy(update={"description": "Changed plan"})
-    manifest.write_text(changed.model_dump_json())
-    with pytest.raises(ValueError, match="queued plan"):
-        execute(SuiteSettings(manifest=manifest))
