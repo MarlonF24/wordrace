@@ -19,7 +19,7 @@ export PYTHONUNBUFFERED=1
 
 # A transferred NumPy file becomes visible under its final name only after rsync finishes.
 while [[ ! -f "$run_root/resources/vertex_embeddings.npy" ]]; do sleep 10; done
-"$python" -m search_agent.search.deep_learn.profile_data \
+"$python" -m search_agent.search.deep_learn.data.route_examples \
     --graph-dir "$run_root/resources/graph" \
     --embeddings "$run_root/resources/vertex_embeddings.npy" \
     --output-dir "$run_root/data" \

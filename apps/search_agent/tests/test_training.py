@@ -9,25 +9,27 @@ import pytest
 import torch
 from pydantic import ValidationError
 
-from search_agent.search.deep_learn.cost_apprx import MapCostDataset
-from search_agent.search.deep_learn.cost_model import (
+from search_agent.search.deep_learn.data.loaders import split_indices
+from search_agent.search.deep_learn.data.sampled_pairs import MapCostDataset
+from search_agent.search.deep_learn.features.language import (
     COST_FEATURE_COUNT,
     COST_FEATURE_SLICES,
-    TARGET_EMBEDDING_COLUMNS,
-    CostApproximation,
-    CostPrediction,
-)
-from search_agent.search.deep_learn.training import (
     GRAPH_SETTING_COLUMNS,
-    CostMetrics,
-    CostTask,
+    TARGET_EMBEDDING_COLUMNS,
+    FeatureGroup,
+)
+from search_agent.search.deep_learn.models.dense import DenseDistanceNetwork
+from search_agent.search.deep_learn.models.outputs import CostPrediction
+from search_agent.search.deep_learn.training.config import (
     DataSettings,
     ExperimentIdentity,
     ExperimentSettings,
     TrainingSettings,
-    run,
-    split_indices,
 )
+from search_agent.search.deep_learn.training.metrics import CostMetrics
+from search_agent.search.deep_learn.training.objectives import DISTANCE_BIN_MAX
+from search_agent.search.deep_learn.training.runner import run
+from search_agent.search.deep_learn.training.task import CostTask
 
 
 def test_group_splits_are_disjoint_complete_and_reproducible() -> None:
@@ -36,11 +38,11 @@ def test_group_splits_are_disjoint_complete_and_reproducible() -> None:
     features = torch.zeros(60, COST_FEATURE_COUNT)
     groups = torch.arange(20).repeat_interleave(3).float()
     features[:, TARGET_EMBEDDING_COLUMNS] = groups[:, None]
-    features[:, COST_FEATURE_SLICES["current_embedding"]] = groups[:, None]
+    features[:, COST_FEATURE_SLICES[FeatureGroup.CURRENT_EMBEDDING]] = groups[:, None]
     features[:, GRAPH_SETTING_COLUMNS] = groups[:, None]
     for split_by, columns in (
         ("target", TARGET_EMBEDDING_COLUMNS),
-        ("source", COST_FEATURE_SLICES["current_embedding"]),
+        ("source", COST_FEATURE_SLICES[FeatureGroup.CURRENT_EMBEDDING]),
         ("configuration", GRAPH_SETTING_COLUMNS),
     ):
         settings = DataSettings.model_validate({"split_by": split_by})
@@ -123,7 +125,7 @@ def test_training_export_evaluation_and_epoch_boundary_resume(tmp_path: Path) ->
     assert state["optimizer_states"] and state["lr_schedulers"]
 
     # Experiment bundles load without a Lightning wrapper.
-    from search_agent.search.deep_learn.models import load_model
+    from search_agent.search.deep_learn.models.bundles import load_model
 
     exported = load_model(
         settings.output_dir / "candidate_model.pt", torch.device("cpu")
@@ -149,7 +151,7 @@ def test_training_export_evaluation_and_epoch_boundary_resume(tmp_path: Path) ->
     # Copied-run diagnostics use the saved validation indices and never test rows.
     import polars as pl
 
-    from search_agent.search.deep_learn.evaluation import (
+    from search_agent.search.deep_learn.evaluation.predictions import (
         EvaluationSettings,
         compare_validation,
     )
@@ -174,6 +176,9 @@ def test_training_export_evaluation_and_epoch_boundary_resume(tmp_path: Path) ->
     task = CostTask(
         settings.training,
         ExperimentIdentity(dataset_sha256="different", data=settings.data),
+        settings.model,
+        settings.objective,
+        torch.ones(DISTANCE_BIN_MAX + 1),
     )
     with pytest.raises(ValueError, match="differs"):
         task.on_load_checkpoint(state)
@@ -181,19 +186,19 @@ def test_training_export_evaluation_and_epoch_boundary_resume(tmp_path: Path) ->
 
 def test_ablation_counts_every_row_once_and_uses_shared_groups() -> None:
     """Unequal batches produce a complete summary with one value per group/head."""
-    from search_agent.search.deep_learn.cost_model import COST_FEATURE_SLICES
-    from search_agent.search.deep_learn.feature_ablation import feature_attributions
+    from search_agent.search.deep_learn.evaluation.ablation import feature_attributions
+    from search_agent.search.deep_learn.features.language import COST_FEATURE_SLICES
 
     # Compare one group's summary to direct model output changes over every row.
     torch.manual_seed(9)
-    model = CostApproximation().eval()
+    model = DenseDistanceNetwork().eval()
     features = torch.randn(5, COST_FEATURE_COUNT)
     batches = [(features[:2], torch.zeros(2)), (features[2:], torch.zeros(3))]
     result = feature_attributions(model, batches, torch.device("cpu"))
     assert result.height == 2 * len(COST_FEATURE_SLICES)
     assert set(result["rows"].to_list()) == {5}
     ablated = features.clone()
-    ablated[:, COST_FEATURE_SLICES["current_embedding"]] = 0
+    ablated[:, COST_FEATURE_SLICES[FeatureGroup.CURRENT_EMBEDDING]] = 0
     with torch.inference_mode():
         expected = (model(features).cost - model(ablated).cost).abs()
     row = result.filter(

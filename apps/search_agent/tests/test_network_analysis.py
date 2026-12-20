@@ -72,9 +72,11 @@ def test_import_from_notebook_directory_uses_installed_igraph() -> None:
         [
             sys.executable,
             "-c",
-            "import igraph; "
-            "from search_agent.search.network_analysis import load_network; "
-            "assert callable(igraph.Graph)",
+            (
+                "import igraph\n"
+                "from search_agent.search.network_analysis import load_network\n"
+                "assert callable(igraph.Graph)"
+            ),
         ],
         cwd=application / "search",
         env=environment,

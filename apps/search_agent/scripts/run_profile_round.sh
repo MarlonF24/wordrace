@@ -54,4 +54,4 @@ if [[ $(cat "$run_root/preparation-exit-status") != 0 ]]; then
     printf 'Dataset preparation failed; inspect preparation.log.\n'
     exit 1
 fi
-"$python" -m search_agent.search.deep_learn.profile_round --root "$run_root"
+"$python" -m search_agent.search.deep_learn.experiments.round --root "$run_root"

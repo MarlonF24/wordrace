@@ -218,4 +218,8 @@ __marimo__/
 search/deep_learn/runs/
 
 # Prepared datasets, vertex caches, and row-aligned structural sidecars.
-search/deep_learn/data/
+search/deep_learn/artifacts/datasets/
+
+# Downloaded model releases and their graph-feature lookup tables.
+search/deep_learn/artifacts/models/*
+!search/deep_learn/artifacts/models/.gitkeep

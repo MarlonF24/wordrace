@@ -14,7 +14,7 @@ uv run --directory apps --project search_agent python -m search_agent.main serve
 
 ## Runtime Artifacts
 
-The search image includes the learned checkpoint and the exact-search graph snapshot. Production builds download them from pinned Hugging Face Model and Dataset revisions. The downloads happen during image builds, so running containers require neither Hub credentials nor network access. Local builds use the artifacts already downloaded under `search/deep_learn/models` and `search/graph`.
+The search image includes the learned checkpoint and the exact-search graph snapshot. Production builds download them from pinned Hugging Face Model and Dataset revisions. The downloads happen during image builds, so running containers require neither Hub credentials nor network access. Local builds use the artifacts already downloaded under `search/deep_learn/artifacts/models` and `search/graph`.
 
 `SEARCH_ALGORITHM=igraph` selects exact unweighted shortest-path search over the packaged Parquet graph. `SEARCH_ALGORITHM=learned` selects the learned A-star search over dictionary links and PostgreSQL embeddings. Both artifacts are included in each production image so changing the setting does not require a server-side file upload. Publish graph snapshots when dictionary links change, and keep their Dataset revision aligned with the database release.
 
@@ -44,7 +44,7 @@ Upload and tag the Model repository:
 
 ```bash
 uvx --from huggingface-hub hf upload OWNER/wordrace-model \
-  apps/search_agent/search/deep_learn/models/best_CostApproximation.pt \
+  apps/search_agent/search/deep_learn/artifacts/models/best_CostApproximation.pt \
   best_CostApproximation.pt \
   --commit-message 'Publish WordRace model v1'
 uvx --from huggingface-hub hf repos tag create OWNER/wordrace-model v1
@@ -291,19 +291,22 @@ uv run --directory apps --project search_agent python -m search_agent.search.gra
 
 ## Cost Approximation
 
-`CostApproximation` predicts reachability and remaining graph cost under the
+`DenseDistanceNetwork` predicts reachability and remaining graph cost under the
 same settings used by search. Each 1,570-column row contains current and target
 embeddings, pair interactions, the lemmatization flag, the lexical-field mask,
 and the 18-value Wink POS mask. Dataset generation and
-`LearnedCostHeuristic` share the same feature builder.
+the word predictor used by `LearnedCostHeuristic` use the same numerical layout.
 
 ### Generate, train, and evaluate
 
 Install the development dependencies with `uv sync --project apps/search_agent`.
 Lightning, TorchMetrics, Captum, and notebook tools belong to the development
-dependency group; the inference model imports none of them. The deployed model
-remains the baseline. Configurable experimental models use a separate artifact
-format and do not replace the serving model automatically. See
+dependency group. The inference model imports none of them. The default serving
+artifact is the original dense network. Configurable neural
+bundles record their family and feature schema. Graph models additionally require
+a JSON serving manifest identifying their lookup tables. `SEARCH_MODEL_PATH`
+selects that artifact without changing search scoring. See the
+[learning code guide](search/deep_learn/README.md) for package navigation and serving, and
 [the experiment guide](search/deep_learn/EXPERIMENTS.md) for architectures, graph
 features, screening plans, and result interpretation.
 
@@ -314,18 +317,18 @@ identifiers when known; `unrecorded` explicitly means provenance is unavailable.
 
 ```bash
 # Generate exact distance/reachability labels without imposing an artificial class ratio.
-uv run --directory apps --project search_agent python -m search_agent.search.deep_learn.training \
+uv run --directory apps --project search_agent python -m search_agent.search.deep_learn.training.runner \
   --mode generate --data.graph-revision v1 --data.embeddings-revision unrecorded
 
 # Train a reproducible baseline and write a separate candidate artifact.
-uv run --directory apps --project search_agent python -m search_agent.search.deep_learn.training \
+uv run --directory apps --project search_agent python -m search_agent.search.deep_learn.training.runner \
   --mode train --data.graph-revision v1 --data.embeddings-revision unrecorded
 
 # Inspect all validated configuration options before starting an experiment.
-uv run --directory apps --project search_agent python -m search_agent.search.deep_learn.training --help
+uv run --directory apps --project search_agent python -m search_agent.search.deep_learn.training.runner --help
 ```
 
-Defaults use `search_agent/search/deep_learn/data/cost_approx_dataset.pt` and
+Defaults use `search_agent/search/deep_learn/artifacts/datasets/cost_approx_dataset.pt` and
 `search_agent/search/deep_learn/runs/baseline`, relative to the `apps` working
 directory selected by these commands. Pass `--data.path` and `--output-dir` to
 select other paths. Generation refuses to overwrite an existing dataset, and a
@@ -336,7 +339,7 @@ prior. This changes how reachability probabilities should be interpreted.
 Pydantic Settings validates CLI values and environment variables prefixed with
 `WORDRACE_TRAIN_`. Nested environment names use two underscores, such as
 `WORDRACE_TRAIN_TRAINING__EPOCHS`; nested CLI names use dots, such as
-`--training.epochs`. CLI values take precedence. `deep_learn/train.ipynb` provides
+`--training.epochs`. CLI values take precedence. `deep_learn/notebooks/train.ipynb` provides
 the same workflow through typed Python settings rather than a second training
 implementation.
 
@@ -379,16 +382,19 @@ model revision, pooling, precision, or generation method.
 
 After training, `validation_metrics.json` evaluates the best validation
 checkpoint. `candidate_model.pt` contains its architecture settings and CPU
-tensors; load it through `deep_learn.models.load_model` without Lightning.
+tensors; load it through `deep_learn.models.bundles.load_model` without Lightning.
 Keep `identity.json` with the bundle, including the structural schema when used.
-The serving model still uses its existing plain state dictionary.
+`SavedWordPredictor.load` reads these bundles. Pass the resulting object to
+`LearnedCostHeuristic`. Graph models require the
+lookup files described by `serving.config.ServingManifest`. The original serving
+checkpoint remains the default until another artifact is selected.
 
 Test evaluation is explicit: use `--mode evaluate --checkpoint PATH` with the
 matching model, objective, and data settings. For a single final run,
 `--test-after-fit` also writes `test_metrics.json`. Screening queues reject this
 flag so repeated experiments cannot silently evaluate the test partition.
 
-`deep_learn/feature_ablation.ipynb` uses the validation partition and the shared
+`deep_learn/notebooks/feature_ablation.ipynb` uses the validation partition and the shared
 feature-group boundaries. It reports mean absolute sensitivity and population
 standard deviation, with each row counted once. Zero ablation can produce
 unrealistic inputs; feature removal should be assessed through retraining and

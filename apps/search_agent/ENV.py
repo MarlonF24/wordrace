@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field
@@ -25,6 +26,8 @@ class Settings(BaseSettings):
         search_algorithm: "igraph" uses the exported graph for exact fewest-move
             routes; "learned" uses bounded database search ordered by the serving
             model. This selects HTTP search, not an experiment's network architecture.
+        search_model_path: Weight file or JSON serving manifest selected by learned
+            search. A manifest also supplies the model's graph lookup tables.
         max_filtered_graph_cache_size: Maximum number of rule-filtered graph copies
             retained across IgraphSearch instances. Base raw/lemma graphs are separate.
             Increasing this saves rebuilds but consumes more memory.
@@ -41,7 +44,18 @@ class Settings(BaseSettings):
     api_host: str = "127.0.0.1"
     api_port: int = 8000
     search_algorithm: Literal["igraph", "learned"] = "learned"
-    max_filtered_graph_cache_size: int = Field(default=4, ge=1) # Maximum number of filtered graphs to cache in memory for igraph searches.
+    search_model_path: Path = (
+        Path(__file__).parent
+        / "search"
+        / "deep_learn"
+        / "artifacts"
+        / "models"
+        / "serving"
+        / "serving.json"
+    )
+    max_filtered_graph_cache_size: int = Field(
+        default=4, ge=1
+    )  # Maximum number of filtered graphs to cache in memory for igraph searches.
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

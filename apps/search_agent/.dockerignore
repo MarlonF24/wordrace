@@ -8,5 +8,6 @@
 .ruff_cache/
 **/*.dump
 search/benchmark_results/
-search/deep_learn/data/
+search/deep_learn/artifacts/datasets/
 tests/
+search/deep_learn/runs/

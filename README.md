@@ -141,7 +141,7 @@ Hugging Face stores two private repositories with distinct responsibilities:
 
 Matching release tags are convenient labels, while full commit IDs provide strict immutability. A Hugging Face Collection may group the repositories for navigation but is not part of deployment.
 
-Search-agent images contain both `best_CostApproximation.pt` and the graph Parquets. Production image builds download them from pinned Model and Dataset revisions, so the active implementation can be changed with `SEARCH_ALGORITHM` without uploading artifacts to Oracle. `igraph` searches the packaged graph snapshot; `learned` traverses dictionary edges and loads embeddings from PostgreSQL. Keep the graph revision aligned with the dictionary data it represents. Database dumps are downloaded onto Oracle for initial PostgreSQL bootstrap and restored into the persistent database; normal deployments do not upload or restore them. Running applications need neither Hugging Face credentials nor network access.
+Search-agent images contain both `best_CostApproximation.pt` and the graph Parquets. Production image builds download them from pinned Model and Dataset revisions, so the active implementation can be changed with `SEARCH_ALGORITHM` without uploading artifacts to Oracle. `igraph` searches the packaged graph snapshot; `learned` traverses dictionary edges and uses the predictor selected by `SEARCH_MODEL_PATH`. The default dense model reads language vectors from PostgreSQL. Graph models additionally require the lookup files described in the [learning code guide](apps/search_agent/search/deep_learn/README.md). Keep the graph revision aligned with the dictionary data it represents. Database dumps are downloaded onto Oracle for initial PostgreSQL bootstrap and restored into the persistent database; normal deployments do not upload or restore them. Running applications need neither Hugging Face credentials nor network access.
 
 ### Export database data
 
@@ -175,7 +175,7 @@ The `hf` CLI uses HTTPS and a user access token; it does not use the SSH key con
 uvx --from huggingface-hub hf auth login
 
 uvx --from huggingface-hub hf upload OWNER/wordrace-model \
-  apps/search_agent/search/deep_learn/models/best_CostApproximation.pt \
+  apps/search_agent/search/deep_learn/artifacts/models/best_CostApproximation.pt \
   best_CostApproximation.pt \
   --commit-message 'Publish WordRace model v1'
 

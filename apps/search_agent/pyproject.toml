@@ -56,7 +56,15 @@ explicit = true
 entrypoint = "search_agent.api:app"
 
 [tool.pyright]
+exclude = ["search/deep_learn/runs", "search/deep_learn/artifacts", "**/__pycache__"]
 venvPath = "."
 venv = ".venv"
 extraPaths = [".."]
 pythonVersion = "3.14"
+
+[tool.ruff.lint]
+logger-objects = ["search_agent.logger.logger"]
+
+[tool.ruff.lint.per-file-ignores]
+# The service exposes its environment settings through the established ENV module.
+"ENV.py" = ["N999"]

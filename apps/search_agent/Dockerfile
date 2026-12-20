@@ -8,7 +8,7 @@ FROM ghcr.io/astral-sh/uv:${UV_VERSION}-python3.14-trixie-slim AS base
 FROM base AS artifacts
 
 WORKDIR /bundle
-COPY search/deep_learn/models/ ./model/
+COPY search/deep_learn/artifacts/models/ ./model/
 COPY search/graph/ ./graph/
 
 ARG SEARCH_MODEL_REPOSITORY=""
@@ -27,11 +27,11 @@ RUN --mount=type=secret,id=hf_token \
         fi; \
         uvx --from "huggingface-hub==$HUGGINGFACE_HUB_VERSION" hf download \
             "$SEARCH_MODEL_REPOSITORY" \
-            best_CostApproximation.pt \
+            --include "serving/**" \
             --revision "$SEARCH_MODEL_REVISION" \
             --local-dir /bundle/model; \
     fi; \
-    test -s model/best_CostApproximation.pt; \
+    test -s model/serving/serving.json; \
     if [ -n "$SEARCH_GRAPH_REPOSITORY" ]; then \
         test -n "$SEARCH_GRAPH_REVISION"; \
         if [ -s /run/secrets/hf_token ]; then \
@@ -68,8 +68,8 @@ ENV PATH="/app/search_agent/.venv/bin:$PATH" \
 
 WORKDIR /app
 COPY --chown=10001:10001 . ./search_agent
-COPY --from=artifacts --chown=10001:10001 /bundle/model/best_CostApproximation.pt \
-    ./search_agent/search/deep_learn/models/best_CostApproximation.pt
+COPY --from=artifacts --chown=10001:10001 /bundle/model/ \
+    ./search_agent/search/deep_learn/artifacts/models/
 COPY --from=artifacts --chown=10001:10001 /bundle/graph/ ./search_agent/search/graph/
 
 EXPOSE 8000

@@ -13,16 +13,22 @@ from pathlib import Path
 from typing import Literal, cast
 
 import numpy as np
+import torch
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from tqdm.auto import tqdm
 
 from search_agent.db import Embeddings, SelectableLexicalKey, WinkPosTag
+from search_agent.ENV import ENV
 from search_agent.logger import logger
 from search_agent.search.contracts import (
     CollideSearchResult,
     EdgeConstraints,
     RegularSearchResult,
+)
+from search_agent.search.deep_learn.serving.predictor import (
+    SavedWordPredictor,
+    WordPairPredictor,
 )
 from search_agent.search.igraph_search import IgraphSearch
 from search_agent.search.profiles import (
@@ -39,7 +45,6 @@ from search_agent.search.scoring import (
     LearnedCostHeuristic,
 )
 from search_agent.search.search import GeneralizedShortestPathSearch
-
 
 type SearchMode = Literal["regular", "collide"]
 type BenchmarkStatus = Literal["success", "no_route", "error"]
@@ -261,6 +266,7 @@ def final_profiles(mode: SearchMode) -> tuple[BenchmarkProfile, ...]:
 
 def _learned_astar(
     name: str,
+    predictor: WordPairPredictor,
     *,
     heuristic_weight: float = 1.0,
     unreachable_penalty: float = 0.0,
@@ -269,6 +275,7 @@ def _learned_astar(
 
     Args:
         name: Identifier for benchmark tables and manual selection.
+        predictor: Loaded prediction provider shared by the compared scoring policies.
         heuristic_weight: Multiplier of predicted remaining cost in AStarScorer.
         unreachable_penalty: Extra cost scaled by predicted unreachability probability.
 
@@ -280,6 +287,7 @@ def _learned_astar(
         search=GeneralizedShortestPathSearch.best_first_search(
             scorer=AStarScorer(
                 LearnedCostHeuristic(
+                    predictor,
                     unreachable_penalty=unreachable_penalty,
                 ),
                 heuristic_weight=heuristic_weight,
@@ -319,6 +327,8 @@ def _embedding_astar(
 
 def regular_algorithms() -> tuple[BenchmarkAlgorithm, ...]:
     """Return every regular-search configuration in broad screening."""
+    # Load once so all learned policies compare the same prepared predictor.
+    predictor = SavedWordPredictor.load(ENV.search_model_path, torch.device("cpu"))
     return (
         BenchmarkAlgorithm(
             "breadth-first",
@@ -345,21 +355,24 @@ def regular_algorithms() -> tuple[BenchmarkAlgorithm, ...]:
         BenchmarkAlgorithm(
             "learned-global-greedy",
             GeneralizedShortestPathSearch.best_first_search(
-                scorer=GreedyScorer(LearnedCostHeuristic()),
+                scorer=GreedyScorer(LearnedCostHeuristic(predictor)),
             ),
             uses_learned_model=True,
         ),
         _learned_astar(
             "learned-a-star-w0.5-p0",
+            predictor,
             heuristic_weight=0.5,
         ),
-        _learned_astar("learned-a-star-w1-p0"),
+        _learned_astar("learned-a-star-w1-p0", predictor),
         _learned_astar(
             "learned-a-star-w1-p1",
+            predictor,
             unreachable_penalty=1.0,
         ),
         _learned_astar(
             "learned-a-star-w1-p3",
+            predictor,
             unreachable_penalty=3.0,
         ),
     )
@@ -367,6 +380,7 @@ def regular_algorithms() -> tuple[BenchmarkAlgorithm, ...]:
 
 def collide_algorithms() -> tuple[BenchmarkAlgorithm, ...]:
     """Return fixed-root collide screening configurations."""
+    predictor = SavedWordPredictor.load(ENV.search_model_path, torch.device("cpu"))
     return (
         BenchmarkAlgorithm(
             "breadth-first",
@@ -380,17 +394,20 @@ def collide_algorithms() -> tuple[BenchmarkAlgorithm, ...]:
                 scorer=AStarScorer(EmbeddingSimilarityHeuristic()),
             ),
         ),
-        _learned_astar("learned-a-star-w1-p0"),
+        _learned_astar("learned-a-star-w1-p0", predictor),
         _learned_astar(
             "learned-a-star-w1-p1",
+            predictor,
             unreachable_penalty=1.0,
         ),
         _learned_astar(
             "learned-a-star-w1-p3",
+            predictor,
             unreachable_penalty=3.0,
         ),
         _learned_astar(
             "learned-a-star-w0.5-p0",
+            predictor,
             heuristic_weight=0.5,
         ),
     )
@@ -987,7 +1004,9 @@ def summarize_results(
                     if measured_durations
                     else 0.0
                 ),
-                mean_path_length=(float(np.mean(path_lengths)) if path_lengths else 0.0),
+                mean_path_length=(
+                    float(np.mean(path_lengths)) if path_lengths else 0.0
+                ),
                 mean_optimality=(float(np.mean(optimalities)) if optimalities else 0.0),
                 exception_count=sum(result.status == "error" for result in group),
             )
@@ -1064,7 +1083,9 @@ def write_csv(
     first_row = rows[0]
     if isinstance(first_row, BenchmarkResult):
         serialized_rows = [
-            result.to_csv_row() for result in rows if isinstance(result, BenchmarkResult)
+            result.to_csv_row()
+            for result in rows
+            if isinstance(result, BenchmarkResult)
         ]
     else:
         serialized_rows = [asdict(row) for row in rows]
@@ -1114,7 +1135,9 @@ def read_benchmark_results(path: Path) -> list[BenchmarkResult]:
                     status=cast(BenchmarkStatus, row["status"]),
                     start_path=start_path,
                     target_path=target_path,
-                    start_links=(int(row["start_links"]) if row["start_links"] else None),
+                    start_links=(
+                        int(row["start_links"]) if row["start_links"] else None
+                    ),
                     target_links=(
                         int(row["target_links"]) if row["target_links"] else None
                     ),
@@ -1122,7 +1145,9 @@ def read_benchmark_results(path: Path) -> list[BenchmarkResult]:
                         int(row["combined_links"]) if row["combined_links"] else None
                     ),
                     exact_cost=int(row["exact_cost"]) if row["exact_cost"] else None,
-                    optimality=(float(row["optimality"]) if row["optimality"] else None),
+                    optimality=(
+                        float(row["optimality"]) if row["optimality"] else None
+                    ),
                     duration_ms=float(row["duration_ms"]),
                     error=row["error"] or None,
                 )

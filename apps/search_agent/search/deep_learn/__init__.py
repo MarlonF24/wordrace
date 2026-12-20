@@ -1,7 +1,3 @@
-"""Inference-safe public API for the deployed baseline model."""
+"""Learn and evaluate directed route-distance models. See README.md for entry points."""
 
 from __future__ import annotations
-
-from search_agent.search.deep_learn.cost_model import CostApproximation
-
-__all__ = ["CostApproximation"]

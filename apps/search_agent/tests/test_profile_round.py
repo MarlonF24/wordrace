@@ -10,34 +10,32 @@ import polars as pl
 import pytest
 import torch
 
-from search_agent.search.deep_learn.cost_apprx import MapCostDataset
-from search_agent.search.deep_learn.cost_model import COST_FEATURE_COUNT
-from search_agent.search.deep_learn.graph_features import (
+from search_agent.search.deep_learn.artifacts import sha256_file
+from search_agent.search.deep_learn.data.loaders import CostDataModule
+from search_agent.search.deep_learn.data.route_examples import sample_goal_rows
+from search_agent.search.deep_learn.data.sampled_pairs import MapCostDataset
+from search_agent.search.deep_learn.evaluation.assessment import zero_heuristic
+from search_agent.search.deep_learn.evaluation.routes import (
+    benchmark_routes,
+    bounded_search,
+)
+from search_agent.search.deep_learn.features.graph import (
     LANDMARK_PAIR_WIDTH,
     LOCAL_PAIR_WIDTH,
     GraphFeatureIndex,
 )
-from search_agent.search.deep_learn.models import (
-    ExperimentModel,
-    ModelSettings,
+from search_agent.search.deep_learn.features.language import COST_FEATURE_COUNT
+from search_agent.search.deep_learn.models.bundles import (
+    build_model,
     export_model,
     load_model,
 )
-from search_agent.search.deep_learn.objectives import (
+from search_agent.search.deep_learn.models.config import MODEL_SETTINGS
+from search_agent.search.deep_learn.training.config import DataSettings
+from search_agent.search.deep_learn.training.objectives import (
     DistanceObjective,
     ObjectiveSettings,
     legal_move_ranking_loss,
-)
-from search_agent.search.deep_learn.profile_data import sample_goal_rows
-from search_agent.search.deep_learn.profile_evaluation import zero_heuristic
-from search_agent.search.deep_learn.route_evaluation import (
-    benchmark_routes,
-    bounded_search,
-)
-from search_agent.search.deep_learn.training import (
-    CostDataModule,
-    DataSettings,
-    sha256_file,
 )
 
 
@@ -122,13 +120,14 @@ def test_endpoint_attention_categories_export_and_train_as_a_distribution(
     tmp_path: Path,
 ) -> None:
     """Endpoint graph tokens and directional projections retain categorical predictions."""
-    model = ExperimentModel(
-        ModelSettings(
-            architecture="pair_attention",
-            structural_width=78,
-            endpoint_context=True,
-            shared_word_projection=False,
-            distance_categories=17,
+    model = build_model(
+        MODEL_SETTINGS.validate_python(
+            {
+                "architecture": "endpoint_attention",
+                "distance_categories": 17,
+                "features": {"graph_feature_count": 78},
+                "endpoint": {"include_graph": True, "shared_weights": False},
+            }
         )
     ).eval()
     features = torch.randn(4, COST_FEATURE_COUNT + 78)
@@ -145,7 +144,7 @@ def test_endpoint_attention_categories_export_and_train_as_a_distribution(
     assert torch.isfinite(loss)
     loss.backward()
     path = tmp_path / "model.pt"
-    export_model(model, path)
+    export_model(model, path, graph_columns=tuple(f"graph_{i}" for i in range(78)))
     restored = load_model(path, torch.device("cpu"))
     torch.testing.assert_close(prediction.cost, restored(features).cost)
 

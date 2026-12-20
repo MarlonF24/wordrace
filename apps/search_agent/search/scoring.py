@@ -5,7 +5,7 @@ Smaller numeric scores are processed first. A heuristic estimates remaining
 cost from a candidate word to a target, while an informed scorer can add the
 cost already spent reaching the candidate.
 
-bind_target prepares the target's vectors and game flags once, then returns an
+bind_target prepares the target and any model-specific inputs once, then returns an
 async function accepting batches of SearchNode values. Learned/semantic scores
 normally guide ordering only: declaring is_admissible is a caller promise that
 estimates never exceed true remaining cost, not a check performed by this module.
@@ -15,84 +15,41 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Collection
-from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NamedTuple, final
+from typing import TYPE_CHECKING, NamedTuple, final
 
-from jaxtyping import Float
 import numpy as np
+from jaxtyping import Float
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-import torch as t
 
 from search_agent.db import (
     Embeddings,
-    NUM_SELECTABLE_LEXICAL_KEYS,
-    NUM_WINK_POS_TAGS,
-    SelectableLexicalKey,
-    WinkPosTag,
 )
-from search_agent.logger import logger
 from search_agent.search.contracts import EdgeConstraints
+from search_agent.search.deep_learn.features.embeddings import (
+    get_semantic_embedding,
+    get_semantic_embeddings,
+)
 
 if TYPE_CHECKING:
-    from search_agent.search.deep_learn.cost_model import CostApproximation
+    from search_agent.search.deep_learn.serving.predictor import WordPairPredictor
 
 
 type SimilarityFunc = Callable[
     [Float[np.ndarray, "... dims"], Float[np.ndarray, "... dims"]],
-    Float[np.ndarray, "..."],
+    Float[np.ndarray, " ..."],
 ]
 type NodeScores = dict[SearchNode, float]
 type TargetBoundScorer = Callable[[Collection[SearchNode]], Awaitable[NodeScores]]
 
 
-FILE_DIR = Path(__file__).parent
 COSINE_NORM_EPSILON = 1e-12
-LEARNED_COST_MODEL_PATH = FILE_DIR / "deep_learn" / "models" / "best_CostApproximation.pt"
-
-
-async def get_semantic_embedding(
-    session: AsyncSession,
-    word: str,
-) -> Float[np.ndarray, "dims"]:
-    """Return the stored semantic embedding for one word.
-
-    Args:
-        session: Async SQLAlchemy session.
-        word: Dictionary word whose embedding should be fetched.
-
-    Returns:
-        The word's embedding vector.
-    """
-    result = await session.execute(
-        select(Embeddings.embedding).where(Embeddings.word == word)
-    )
-    return result.scalar_one()
-
-
-async def get_semantic_embeddings(
-    session: AsyncSession,
-    words: Collection[str],
-):
-    """Return stored word and embedding rows for a search-node collection.
-
-    Args:
-        session: Async SQLAlchemy session.
-        words: Dictionary words whose embeddings should be fetched.
-
-    Returns:
-        SQLAlchemy rows containing each found word and embedding.
-    """
-    result = await session.execute(
-        select(Embeddings.word, Embeddings.embedding).where(Embeddings.word.in_(words))
-    )
-    return result.tuples().all()
 
 
 async def get_graph_embeddings(
     session: AsyncSession,
     word: str,
-) -> Float[np.ndarray, "dims"] | None:
+) -> Float[np.ndarray, " dims"] | None:
     """Reserve the graph-embedding heuristic interface.
 
     Args:
@@ -109,13 +66,13 @@ async def get_graph_embeddings(
     )
 
 
-_GLOBAL_MEAN_CACHE: dict[int, Float[np.ndarray, "dims"]] = {}
+_GLOBAL_MEAN_CACHE: dict[int, Float[np.ndarray, " dims"]] = {}
 
 
 async def get_global_mean(
     session: AsyncSession,
     sample_limit: int = 1000,
-) -> Float[np.ndarray, "dims"]:
+) -> Float[np.ndarray, " dims"]:
     """Return a cached mean over a bounded sample of stored embeddings.
 
     Args:
@@ -202,7 +159,9 @@ class Scorer(ABC):
 
     def __repr__(self) -> str:
         """Return the scorer name and its configured options."""
-        options = f" ({', '.join(self.options_display)})" if self.options_display else ""
+        options = (
+            f" ({', '.join(self.options_display)})" if self.options_display else ""
+        )
         return f"{self.__class__.__name__}{options}"
 
 
@@ -322,8 +281,8 @@ class Heuristic(Scorer):
 
 def cosine_similarity(
     nodes: Float[np.ndarray, "... dims"],
-    target: Float[np.ndarray, "dims"],
-) -> Float[np.ndarray, "..."]:
+    target: Float[np.ndarray, " dims"],
+) -> Float[np.ndarray, " ..."]:
     """Measure the alignment of each candidate meaning vector with the target.
 
     Args:
@@ -342,8 +301,8 @@ def cosine_similarity(
 
 def negative_euclidean_distance(
     nodes: Float[np.ndarray, "... dims"],
-    target: Float[np.ndarray, "dims"],
-) -> Float[np.ndarray, "..."]:
+    target: Float[np.ndarray, " dims"],
+) -> Float[np.ndarray, " ..."]:
     """Use the negative straight-line gap between embeddings as a similarity.
 
     Args:
@@ -406,8 +365,8 @@ class EmbeddingSimilarityHeuristic(Heuristic):
         self,
         session: AsyncSession,
         word: str,
-        global_mean: Float[np.ndarray, "dims"] | None,
-    ) -> Float[np.ndarray, "dims"]:
+        global_mean: Float[np.ndarray, " dims"] | None,
+    ) -> Float[np.ndarray, " dims"]:
         """Read the target's vector and optionally subtract a centering vector.
 
         Args:
@@ -429,8 +388,8 @@ class EmbeddingSimilarityHeuristic(Heuristic):
         self,
         nodes: Collection[SearchNode],
         target: SearchNode,
-        target_embedding: Float[np.ndarray, "dims"],
-        global_mean: Float[np.ndarray, "dims"] | None,
+        target_embedding: Float[np.ndarray, " dims"],
+        global_mean: Float[np.ndarray, " dims"] | None,
         session: AsyncSession,
     ) -> NodeScores:
         """Score one node batch against a prepared target embedding.
@@ -521,202 +480,48 @@ class EmbeddingSimilarityHeuristic(Heuristic):
 
 
 class LearnedCostHeuristic(Heuristic):
-    """Use the serving baseline network to estimate remaining directed move count.
-
-    The network receives stored endpoint vectors and game-rule flags. Negative
-    predictions are clipped to zero; an optional reachability penalty changes queue
-    ordering without discarding a word outright.
+    """Convert word-pair predictions into priorities for discovered paths.
 
     Attributes:
-        model_path: Plain serving-baseline state-dict file loaded by
-            cost_model.CostApproximation.load_model, not an experiment bundle.
-        device: PyTorch device for model weights and feature batches.
-        not_found_value: Candidate score when its word has no stored embedding.
-        unreachable_penalty: Added cost times predicted unreachability probability.
-            Zero ignores the classifier when ordering search work.
-        is_admissible: Caller-supplied lower-bound promise inherited from Heuristic.
-            Learned estimates do not establish this guarantee themselves.
-        model: Loaded CostApproximation instance, or None until first use.
-        _lexical_field_to_index: Enum-order mapping used by the shared feature layout.
-        _pos_to_index: Corresponding mapping for contextual Wink token tags.
+        predictor: Prepared object that accepts words and game rules. Its caller
+            selects and loads the model before constructing this heuristic.
+        not_found_value: Priority for words omitted by the predictor.
+        unreachable_penalty: Cost added in proportion to predicted unreachability.
+        is_admissible: Caller promise that scores lower-bound true remaining cost.
+            Learned predictions do not establish this property themselves.
     """
-
-    _lexical_field_to_index = {
-        lexical_field: index for index, lexical_field in enumerate(SelectableLexicalKey)
-    }
-    _pos_to_index = {pos: index for index, pos in enumerate(WinkPosTag)}
 
     def __init__(
         self,
-        model_path: Path | str = LEARNED_COST_MODEL_PATH,
-        device: Literal["cpu", "cuda"] = "cpu",
+        predictor: WordPairPredictor,
         not_found_value: float = float("inf"),
         unreachable_penalty: float = 0.0,
         is_admissible: bool = False,
-    ):
-        """Configure lazy loading and scoring with the deployed baseline architecture.
+    ) -> None:
+        """Set the prediction provider and the rule for converting its outputs to costs.
 
         Args:
-            model_path: Plain tensor-weight file accepted by
-                CostApproximation.load_model.
-                Full Lightning checkpoints and models.export_model bundles differ.
-            device: cpu or cuda device used for prediction.
-            not_found_value: Priority for candidate words without stored vectors.
-            unreachable_penalty: Multiplier of predicted unreachability probability,
-                added to the nonnegative distance estimate. Zero disables this term.
-            is_admissible: Whether the caller guarantees the resulting costs never
-                overestimate true remaining regular distance. Default False is
-                appropriate
-                for this learned model; the constructor does not prove that property.
+            predictor: Object returning distances and reachability for word pairs.
+                Use SavedWordPredictor.load at the application's construction point
+                when the model is stored in a weight file or serving manifest.
+            not_found_value: Priority when required prediction inputs are unavailable.
+            unreachable_penalty: Multiplier of one minus the reachability probability.
+                Zero uses the distance estimate alone.
+            is_admissible: Whether the caller guarantees that the complete score
+                never exceeds the true remaining distance. Defaults to False.
         """
         super().__init__(is_admissible=is_admissible)
-        self.model_path = Path(model_path)
-        self.device = t.device(device)
+        self.predictor = predictor
         self.not_found_value = not_found_value
         self.unreachable_penalty = unreachable_penalty
-        self.model: CostApproximation | None = None
 
     @property
     def options_display(self) -> list[str]:
-        """Return checkpoint and inference options used in search displays."""
+        """Identify the prediction provider and reachability contribution."""
         return [
-            self.model_path.name,
+            type(self.predictor).__name__,
             f"UnreachablePenalty: {self.unreachable_penalty}",
         ]
-
-    def _load_model(self) -> CostApproximation:
-        """Load and retain the configured model checkpoint on first use."""
-        if self.model is not None:
-            return self.model
-
-        # Import lazily so ordinary search imports do not initialize the
-        # deep-learning package or create a package import cycle.
-        from search_agent.search.deep_learn.cost_model import (
-            CostApproximation,
-        )
-
-        logger.info(
-            "Loading learned-cost model from %s on %s.",
-            self.model_path,
-            self.device,
-        )
-        model = CostApproximation.load_model(self.model_path, self.device)
-        model.eval()
-        self.model = model
-        return model
-
-    def _build_lexical_field_mask(
-        self,
-        available_lexical_fields: Collection[SelectableLexicalKey],
-    ) -> Float[np.ndarray, f"{NUM_SELECTABLE_LEXICAL_KEYS}"]:
-        """Encode enabled dictionary sections in the model's fixed enum order.
-
-        Args:
-            available_lexical_fields: Sections selected by EdgeConstraints.
-
-        Returns:
-            Float32 vector with one at selected enum positions and zero elsewhere.
-        """
-        mask = np.zeros(NUM_SELECTABLE_LEXICAL_KEYS, dtype=np.float32)
-        for lexical_field in available_lexical_fields:
-            mask[self._lexical_field_to_index[lexical_field]] = 1.0
-        return mask
-
-    def _build_pos_mask(
-        self,
-        available_pos: Collection[WinkPosTag],
-    ) -> Float[np.ndarray, f"{NUM_WINK_POS_TAGS}"]:
-        """Encode allowed contextual token tags in the model's fixed enum order.
-
-        Args:
-            available_pos: Wink tags selected by EdgeConstraints, not entry-level POS.
-
-        Returns:
-            Float32 vector matching cost_model's pos_mask feature columns.
-        """
-        mask = np.zeros(NUM_WINK_POS_TAGS, dtype=np.float32)
-        for pos in available_pos:
-            mask[self._pos_to_index[pos]] = 1.0
-        return mask
-
-    async def _score_nodes(
-        self,
-        nodes: Collection[SearchNode],
-        target: SearchNode,
-        target_embedding: Float[np.ndarray, "dims"],
-        lexical_field_mask: Float[
-            np.ndarray,
-            f"{NUM_SELECTABLE_LEXICAL_KEYS}",
-        ],
-        pos_mask: Float[np.ndarray, f"{NUM_WINK_POS_TAGS}"],
-        edge_constraints: EdgeConstraints,
-        session: AsyncSession,
-        model: CostApproximation,
-    ) -> NodeScores:
-        """Run one node batch against prepared learned-model inputs.
-
-        Args:
-            nodes: Discovered path versions to score.
-            target: Target node whose word receives an exact zero score.
-            target_embedding: Prepared target vector.
-            lexical_field_mask: Dense lexical-field feature mask.
-            pos_mask: Dense target-POS feature mask.
-            edge_constraints: Remaining scalar graph features.
-            session: Database session used to fetch node embeddings.
-            model: Loaded cost-approximation model in evaluation mode.
-
-        Returns:
-            Predicted remaining-cost score for every supplied node, including
-            configured missing-value scores when an embedding is unavailable.
-        """
-        if not nodes:
-            return {}
-
-        words = {node.word for node in nodes}
-        word_scores = {word: self.not_found_value for word in words}
-        rows = await get_semantic_embeddings(session, words)
-
-        if rows:
-            # The feature builder defines the exact training/inference layout.
-            from search_agent.search.deep_learn.cost_model import build_cost_features
-
-            found_words, found_embeddings = zip(*rows)
-            current_embeddings = np.asarray(
-                found_embeddings,
-                dtype=np.float32,
-            )
-            target_embeddings = np.broadcast_to(
-                target_embedding,
-                current_embeddings.shape,
-            )
-            features = build_cost_features(
-                current_embedding=current_embeddings,
-                target_embedding=target_embeddings,
-                lemmatized=edge_constraints.lemmatized,
-                lexical_field_mask=lexical_field_mask,
-                pos_mask=pos_mask,
-            ).to(self.device)
-
-            with t.no_grad():
-                prediction = model(features)
-                scores = prediction.cost.clamp_min(0.0)
-                if self.unreachable_penalty:
-                    # Positive reachability logits mean reachable.
-                    unreachable_probability = t.sigmoid(-prediction.reachable_logit)
-                    scores += self.unreachable_penalty * unreachable_probability
-
-            word_scores.update(
-                {
-                    word: float(score)
-                    for word, score in zip(
-                        found_words,
-                        scores.detach().cpu(),
-                    )
-                }
-            )
-
-        word_scores[target.word] = 0.0
-        return {node: word_scores[node.word] for node in nodes}
 
     async def bind_target(
         self,
@@ -724,54 +529,30 @@ class LearnedCostHeuristic(Heuristic):
         session: AsyncSession,
         edge_constraints: EdgeConstraints,
     ) -> TargetBoundScorer:
-        """Prepare the model, target vector, and game masks for repeated scoring.
+        """Prepare one target and assign its word predictions to supplied path nodes.
 
-        Args:
-            target: SearchNode naming the fixed destination or opposite collide root.
-            session: Open database session reused to load candidate word vectors.
-            edge_constraints: Base-form mode, dictionary sections, and contextual POS
-                encoded in every feature row supplied to this serving model.
-
-        Returns:
-            Async scorer producing nonnegative learned distances plus any configured
-            unreachability penalty, with an exact zero for the target word.
+        Duplicate path nodes for a word share one prediction. The target receives
+        zero even when its prediction inputs are unavailable.
         """
-        # Reuse one serving network and encode rule masks once per fixed-target search.
-        model = self._load_model()
-        lexical_field_mask = self._build_lexical_field_mask(
-            edge_constraints.available_lexical_fields
-        )
-        pos_mask = self._build_pos_mask(edge_constraints.available_pos)
-        target_embedding = np.asarray(
-            await get_semantic_embedding(session, target.word),
-            dtype=np.float32,
+        # Prepare the prediction provider once for all batches in this search.
+        predict = await self.predictor.bind_target(
+            target.word, session, edge_constraints
         )
 
-        async def score_nodes(
-            nodes: Collection[SearchNode],
-        ) -> NodeScores:
-            """Predict node costs using the prepared target and game rules.
+        async def score_nodes(nodes: Collection[SearchNode]) -> NodeScores:
+            """Convert remaining distances and reachability into path priorities."""
+            if not nodes:
+                return {}
 
-            Args:
-                nodes: Discovered path versions to score; the same word can have
-                    different
-                    paths, but its remaining-distance estimate is shared within the
-                    batch.
-
-            Returns:
-                One remaining-cost score per node, or the configured fallback for
-                missing vectors.
-            """
-            return await self._score_nodes(
-                nodes,
-                target,
-                target_embedding,
-                lexical_field_mask,
-                pos_mask,
-                edge_constraints,
-                session,
-                model,
-            )
+            # Clip distances because the estimated number of moves cannot be negative.
+            predictions = await predict({node.word for node in nodes})
+            scores = {
+                word: max(0.0, result.distance)
+                + self.unreachable_penalty * (1.0 - result.reachable_probability)
+                for word, result in predictions.items()
+            }
+            scores[target.word] = 0.0
+            return {node: scores.get(node.word, self.not_found_value) for node in nodes}
 
         return score_nodes
 

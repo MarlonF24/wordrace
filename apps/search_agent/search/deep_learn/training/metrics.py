@@ -1,0 +1,124 @@
+"""Accumulate distance errors and reachability decisions over complete partitions."""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor, nn
+from torchmetrics import MeanMetric, MetricCollection, SumMetric
+from torchmetrics.classification import BinaryPrecision, BinaryRecall, BinarySpecificity
+from torchmetrics.regression import MeanAbsoluteError, MeanSquaredError, R2Score
+
+from search_agent.search.deep_learn.models.outputs import CostPrediction
+from search_agent.search.deep_learn.training.objectives import DistanceMacroMAE
+
+VALIDATION_COST_MAE = "val/reachable_cost_mae"
+
+
+class CostMetrics(nn.Module):
+    """Accumulate whole-partition prediction errors and reachability decisions.
+
+    Distance metrics use only labels >= 0. Classification includes all rows and
+    predicts reachable when the logit is >= 0, equivalent to probability >= 0.5.
+    Metrics are computed after all batches so short batches receive the correct
+    weight. Undefined regression values are NaN. `metrics_json` writes them as null.
+
+    Attributes:
+        regression: Running absolute-error and squared-error statistics.
+        r2: State for R², which compares squared error with a constant-mean predictor.
+        macro_mae: Equal-weight average of error across observed distance groups.
+            See `objectives.DistanceMacroMAE`.
+        bias: Running mean of predicted distance minus true distance.
+        reachable_count: Number of reachable examples accumulated so far.
+        classification: Counts used for precision, recall, and specificity.
+            Precision asks how many predicted reachable pairs are reachable. Recall
+            asks how many reachable pairs are found. Specificity concerns unreachable
+            pairs correctly classified as unreachable.
+    """
+
+    def __init__(self) -> None:
+        """Create independent TorchMetrics states for one evaluation partition."""
+        super().__init__()
+        self.regression = MetricCollection(
+            {
+                "reachable_cost_mae": MeanAbsoluteError(),
+                "reachable_cost_mse": MeanSquaredError(),
+            }
+        )
+        self.r2 = R2Score()
+        self.macro_mae = DistanceMacroMAE()
+        self.bias = MeanMetric()
+        self.reachable_count = SumMetric()
+        self.classification = MetricCollection(
+            {
+                "reachability_precision": BinaryPrecision(),
+                "reachability_recall": BinaryRecall(),
+                "reachability_specificity": BinarySpecificity(),
+            }
+        )
+
+    def update(self, prediction: CostPrediction, labels: Tensor) -> None:
+        """Add one batch to the metric totals without retaining prediction gradients.
+
+        Args:
+            prediction: Distance estimates and reachability logits, one value per row.
+            labels: Exact move counts, with -1 marking unreachable pairs. The row order
+                must match `prediction`.
+        """
+        # Classification sees every example. The distance metric excludes unreachable
+        # labels.
+        reachable = labels >= 0
+        self.macro_mae.update(prediction.cost, labels)
+        self.classification.update(prediction.reachable_logit >= 0, reachable)
+        self.reachable_count.update(reachable.sum())
+        # Update regression totals only with real route lengths, not the -1 class
+        # marker.
+        if reachable.any():
+            costs, targets = (
+                prediction.cost[reachable].float(),
+                labels[reachable].float(),
+            )
+            self.regression.update(costs, targets)
+            self.r2.update(costs, targets)
+            self.bias.update(costs - targets)
+
+    def compute(self) -> dict[str, Tensor]:
+        """Return named metrics over all accumulated rows.
+
+        Regression reports MAE, R², and population standard deviation of distance
+        residuals. With no reachable rows these are NaN. R² is also NaN with only one.
+        Undefined classification precision/recall use the metrics' zero convention.
+        Calling this method does not clear totals. Call `reset` before a new partition.
+        """
+        # Compute final partition statistics rather than averaging per-batch scores.
+        count = self.reachable_count.compute()
+        undefined = torch.full_like(count, float("nan"))
+        result = self.classification.compute()
+        # Recover residual spread from squared error and bias, or mark regression
+        # undefined.
+        if count > 0:
+            result.update(self.regression.compute())
+            result["reachable_cost_residual_std"] = (
+                (result.pop("reachable_cost_mse") - self.bias.compute().square())
+                .clamp_min(0)
+                .sqrt()
+            )
+        else:
+            result.update(
+                reachable_cost_mae=undefined, reachable_cost_residual_std=undefined
+            )
+        result["reachable_cost_r2"] = self.r2.compute() if count >= 2 else undefined
+        result["distance_macro_mae"] = self.macro_mae.compute()
+        result["reachable_rows"] = count
+        return result
+
+    def reset(self) -> None:
+        """Clear states before the next validation or test pass."""
+        for metric in (
+            self.regression,
+            self.macro_mae,
+            self.r2,
+            self.bias,
+            self.reachable_count,
+            self.classification,
+        ):
+            metric.reset()

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from search_agent.search.contracts import EdgeConstraints
+from search_agent.search.deep_learn.serving.predictor import WordPairPredictor
 from search_agent.search.scoring import (
     AStarScorer,
     EmbeddingSimilarityHeuristic,
@@ -442,7 +443,11 @@ class SearchInvariantTests(unittest.IsolatedAsyncioTestCase):
 
         # Production learned and embedding heuristics remain conservative unless
         # a caller explicitly establishes admissibility.
-        self.assertFalse(AStarScorer(LearnedCostHeuristic()).is_regular_lower_bound)
+        self.assertFalse(
+            AStarScorer(
+                LearnedCostHeuristic(AsyncMock(spec=WordPairPredictor))
+            ).is_regular_lower_bound
+        )
         self.assertFalse(
             AStarScorer(EmbeddingSimilarityHeuristic()).is_regular_lower_bound
         )

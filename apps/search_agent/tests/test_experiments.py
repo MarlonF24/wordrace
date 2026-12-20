@@ -11,51 +11,52 @@ import pytest
 import torch
 from pydantic import ValidationError
 
-from search_agent.search.deep_learn.cost_apprx import MapCostDataset
-from search_agent.search.deep_learn.cost_model import (
-    COST_FEATURE_COUNT,
-    COST_FEATURE_SLICES,
-    CostPrediction,
-)
-from search_agent.search.deep_learn.experiment_plans import PlanSettings, build_plan
-from search_agent.search.deep_learn.experiments import (
+from search_agent.search.deep_learn.artifacts import sha256_file
+from search_agent.search.deep_learn.data.loaders import CostDataModule
+from search_agent.search.deep_learn.data.sampled_pairs import MapCostDataset
+from search_agent.search.deep_learn.experiments.plans import PlanSettings, build_plan
+from search_agent.search.deep_learn.experiments.queue import (
     ExperimentPlan,
     SuiteSettings,
     Trial,
     execute,
     summarize,
 )
-from search_agent.search.deep_learn.models import (
-    ExperimentModel,
-    ModelSettings,
+from search_agent.search.deep_learn.features.language import (
+    COST_FEATURE_COUNT,
+    COST_FEATURE_SLICES,
+    FeatureGroup,
+)
+from search_agent.search.deep_learn.features.prepare import pair_structural_features
+from search_agent.search.deep_learn.models.bundles import (
+    build_model,
     export_model,
     load_model,
 )
-from search_agent.search.deep_learn.objectives import (
+from search_agent.search.deep_learn.models.config import MODEL_SETTINGS
+from search_agent.search.deep_learn.models.outputs import CostPrediction
+from search_agent.search.deep_learn.training.config import (
+    DataSettings,
+    ExperimentSettings,
+)
+from search_agent.search.deep_learn.training.objectives import (
     DistanceMacroMAE,
     DistanceObjective,
     ObjectiveSettings,
     distance_weights,
 )
-from search_agent.search.deep_learn.structural_features import pair_structural_features
-from search_agent.search.deep_learn.training import (
-    CostDataModule,
-    DataSettings,
-    ExperimentSettings,
-    sha256_file,
-)
 
 
 @pytest.mark.parametrize(
-    "architecture", ["baseline", "residual", "pair_mlp", "pair_attention"]
+    "architecture", ["dense_mlp", "residual_mlp", "endpoint_mlp", "endpoint_attention"]
 )
 def test_model_export_preserves_predictions_and_isolates_examples(
     tmp_path: Path, architecture: str
 ) -> None:
     """All models preserve predictions across export and batch reordering."""
-    model = ExperimentModel(
-        ModelSettings.model_validate(
-            {"architecture": architecture, "structural_width": 3}
+    model = build_model(
+        MODEL_SETTINGS.validate_python(
+            {"architecture": architecture, "features": {"graph_feature_count": 3}}
         )
     ).eval()
     features = torch.randn(4, COST_FEATURE_COUNT + 3)
@@ -64,7 +65,7 @@ def test_model_export_preserves_predictions_and_isolates_examples(
         reordered = model(features.flip(0))
     torch.testing.assert_close(expected.cost, reordered.cost.flip(0))
     artifact = tmp_path / "model.pt"
-    export_model(model, artifact)
+    export_model(model, artifact, graph_columns=("first", "second", "third"))
     restored = load_model(artifact, torch.device("cpu"))
     with torch.inference_mode():
         actual = restored(features)
@@ -77,15 +78,22 @@ def test_removed_language_features_cannot_affect_predictions(
     drop_language: bool,
 ) -> None:
     """Feature removal excludes the selected columns from the actual network inputs."""
-    model = ExperimentModel(
-        ModelSettings(drop_product=True, drop_language=drop_language)
+    model = build_model(
+        MODEL_SETTINGS.validate_python(
+            {
+                "architecture": "dense_mlp",
+                "features": {
+                    "language": ("none" if drop_language else "without_product")
+                },
+            }
+        )
     ).eval()
     features = torch.randn(3, COST_FEATURE_COUNT)
     changed = features.clone()
     columns = (
-        slice(0, COST_FEATURE_SLICES["lemmatized"].start)
+        slice(0, COST_FEATURE_SLICES[FeatureGroup.LEMMATIZED].start)
         if drop_language
-        else COST_FEATURE_SLICES["product_vector"]
+        else COST_FEATURE_SLICES[FeatureGroup.PRODUCT_VECTOR]
     )
     changed[:, columns] = 100
     with torch.inference_mode():
@@ -206,5 +214,5 @@ def test_suite_summarizes_validation_only_and_freezes_executed_plan(
     execute(SuiteSettings(manifest=manifest))
     changed = plan.model_copy(update={"description": "Changed plan"})
     manifest.write_text(changed.model_dump_json())
-    with pytest.raises(ValueError, match="plan changed"):
+    with pytest.raises(ValueError, match="queued plan"):
         execute(SuiteSettings(manifest=manifest))

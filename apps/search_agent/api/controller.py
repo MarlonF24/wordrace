@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, assert_never
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -23,14 +23,25 @@ from search_agent.search import (
 
 def _build_search_algorithm() -> SearchAlgorithm:
     """Construct the configured route search implementation."""
-    if ENV.search_algorithm == "igraph":
-        return IgraphSearch()
+    # Construct only the selected algorithm and pass prepared objects to its scorer.
+    match ENV.search_algorithm:
+        case "igraph":
+            return IgraphSearch()
+        case "learned":
+            import torch
 
-    return GeneralizedShortestPathSearch.best_first_search(
-        scorer=AStarScorer(
-            heuristic=LearnedCostHeuristic(device="cpu"),
-        ),
-    )
+            from search_agent.search.deep_learn.serving.predictor import (
+                SavedWordPredictor,
+            )
+
+            predictor = SavedWordPredictor.load(
+                ENV.search_model_path, torch.device("cpu")
+            )
+            return GeneralizedShortestPathSearch.best_first_search(
+                scorer=AStarScorer(heuristic=LearnedCostHeuristic(predictor)),
+            )
+        case _:
+            assert_never(ENV.search_algorithm)
 
 
 search_algorithm = _build_search_algorithm()
