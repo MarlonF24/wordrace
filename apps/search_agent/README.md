@@ -14,6 +14,38 @@ uv run --directory apps --project search_agent python -m search_agent.main serve
 
 ## Runtime Artifacts
 
+### Generating language embeddings
+
+Run the optional Sentence Transformers seeder against an **offline database with
+an empty `ml.embeddings` table** and the dictionary vocabulary already loaded:
+
+```bash
+# Encode vocabulary in GPU batches and COPY vectors into PostgreSQL in bounded chunks.
+uv run --directory apps --project search_agent --extra embeddings \
+  python -m search_agent.db.ML.seed_embeddings --device cuda --batch-size 512
+```
+
+Normal `DB_HOST`, `DB_NAME`, and other database environment settings select the
+destination. Use `--device cpu` without a GPU. `--model-id`, `--revision`,
+`--max-sequence-length` and `--chunk-size` configure generation. The model must
+produce the 384 values required by the current database schema. Sentence Transformers
+handles tokenization, saved pooling rules and normalized float32 output.
+
+The script resolves the Hub revision to an exact commit, generates single-token
+dictionary words without definitions, uses PostgreSQL COPY, and rebuilds the vector
+index once. Database writes commit together, with generation metadata stored as a
+table comment. It also writes `embedding-generation.json` after commit. Publish this
+JSON alongside data-only dumps, which omit table comments. It records settings,
+package versions, model modules, timestamps and the number of generated vectors.
+The script refuses to mix new vectors into a populated table.
+
+The removed NPU exporter at `ec2a610^` used
+`sentence-transformers/all-MiniLM-L6-v2`, a six-token limit, and normalized vectors.
+The repository does not establish which revision and settings produced the later
+GPU-seeded database. The new script defaults to a 256-token limit. Regeneration
+creates a new embedding dataset that needs validation with any model using language
+features.
+
 The search image includes the learned checkpoint and the exact-search graph snapshot. Production builds download them from pinned Hugging Face Model and Dataset revisions. The downloads happen during image builds, so running containers require neither Hub credentials nor network access. Local builds use the artifacts already downloaded under `search/deep_learn/artifacts/models` and `search/graph`.
 
 `SEARCH_ALGORITHM=igraph` selects exact unweighted shortest-path search over the packaged Parquet graph. `SEARCH_ALGORITHM=learned` selects the learned A-star search over dictionary links and PostgreSQL embeddings. Both artifacts are included in each production image so changing the setting does not require a server-side file upload. Publish graph snapshots when dictionary links change, and keep their Dataset revision aligned with the database release.

@@ -27,6 +27,12 @@ dependencies = [
     "torchqmet",
 ]
 
+[project.optional-dependencies]
+embeddings = [
+    "huggingface-hub>=2.8.0",
+    "sentence-transformers>=6.3.0",
+]
+
 [dependency-groups]
 dev = [
     "connectorx>=0.4.5",
