@@ -89,7 +89,10 @@ services:
       <<: *database-environment
       API_HOST: 0.0.0.0
       API_PORT: ${SEARCH_AGENT_PORT:-8000}
-      SEARCH_ALGORITHM: ${SEARCH_ALGORITHM:-learned}
+      SEARCH_ALGORITHM: ${SEARCH_ALGORITHM:-uniform_cost}
+      SEARCH_GRAPH_DIR: ${SEARCH_GRAPH_DIR:-/app/search_agent/search/graph/compact}
+      SEARCH_MAX_EXPANSIONS: ${SEARCH_MAX_EXPANSIONS:-500}
+      SEARCH_TIMEOUT_SECONDS: ${SEARCH_TIMEOUT_SECONDS:-2}
       SEARCH_MODEL_PATH: ${SEARCH_MODEL_PATH:-/app/search_agent/search/deep_learn/artifacts/models/serving/serving.json}
       MAX_FILTERED_GRAPH_CACHE_SIZE: ${MAX_FILTERED_GRAPH_CACHE_SIZE:-4}
     depends_on:

@@ -140,22 +140,22 @@ class LearnedCostPredictor:
             """Predict one batch with the same feature computation used during training."""
             if not words:
                 return {}
-            
+
             # Score each distinct word once and bound temporary tensor memory.
             unique_words = list(dict.fromkeys(words))
             predictions: dict[str, CostPrediction] = {}
-            
+
             for offset in range(0, len(unique_words), INFERENCE_BATCH_SIZE):
                 selected = unique_words[offset : offset + INFERENCE_BATCH_SIZE]
-            
+
                 # Feature construction and numerical prediction have separate, explicit interfaces.
                 features = await gather_features(selected)
-            
+
                 with torch.inference_mode():
                     result = self.model(features)
                     costs = result.cost.cpu().tolist()
                     probabilities = result.reachable_logit.sigmoid().cpu().tolist()
-            
+
                 # Associate each output with its requested word, independent of DB order.
                 predictions.update(
                     {

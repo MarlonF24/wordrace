@@ -1,8 +1,8 @@
-"""Database-backed constrained traversal of the dictionary word graph.
+"""Constrained traversal with injectable readers for dictionary graph neighbours.
 
 Traversal generators yield solutions whenever a cheaper route is discovered.
 The shared runner owns their execution limits and retains the latest solution
-when the expansion budget or its timeout ends.
+when its expansion allowance or timeout ends.
 """
 
 from __future__ import annotations
@@ -19,8 +19,9 @@ from collections.abc import (
 )
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from functools import partial
-from typing import NamedTuple, Protocol, Self, final, runtime_checkable
+from typing import NamedTuple, Protocol, runtime_checkable
 
 from pqdict import pqdict
 from pydantic import (
@@ -37,15 +38,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from search_agent.db import ASYNC_SESSION_MAKER, Dictionary
 from search_agent.search.contracts import (
     DEFAULT_EDGE_CONSTRAINTS,
-    CollideSearchResult,
     EdgeConstraints,
     LookupWord,
-    RegularSearchResult,
+    MeetingResult,
 )
 from search_agent.search.scoring import (
     Scorer,
     SearchNode,
     TargetBoundScorer,
+    UniformCostScorer,
 )
 
 MIN_EDGE_COST = 1.0
@@ -56,10 +57,11 @@ CALL_VALIDATION = ConfigDict(arbitrary_types_allowed=True, strict=True)
 
 
 class SearchEdge(NamedTuple):
-    """Represent one outgoing graph transition.
+    """Represent one step in the reader's traversal direction.
 
     Attributes:
-        target: Word reached by the transition.
+        target: Neighbour reached in the configured traversal direction. Incoming
+            readers return a predecessor in the original directed graph.
         cost: Finite transition cost no smaller than ``MIN_EDGE_COST``. Link
             readers must uphold this contract.
     """
@@ -77,7 +79,7 @@ type LinkReader = Callable[
 
 @runtime_checkable
 class LinkLookup(Protocol):
-    """Read outgoing links for words using the request's session and legal-link rules."""
+    """Read neighbours in one configured direction under the request's legal-link rules."""
 
     async def __call__(
         self,
@@ -89,6 +91,10 @@ class LinkLookup(Protocol):
     ) -> LinkBatch:
         """Read normalized LookupWord keys, preserving the SearchEdge cost contract."""
         ...
+
+
+# Estimates compare traversal work, independently of the cost of a game move.
+type WorkEstimate = Callable[[Collection[str]], int]
 
 
 async def get_links(
@@ -114,7 +120,9 @@ async def get_links(
         return {}
 
     db_result = await session.execute(
-        select(Dictionary.word, Dictionary.all_links).where(Dictionary.word.in_(source_words))
+        select(Dictionary.word, Dictionary.all_links).where(
+            Dictionary.word.in_(source_words)
+        )
     )
     links_by_word: LinkBatch = {}
 
@@ -129,47 +137,24 @@ async def get_links(
             for target_pos in edge_constraints.available_pos:
                 # Resolve display-oriented surface forms to canonical vertices
                 # before deduplication and later dictionary lookups.
-                target_words.update(target.lower() for target in pos_links.get(target_pos.value, ()))
+                target_words.update(
+                    target.lower() for target in pos_links.get(target_pos.value, ())
+                )
 
-        links_by_word[source_word] = tuple(SearchEdge(target_word) for target_word in sorted(target_words))
+        links_by_word[source_word] = tuple(
+            SearchEdge(target_word) for target_word in sorted(target_words)
+        )
 
     return links_by_word
 
 
-class ExpansionBudgetExhausted(Exception):
-    """The operation has used every permitted outgoing-word expansion."""
-
-
-@validate_call(config=CALL_VALIDATION)
-def make_budgeted_link_reader(reader: LinkReader, max_expansions: NonNegativeInt) -> LinkReader:
-    """Limit one operation's outgoing-word reads, shared across every search lane.
-
-    A final batch reads the ordered prefix that fits. Every subsequent call raises
-    ExpansionBudgetExhausted before invoking the underlying reader. Reopened words
-    consume another expansion. Create a fresh reader for each public operation.
-    """
-    remaining = max_expansions
-
-    async def read_links(words: Sequence[str]) -> LinkBatch:
-        """Yield for cooperative timeouts, then read at most the remaining word budget."""
-        nonlocal remaining
-        # In-memory lookups may complete synchronously. Yield so asyncio can deliver cancellation.
-        await asyncio.sleep(0)
-        if remaining == 0:
-            raise ExpansionBudgetExhausted
-        selected = words[:remaining]
-        remaining -= len(selected)
-        return await reader(selected)
-
-    return read_links
-
-
 class NodePair(NamedTuple):
-    """Pair the two lane nodes that form a collide solution.
+    """Pair paths rooted at the start and target of a two-lane search.
 
     Attributes:
-        start: Meeting node reached from the start root.
-        target: Same meeting word reached from the target root.
+        start: Node reached from the start root.
+        target: Node reached from the target root. At a meeting, both nodes
+            refer to the same word. Roots can refer to distinct words.
     """
 
     start: SearchNode
@@ -185,7 +170,7 @@ class NodePair(NamedTuple):
 class Frontier:
     """Keep the cheapest discovered path per word and the words awaiting expansion.
 
-    Expansion means reading a word's outgoing links. A cheaper later path can reopen
+    Expansion means reading a word's neighbours in the lane's direction. A cheaper later path can reopen
     a previously expanded word; equal or more expensive paths do not repeat its work.
 
     Attributes:
@@ -286,7 +271,8 @@ class Frontier:
         continuations = tuple(
             node
             for node in nodes
-            if node.cost + MIN_EDGE_COST < cost_threshold and node.word not in terminal_words
+            if node.cost + MIN_EDGE_COST < cost_threshold
+            and node.word not in terminal_words
         )
         if not continuations:
             return
@@ -301,6 +287,11 @@ class Frontier:
             if score_is_lower_bound and not score < cost_threshold:
                 continue
             self._open[node.word] = score
+
+    @property
+    def queued_words(self) -> Collection[str]:
+        """Return the words awaiting expansion without copying their neighbour lists."""
+        return self._open.keys()
 
     def pop_batch(
         self,
@@ -378,77 +369,281 @@ class Frontier:
         self._open = pqdict(retained)
 
 
-class CollideFrontiers(NamedTuple):
-    """Pair the two lanes that expand toward a common dictionary word.
+class FrontierPair(NamedTuple):
+    """Keep the discovered paths and expansion queues for two search roots.
 
     Attributes:
         start: Frontier whose paths begin at the game's start word.
-        target: Frontier whose paths begin at the game's target word. It follows
-            outgoing links too; it does not traverse a reversed graph.
+        target: Frontier rooted at the target. Its reader determines whether
+            paths follow outgoing links or predecessors in the original graph.
     """
 
     start: Frontier
     target: Frontier
 
     def opposite(self, frontier: Frontier) -> Frontier:
-        """Return the frontier expanding from the other collide root."""
+        """Return the frontier rooted at the other endpoint."""
         return self.target if frontier is self.start else self.start
 
+    def minimum_pending_score(self) -> float:
+        """Bound a new meeting when either lane can extend to an already seen word."""
+        return min(self.start.minimum_queue_score, self.target.minimum_queue_score)
 
-class _ShortestPathSearch:
-    """Share queue limits, scoring and batch expansion between route objectives."""
+    def forward_reverse_cost_bound(self) -> float:
+        """Bound an undiscovered route for forward/reverse readers of the same graph.
+
+        Shared discovered vertices have already been checked for meetings. An
+        undiscovered shorter route must therefore cross at least one further
+        edge between the two pending path prefixes. MIN_EDGE_COST supplies that
+        edge's lower bound. This requires unrestricted queues and path-cost
+        lower-bound scores, as selected by the directed constructors.
+        """
+        return (
+            self.start.minimum_queue_score
+            + self.target.minimum_queue_score
+            + MIN_EDGE_COST
+        )
+
+
+class FrontierSelection(Enum):
+    """Choose which nonempty lane expands next.
+
+    START expands only the start lane, keeping the target stationary.
+    LOWEST_SCORE compares the lanes' best queued scores, alternating on ties.
+    ALTERNATE takes turns while both lanes have work.
+    LEAST_WORK compares the configured estimates for their queued words.
+    """
+
+    START = auto()
+    LOWEST_SCORE = auto()
+    ALTERNATE = auto()
+    LEAST_WORK = auto()
+
+
+class GeneralisedShortestPathSearch:
+    """Find meetings between two searches using configurable readers and ordering.
+
+    Attributes:
+        scorer: Order candidate paths within each lane.
+        start_lookup: Reader for the start lane.
+        target_lookup: Reader for the target lane. Directed search requires
+            predecessors in the same graph. Collide requires successors.
+        frontier_selection: Rule for choosing the next lane.
+        remaining_cost_bound: Bound the cost of any still undiscovered solution
+            from the pending queues. See FrontierPair.forward_reverse_cost_bound
+            for reverse-graph assumptions. The default minimum also supports
+            two outgoing Collide readers.
+            Applied only when the scorer declares a suitable bound and queues
+            are unrestricted.
+        start_work: Estimate of work to expand the start lane's queued words.
+        target_work: Corresponding estimate for the target lane. Defaults count words.
+        stop_when_either_lane_exhausted: For two active lanes, end when one complete
+            lane is exhausted. START always follows its own queue. This
+            is valid for forward/reverse traversal of the same graph.
+        queue_limit: Maximum queued words retained per lane, or None for all.
+        batch_size: Maximum words read together, or None for the complete queue.
+        max_cost: Exclusive maximum combined cost of a returned meeting.
+        max_lane_cost: Exclusive maximum cost of either individual path.
+        solution_observer: Called once when the first solution is published.
+        max_solutions: Maximum number of strictly improving meetings to publish,
+            or None to continue until the queues or resource limits are exhausted.
+            The first answer counts as one. Equal-cost and worse meetings are
+            discarded, and each expansion batch publishes at most one answer.
+            A finite value can stop before the cheapest meeting is proved.
+
+
+    max_cost bounds the complete route exclusively. max_lane_cost bounds either
+    lane independently. Limits count move costs, with each dictionary move costing 1.
+    A one-way search keeps the target as a discovered node and selects only START.
+    Use one_way(), collide(), directed() or bidirectional_uniform_cost() for standard configurations.
+    """
 
     @validate_call(config=CALL_VALIDATION)
     def __init__(
         self,
         scorer: Scorer,
+        *,
+        start_lookup: LinkLookup,
+        target_lookup: LinkLookup,
+        frontier_selection: FrontierSelection = FrontierSelection.LOWEST_SCORE,
+        remaining_cost_bound: Callable[
+            [FrontierPair], float
+        ] = FrontierPair.minimum_pending_score,
+        start_work: WorkEstimate = len,
+        target_work: WorkEstimate = len,
+        max_solutions: PositiveInt | None = None,
         queue_limit: PositiveInt | None = None,
         batch_size: PositiveInt | None = 1,
-        solution_found_callback: Callable[[], None] | None = None,
         max_cost: PositiveFloat = 8.0,
+        max_lane_cost: PositiveFloat = math.inf,
+        stop_when_either_lane_exhausted: bool = False,
+        solution_observer: Callable[[], None] | None = None,
+    ) -> None:
+        """Configure traversal directly, checking the assumptions needed by layer scheduling."""
+        self.scorer, self.start_lookup, self.target_lookup = (
+            scorer,
+            start_lookup,
+            target_lookup,
+        )
+        self.queue_limit, self.batch_size = queue_limit, batch_size
+        self.max_cost, self.max_lane_cost = max_cost, max_lane_cost
+        self.stop_when_either_lane_exhausted = stop_when_either_lane_exhausted
+        self.solution_observer = solution_observer
+        self.max_solutions = max_solutions
+        self.frontier_selection = frontier_selection
+        self.remaining_cost_bound = remaining_cost_bound
+        self.start_work, self.target_work = start_work, target_work
+
+    @classmethod
+    def one_way(
+        cls,
+        scorer: Scorer,
         *,
         link_lookup: LinkLookup = get_links,
-    ):
-        """Configure frontier ordering, retention, and solution limits.
+        queue_limit: PositiveInt | None = None,
+        batch_size: PositiveInt | None = 1,
+        max_cost: PositiveFloat = 8.0,
+        max_solutions: PositiveInt | None = None,
+        solution_observer: Callable[[], None] | None = None,
+    ) -> GeneralisedShortestPathSearch:
+        """Expand only the start lane, meeting the stationary target when it is reached.
 
-        Args:
-            scorer: Strategy used to assign expansion queue scores.
-            link_lookup: Read outgoing links using the words, session and game rules.
-                The default queries PostgreSQL. Alternatives must honor SearchEdge costs.
-            queue_limit: Maximum live entries retained per frontier, or
-                ``None`` for an unrestricted queue.
-            batch_size: Live nodes expanded per iteration, or ``None`` for the
-                complete current queue.
-            solution_found_callback: Callback when the first valid route is discovered.
-            max_cost: Exclusive result-cost limit. Collide search_collide applies it
-                to each lane independently.
-
-        Raises:
-            pydantic.ValidationError: Arguments violate their declared type or range constraints.
+        The unused target reader is the same callable. No reverse lookup or
+        target-side scoring is performed. Queue scores declared as lower bounds
+        can prune continuations after a cheaper route is found.
         """
-        # Retain the settings used by both public route-search operations.
-        self.link_lookup = link_lookup
-        self.scorer = scorer
-        self.queue_limit = queue_limit
-        self.batch_size = batch_size
-        self.solution_observer = solution_found_callback
-        self.max_cost = max_cost
+        return cls(
+            scorer,
+            start_lookup=link_lookup,
+            target_lookup=link_lookup,
+            frontier_selection=FrontierSelection.START,
+            queue_limit=queue_limit,
+            batch_size=batch_size,
+            max_cost=max_cost,
+            solution_observer=solution_observer,
+            max_solutions=max_solutions,
+        )
 
-    async def _run_search[Solution](
-        self, solutions: AsyncGenerator[Solution], timeout_seconds: float = math.inf
-    ) -> Solution | None:
+    @classmethod
+    def collide(
+        cls,
+        scorer: Scorer,
+        *,
+        link_lookup: LinkLookup = get_links,
+        alternate_lanes: bool = False,
+        queue_limit: PositiveInt | None = None,
+        batch_size: PositiveInt | None = 1,
+        max_cost: PositiveFloat = 8.0,
+        max_solutions: PositiveInt | None = None,
+        solution_observer: Callable[[], None] | None = None,
+    ) -> GeneralisedShortestPathSearch:
+        """Follow successors from both roots, retaining cheaper common-word meetings.
+
+        alternate_lanes selects turn-taking rather than comparing queue scores.
+        Other limits have the same meaning as the constructor, including a
+        exclusive max_cost for each of the two returned paths.
+        """
+        selection = (
+            FrontierSelection.ALTERNATE
+            if alternate_lanes
+            else FrontierSelection.LOWEST_SCORE
+        )
+        return cls(
+            scorer,
+            start_lookup=link_lookup,
+            target_lookup=link_lookup,
+            frontier_selection=selection,
+            queue_limit=queue_limit,
+            batch_size=batch_size,
+            max_cost=math.inf,
+            max_lane_cost=max_cost,
+            solution_observer=solution_observer,
+            max_solutions=max_solutions,
+        )
+
+    @classmethod
+    def directed(
+        cls,
+        scorer: Scorer,
+        outgoing_links: LinkLookup,
+        incoming_links: LinkLookup,
+        *,
+        queue_limit: PositiveInt | None = None,
+        batch_size: PositiveInt | None = 1,
+        max_cost: PositiveFloat = 8.0,
+        max_solutions: PositiveInt | None = None,
+        solution_observer: Callable[[], None] | None = None,
+    ) -> GeneralisedShortestPathSearch:
+        """Follow successors and predecessors, using score ordering and retaining improvements.
+
+        Both readers must describe the same graph and legal-link rules. A scorer
+        can guide either lane's ordering. Queue scores are not used as bounds on
+        a complete route, so correctness does not assume an admissible heuristic.
+        """
+        return cls(
+            scorer,
+            stop_when_either_lane_exhausted=True,
+            remaining_cost_bound=FrontierPair.forward_reverse_cost_bound,
+            start_lookup=outgoing_links,
+            target_lookup=incoming_links,
+            queue_limit=queue_limit,
+            batch_size=batch_size,
+            max_cost=max_cost,
+            solution_observer=solution_observer,
+            max_solutions=max_solutions,
+        )
+
+    @classmethod
+    def bidirectional_uniform_cost(
+        cls,
+        outgoing_links: LinkLookup,
+        incoming_links: LinkLookup,
+        *,
+        outgoing_work: WorkEstimate = len,
+        incoming_work: WorkEstimate = len,
+        batch_size: PositiveInt | None = 1,
+        max_cost: PositiveFloat = math.inf,
+        max_solutions: PositiveInt | None = None,
+        solution_observer: Callable[[], None] | None = None,
+    ) -> GeneralisedShortestPathSearch:
+        """Configure forward/reverse uniform-cost search with automatic cost-bound pruning.
+
+        The default work estimates count queued words. Pass array readers'
+        estimate_work methods to compare stored relations instead. batch_size
+        limits each read, with None reading the complete queued frontier.
+        UniformCostScorer orders by accumulated cost and supports weighted edges.
+        Search retains improvements until its bounds rule out cheaper continuations.
+        """
+        return cls(
+            UniformCostScorer(),
+            stop_when_either_lane_exhausted=True,
+            remaining_cost_bound=FrontierPair.forward_reverse_cost_bound,
+            start_lookup=outgoing_links,
+            target_lookup=incoming_links,
+            frontier_selection=FrontierSelection.LEAST_WORK,
+            start_work=outgoing_work,
+            target_work=incoming_work,
+            batch_size=batch_size,
+            max_cost=max_cost,
+            solution_observer=solution_observer,
+            max_solutions=max_solutions,
+        )
+
+    async def _run_search(
+        self, solutions: AsyncGenerator[NodePair], timeout_seconds: float = math.inf
+    ) -> NodePair | None:
         """Consume improving solutions under one traversal timeout.
 
         Args:
             solutions: Traversal that yields its first route and each cheaper
-                replacement before awaiting more work. Its reader enforces the
-                expansion budget and yields control so asyncio can deliver cancellation.
+                replacement before awaiting more work. Its own loop limits
+                expansions and yields control so asyncio can deliver cancellation.
             timeout_seconds: Maximum traversal duration in seconds. Infinity
                 schedules no timer. Public search methods validate this value.
 
         Returns:
             Last yielded solution, or None if none was found before traversal
-            finished, exhausted its expansion budget, or reached its own timeout.
+            finished, used its expansion allowance, or reached its own timeout.
 
         The solution observer is called once, when the first solution arrives.
         The generator is closed before returning or propagating an error.
@@ -456,8 +651,11 @@ class _ShortestPathSearch:
         propagate normally.
         """
         # Retain results outside traversal so interrupting its next await cannot lose them.
-        best_solution: Solution | None = None
-        timer = asyncio.timeout(None if math.isinf(timeout_seconds) else timeout_seconds)
+        best_solution: NodePair | None = None
+        solution_count = 0
+        timer = asyncio.timeout(
+            None if math.isinf(timeout_seconds) else timeout_seconds
+        )
 
         # Close suspended traversal on every exit. Suppress only the limits owned here.
         async with aclosing(solutions):
@@ -468,10 +666,16 @@ class _ShortestPathSearch:
                         if best_solution is None and self.solution_observer is not None:
                             self.solution_observer()
                         best_solution = solution
-            except ExpansionBudgetExhausted:
-                pass
+                        # The generator publishes its first answer and cheaper replacements.
+                        # Counting equal or worse meetings would not measure useful answers.
+                        solution_count += 1
+                        if (
+                            self.max_solutions is not None
+                            and solution_count >= self.max_solutions
+                        ):
+                            break
             except TimeoutError:
-                # Check that the error was raised by the local timer here and not something else 
+                # Check that the error was raised by the local timer here and not something else
                 if not timer.expired():
                     raise
 
@@ -481,6 +685,9 @@ class _ShortestPathSearch:
     def options_display(self) -> list[str]:
         """Return configured frontier and scorer options."""
         return [
+            f"FrontierSelection: {self.frontier_selection.name.lower()}",
+            f"MaxLaneCost: {self.max_lane_cost:g}",
+            f"MaxSolutions: {self.max_solutions}",
             f"QueueLimit: {self.queue_limit}",
             f"BatchSize: {self.batch_size}",
             f"MaxCost: {self.max_cost:g}",
@@ -488,7 +695,7 @@ class _ShortestPathSearch:
         ]
 
     def __repr__(self) -> str:
-        """Return the search_collide name and configured options."""
+        """Return the search class name and configured options."""
         return f"{self.__class__.__name__} ({', '.join(self.options_display)})"
 
     @staticmethod
@@ -500,10 +707,11 @@ class _ShortestPathSearch:
 
         Args:
             nodes: Priority-ordered nodes to expand.
-            link_reader: Reader that may return only the prefix fitting its remaining budget.
+            link_reader: Reader for the selected lane and game rules. The traversal
+                has already restricted nodes to the remaining expansion allowance.
 
         Returns:
-            Children of the queried nodes. Budget exhaustion raises before a further lookup.
+            Children of the queried nodes, retaining their traversal parents.
         """
         words = tuple(node.word for node in nodes)
         link_batch = await link_reader(words)
@@ -522,161 +730,211 @@ class _ShortestPathSearch:
         ]
         return children
 
-    @classmethod
-    def beam_search(
-        cls,
-        scorer: Scorer,
-        beam_width: PositiveInt = 10,
-        *,
-        max_cost: PositiveFloat = 8.0,
-        link_lookup: LinkLookup = get_links,
-    ) -> Self:
-        """Create a breadth-batched beam-search_collide configuration.
+    @property
+    def _preserves_route_prefixes(self) -> bool:
+        """Whether queue/cost limits retain every prefix of a route below max_cost.
 
-        Args:
-            scorer: Strategy used to prioritize frontier nodes.
-            beam_width: Maximum live entries retained per frontier.
-            max_cost: Exclusive result-cost limit per regular path or collide
-                lane. Positive infinity imposes no additional cost cap.
-
-        Returns:
-            Search that expands each retained frontier batch before trimming it
-            back to ``beam_width`` entries.
+        A stricter per-lane cap can leave valid meetings that the opposite side
+        must still discover, even after this side has exhausted its own queue.
         """
-        return cls(
-            scorer=scorer,
-            queue_limit=beam_width,
-            batch_size=None,
-            max_cost=max_cost,
-            link_lookup=link_lookup,
+        return self.queue_limit is None and self.max_lane_cost >= self.max_cost
+
+    def _select_frontier(
+        self, frontiers: FrontierPair, previous: Frontier
+    ) -> Frontier | None:
+        """Apply the configured lane selection to nonempty queues."""
+        # Directed search needs both sides to remain reachable. Collide can keep
+        # finding meetings against the completed side's already discovered words.
+        if self.frontier_selection is FrontierSelection.START:
+            return frontiers.start if frontiers.start else None
+
+        available = [frontier for frontier in frontiers if frontier]
+        directed_lane_exhausted = (
+            self.stop_when_either_lane_exhausted
+            and self._preserves_route_prefixes
+            and len(available) < 2
         )
 
-    @classmethod
-    def best_first_search(
-        cls,
-        scorer: Scorer,
-        *,
-        max_cost: PositiveFloat = 8.0,
-        link_lookup: LinkLookup = get_links,
-    ) -> Self:
-        """Create an unrestricted best-first configuration.
+        if not available or directed_lane_exhausted:
+            return None
+        if len(available) == 1:
+            return available[0]
 
-        Args:
-            scorer: Strategy used to prioritize frontier nodes.
-            max_cost: Exclusive result-cost limit per regular path or collide
-                lane. Positive infinity imposes no additional cost cap.
+        # Lane selection is independent of node scoring within the chosen lane.
+        match self.frontier_selection:
+            case FrontierSelection.ALTERNATE:
+                return frontiers.opposite(previous)
 
-        Returns:
-            Search that retains the complete live queue and expands one node per
-            iteration.
-        """
-        return cls(
-            scorer=scorer,
-            queue_limit=None,
-            batch_size=1,
-            max_cost=max_cost,
-            link_lookup=link_lookup,
-        )
+            case FrontierSelection.LEAST_WORK:
+                start_work = self.start_work(frontiers.start.queued_words)
+                target_work = self.target_work(frontiers.target.queued_words)
+                return frontiers.target if target_work < start_work else frontiers.start
 
+            case FrontierSelection.LOWEST_SCORE:
+                if (
+                    frontiers.start.minimum_queue_score
+                    == frontiers.target.minimum_queue_score
+                ):
+                    return frontiers.opposite(previous)
+                return min(available, key=lambda frontier: frontier.minimum_queue_score)
 
-class RegularShortestPathSearch(_ShortestPathSearch):
-    """Find a cheapest discovered directed route to a fixed target."""
-
-    def _regular_cost_threshold(
+    async def _meeting_solutions(
         self,
-        frontier: Frontier,
-        target: str,
-    ) -> float:
-        """Limit continuation costs using the best target path found so far.
-
-        Args:
-            frontier: Discovered paths for this regular-search_collide operation.
-            target: Lowercase destination used to find the current best target node.
-
-        Returns:
-            Smaller of the configured exclusive max_cost and the known target-path cost,
-            or just max_cost when the target has not been discovered.
-        """
-
-        incumbent = frontier.best_by_word.get(target)
-        if incumbent is None:
-            return self.max_cost
-        return min(self.max_cost, incumbent.cost)
-
-    async def _regular_solutions(
-        self,
-        start: SearchNode,
-        target: str,
-        link_reader: LinkReader,
-        node_scorer: TargetBoundScorer,
-    ) -> AsyncGenerator[SearchNode]:
-        """Yield each cheaper route found by one prepared frontier.
-
-        Args:
-            start: Root node for regular search.
-            target: Normalized terminal word, distinct from the root word.
-            link_reader: Outgoing-link lookup enforcing the operation's expansion budget.
-            node_scorer: Scorer prepared for the fixed target.
-
-        Yields:
-            First discovered target node and every strictly cheaper replacement.
-            Each solution is yielded before scoring further candidates, allowing
-            _run_search to preserve it if later work reaches a resource limit.
-            Traversal propagates reader exhaustion, cancellation, and errors.
-        """
-        # The target is terminal: discovery records an incumbent, but the target
-        # itself never consumes another expansion.
-        frontier = Frontier(start)
-        score_is_lower_bound = self.scorer.is_regular_lower_bound
-        terminal_words = frozenset({target})
-        await frontier.enqueue(
-            (start,),
-            node_scorer,
-            cost_threshold=self._regular_cost_threshold(frontier, target),
-            score_is_lower_bound=score_is_lower_bound,
-            terminal_words=terminal_words,
+        roots: NodePair,
+        start_reader: LinkReader,
+        target_reader: LinkReader,
+        start_scorer: TargetBoundScorer,
+        target_scorer: TargetBoundScorer,
+        max_expansions: int = 1000,
+    ) -> AsyncGenerator[NodePair]:
+        """Yield cheaper meetings while counting all lane expansions in one local budget."""
+        # Keep each root's cheapest discovered paths separately, even after expansion.
+        frontiers = FrontierPair(Frontier(roots.start), Frontier(roots.target))
+        best: NodePair | None = None
+        previous = frontiers.target
+        remaining = max_expansions
+        await frontiers.start.enqueue(
+            (roots.start,),
+            start_scorer,
+            cost_threshold=min(self.max_cost, self.max_lane_cost),
         )
 
-        # Expand queued paths while they can improve the cheapest known target route.
-        while frontier:
-            cost_threshold = self._regular_cost_threshold(frontier, target)
+        if self.frontier_selection is not FrontierSelection.START:
+            await frontiers.target.enqueue(
+                (roots.target,),
+                target_scorer,
+                cost_threshold=min(self.max_cost, self.max_lane_cost),
+            )
 
+        # A remaining-cost estimate concerns a fixed goal. Accumulated path costs
+        # also bound two moving lanes, whose eventual meeting word is still unknown.
+        single_direction = self.frontier_selection is FrontierSelection.START
+        score_is_lower_bound = self.scorer.is_path_cost_lower_bound or (
+            single_direction and self.scorer.is_goal_cost_lower_bound
+        )
+        terminal_words = (
+            frozenset({roots.target.word}) if single_direction else frozenset()
+        )
+        # Cancellation and the expansion cap apply regardless of the neighbour provider.
+        while (
+            remaining > 0
+            and (frontier := self._select_frontier(frontiers, previous)) is not None
+        ):
+            await asyncio.sleep(0)
+            # Reader directions determine which queue bound is valid. A cost-bound
+            # scorer permits completion once no pending route can beat the incumbent.
+            if (
+                best is not None
+                and score_is_lower_bound
+                and self._preserves_route_prefixes
+                and self.remaining_cost_bound(frontiers) >= best.cost
+            ):
+                return
+            # A path already as expensive as the best complete answer cannot improve it.
+            # All edge costs are positive, so extending that path only increases its cost.
+            threshold = (
+                min(self.max_cost, self.max_lane_cost, best.cost)
+                if best is not None
+                else min(self.max_cost, self.max_lane_cost)
+            )
             nodes = frontier.pop_batch(
-                self.batch_size,
-                cost_threshold=cost_threshold,
+                min(self.batch_size or remaining, remaining),
+                cost_threshold=threshold,
                 score_is_lower_bound=score_is_lower_bound,
             )
             if not nodes:
                 continue
+            # Both lanes spend the same request allowance, counted in expanded words.
+            remaining -= len(nodes)
+            previous = frontier
+            reader, scorer = (
+                (start_reader, start_scorer)
+                if frontier is frontiers.start
+                else (target_reader, target_scorer)
+            )
 
-            # Retain every child supplied by the reader, including a partial final batch.
-            children = await self._expand_batch(nodes, link_reader)
-            previous_solution = frontier.best_by_word.get(target)
-            admitted = frontier.admit(children, cost_threshold)
+            # Admitted paths remain available for meetings after leaving the queue.
+            children = await self._expand_batch(nodes, reader)
+            admitted = frontier.admit(children, threshold)
+            improved = False
+            meeting_limit = best.cost if best is not None else math.inf
+            meeting_limit = min(meeting_limit, self.max_cost)
+            for node in admitted:
+                other = frontiers.opposite(frontier).best_by_word.get(node.word)
+                if other is None:
+                    continue
+                meeting = (
+                    NodePair(node, other)
+                    if frontier is frontiers.start
+                    else NodePair(other, node)
+                )
+                if meeting.cost < meeting_limit:
+                    best, meeting_limit, improved = meeting, meeting.cost, True
+                    threshold = min(self.max_cost, self.max_lane_cost, meeting.cost)
 
-            # Publish a cheaper route before scoring more candidates can suspend traversal.
-            solution = frontier.best_by_word.get(target)
-            if solution is not None and solution is not previous_solution:
-                yield solution
-
-            # A newly cheaper route tightens the bound before candidates enter the queue.
-            cost_threshold = self._regular_cost_threshold(frontier, target)
+            # Publish before more scoring can suspend, preserving the incumbent on timeout.
+            if improved:
+                assert best is not None
+                yield best
             await frontier.enqueue(
                 admitted,
-                node_scorer,
-                cost_threshold=cost_threshold,
+                scorer,
+                cost_threshold=threshold,
                 score_is_lower_bound=score_is_lower_bound,
                 terminal_words=terminal_words,
             )
             frontier.trim_queue(
                 self.queue_limit,
-                cost_threshold=cost_threshold,
+                cost_threshold=threshold,
                 score_is_lower_bound=score_is_lower_bound,
             )
 
-    @final
+    async def _search_meeting(
+        self,
+        start: str,
+        target: str,
+        edge_constraints: EdgeConstraints,
+        max_expansions: int,
+        timeout_seconds: float,
+    ) -> NodePair | None:
+        """Prepare both readers and scorers once and run their shared traversal."""
+        if start == target:
+            node = SearchNode(start, 0, 0)
+            return NodePair(node, node)
+        if max_expansions == 0 or timeout_seconds == 0:
+            return None
+
+        # Construction binds the lane directions. Each request binds only its rules and roots.
+        roots = NodePair(SearchNode(start, 0, 0), SearchNode(target, 0, 0))
+        async with ASYNC_SESSION_MAKER() as session:
+            start_reader, target_reader = (
+                partial(lookup, session=session, edge_constraints=edge_constraints)
+                for lookup in (self.start_lookup, self.target_lookup)
+            )
+            start_scorer = await self.scorer.bind_target(
+                roots.target, session, edge_constraints
+            )
+            target_scorer = (
+                start_scorer
+                if self.frontier_selection is FrontierSelection.START
+                else await self.scorer.bind_target(
+                    roots.start, session, edge_constraints
+                )
+            )
+            return await self._run_search(
+                self._meeting_solutions(
+                    roots,
+                    start_reader,
+                    target_reader,
+                    start_scorer,
+                    target_scorer,
+                    max_expansions,
+                ),
+                timeout_seconds,
+            )
+
     @validate_call(config=CALL_VALIDATION)
-    async def search_regular(
+    async def search(
         self,
         start: LookupWord,
         target: LookupWord,
@@ -684,338 +942,23 @@ class RegularShortestPathSearch(_ShortestPathSearch):
         max_expansions: NonNegativeInt = 1000,
         *,
         timeout_seconds: NonNegativeFloat = math.inf,
-    ) -> RegularSearchResult | None:
-        """Search for a directed path from one word to another.
+    ) -> MeetingResult | None:
+        """Return neutral meeting paths in the directions supplied by the caller.
 
-        Args:
-            start: Source word, converted according to LookupWord.
-            target: Destination word, converted according to LookupWord.
-            edge_constraints: Dictionary link representation, lexical fields,
-                and target POS buckets available to traversal.
-            timeout_seconds: Cooperative timeout for traversal after target preparation.
-                Synchronous work may overrun until the reader next yields to the event loop.
-            max_expansions: Maximum source words expanded by this operation.
-
-        Returns:
-            Complete start-to-target path, or ``None`` when no path is
-            discovered within the configured cost, queue, and expansion limits.
-
-        Raises:
-            pydantic.ValidationError: An endpoint, budget, or timeout violates its
-                declared constraints.
+        Words are normalized by LookupWord. max_expansions counts neighbour reads
+        across both lanes. timeout_seconds is cooperative. None means no answer
+        was found within these limits, rather than a proof of unreachability.
+        The traversal timeout starts after reader and scorer preparation.
         """
-        # Equal normalized endpoints need no graph reads or model preparation.
-        if start == target:
-            return RegularSearchResult(start_path=(start,))
-
-        if max_expansions == 0 or timeout_seconds == 0:
-            return None
-
-        # Prepare one session, plain link lookup, and fixed-target scorer for the
-        # complete search operation.
-        start_node = SearchNode(start, 0.0, 0)
-        target_node = SearchNode(target, 0.0, 0)
-        async with ASYNC_SESSION_MAKER() as session:
-            link_reader = make_budgeted_link_reader(
-                partial(self.link_lookup, session=session, edge_constraints=edge_constraints),
-                max_expansions,
-            )
-            node_scorer = await self.scorer.bind_target(target_node, session, edge_constraints)
-            # The runner owns stopping and result retention outside the traversal generator.
-            solution = await self._run_search(
-                self._regular_solutions(start_node, target, link_reader, node_scorer),
-                timeout_seconds,
-            )
-
-        return RegularSearchResult(start_path=solution.path) if solution is not None else None
-
-
-class CollideShortestPathSearch(_ShortestPathSearch):
-    """Find outgoing paths from two roots to a common word.
-
-    Attributes:
-        alternate_lanes: Expand nonempty lanes in turn instead of comparing their scores.
-    """
-
-    def __init__(
-        self,
-        scorer: Scorer,
-        queue_limit: PositiveInt | None = None,
-        batch_size: PositiveInt | None = 1,
-        solution_observer: Callable[[], None] | None = None,
-        max_cost: PositiveFloat = 8.0,
-        *,
-        alternate_lanes: bool = False,
-        link_lookup: LinkLookup = get_links,
-    ) -> None:
-        """Configure shared queue limits and the Collide-specific lane selection."""
-        super().__init__(
-            scorer,
-            queue_limit,
-            batch_size,
-            solution_observer,
-            max_cost,
-            link_lookup=link_lookup,
+        meeting = await self._search_meeting(
+            start, target, edge_constraints, max_expansions, timeout_seconds
         )
-        self.alternate_lanes = alternate_lanes
-
-    @staticmethod
-    def _select_frontier(
-        frontiers: CollideFrontiers,
-        previous: Frontier,
-        alternate: bool = False,
-    ) -> Frontier | None:
-        """Select the next collide frontier by live minimum queue score.
-
-        Args:
-            frontiers: Start and target lanes participating in the search_collide.
-            previous: Lane selected on the previous iteration.
-            alternate: Whether to always alternate lanes instead of selecting the lowest-score one.
-
-        Returns:
-            Nonempty frontier with the lowest queue score, alternating away from
-            ``previous`` when both minima are equal, or ``None`` when exhausted.
-        """
-        available = [frontier for frontier in frontiers if frontier]
-        # Alternation prevents opposite-root score scales from starving one lane.
-        if alternate:
-            opposite = frontiers.opposite(previous)
-            if opposite:
-                return opposite
-            return previous if previous else None
-        if not available:
-            return None
-
-        minimum_queue_score = min(frontier.minimum_queue_score for frontier in available)
-        tied = [frontier for frontier in available if frontier.minimum_queue_score == minimum_queue_score]
-        if len(tied) == 1:
-            return tied[0]
-
-        # Equal queue scores alternate lanes instead of systematically favoring
-        # the start frontier.
-        opposite = frontiers.opposite(previous)
-        return next(frontier for frontier in tied if frontier is opposite)
-
-    @staticmethod
-    def _meeting_solution(
-        frontiers: CollideFrontiers,
-        frontier: Frontier,
-        node: SearchNode,
-    ) -> NodePair | None:
-        """Build a collide solution when both lanes discovered one word.
-
-        Args:
-            frontiers: Both collide lanes and their discovered state.
-            frontier: Lane that admitted ``node``.
-            node: Newly admitted path version.
-
-        Returns:
-            Start/target node pair for the common word, or ``None`` when the
-            opposite lane has not discovered it.
-        """
-        opposite_node = frontiers.opposite(frontier).best_by_word.get(node.word)
-        if opposite_node is None:
-            return None
-        if frontier is frontiers.start:
-            return NodePair(node, opposite_node)
-        return NodePair(opposite_node, node)
-
-    @classmethod
-    def _record_collisions(
-        cls,
-        frontiers: CollideFrontiers,
-        frontier: Frontier,
-        nodes: Iterable[SearchNode],
-        best_solution: NodePair | None,
-    ) -> NodePair | None:
-        """Update an incumbent with collisions from newly admitted nodes.
-
-        Args:
-            frontiers: Both collide lanes and their discovered state.
-            frontier: Lane that admitted ``nodes``.
-            nodes: Strict path improvements to inspect for meetings.
-            best_solution: Cheapest collision discovered before this batch.
-
-        Returns:
-            Cheapest prior or newly formed collision.
-        """
-        for node in nodes:
-            solution = cls._meeting_solution(frontiers, frontier, node)
-            if solution is not None and (best_solution is None or solution.cost < best_solution.cost):
-                best_solution = solution
-        return best_solution
-
-    def _collide_cost_threshold(
-        self,
-        best_solution: NodePair | None,
-    ) -> float:
-        """Bound lane cost using the configured cap and best known meeting.
-
-        Args:
-            best_solution: Lowest combined-cost meeting found so far, or None before one
-                is known. A lane at that combined cost cannot improve the full solution.
-
-        Returns:
-            Exclusive per-lane limit. Opposite-root heuristic scores do not bound the
-            cost to a future common descendant, so they are not used to discard paths.
-        """
-        if best_solution is None:
-            return self.max_cost
-        return min(self.max_cost, best_solution.cost)
-
-    @staticmethod
-    def _fixed_scorer_for_frontier(
-        frontier: Frontier,
-        frontiers: CollideFrontiers,
-        start_scorer: TargetBoundScorer,
-        target_scorer: TargetBoundScorer,
-    ) -> TargetBoundScorer:
-        """Choose the scorer prepared for this lane's fixed opposite root.
-
-        Args:
-            frontier: Lane whose pending words are being scored.
-            frontiers: Named start and target lanes identifying which one is active.
-            start_scorer: Batch scorer prepared against the original target root.
-            target_scorer: Batch scorer prepared against the original start root.
-
-        Returns:
-            start_scorer for the start lane, otherwise target_scorer. The scoring target
-            does not move when the opposite lane discovers a new word.
-        """
-        return start_scorer if frontier is frontiers.start else target_scorer
-
-    async def _collide_solutions(
-        self,
-        roots: NodePair,
-        link_reader: LinkReader,
-        start_scorer: TargetBoundScorer,
-        target_scorer: TargetBoundScorer,
-    ) -> AsyncGenerator[NodePair]:
-        """Yield cheaper meeting paths using fixed-root queue scores.
-
-        Args:
-            roots: Distinct zero-cost root nodes, one for each lane.
-            link_reader: Outgoing-link lookup shared by both lanes.
-            start_scorer: Start-lane scorer bound to the target root.
-            target_scorer: Target-lane scorer bound to the start root.
-
-        Yields:
-            First discovered meeting and every strictly cheaper replacement.
-            Each solution is yielded before scoring further candidates, allowing
-            _run_search to preserve it if later work reaches a resource limit.
-            Traversal propagates reader exhaustion, cancellation, and errors.
-        """
-        # Seed both roots in persistent discovered state before either lane
-        # expands, allowing every later improvement to check for a meeting.
-        frontiers = CollideFrontiers(Frontier(roots.start), Frontier(roots.target))
-        cost_threshold = self._collide_cost_threshold(None)
-        best_solution: NodePair | None = None
-        await frontiers.start.enqueue((roots.start,), start_scorer, cost_threshold=cost_threshold)
-        await frontiers.target.enqueue((roots.target,), target_scorer, cost_threshold=cost_threshold)
-
-        # Select a lane until neither queue contains a useful continuation.
-        previous_frontier = frontiers.target
-
-        while (
-            frontier := self._select_frontier(frontiers, previous_frontier, self.alternate_lanes)
-        ) is not None:
-            previous_frontier = frontier
-            cost_threshold = self._collide_cost_threshold(best_solution)
-            nodes = frontier.pop_batch(
-                self.batch_size,
-                cost_threshold=cost_threshold,
-            )
-            if not nodes:
-                continue
-
-            # Collision checks use admitted improvements rather than transient
-            # queue entries, so the lanes need not reach a word simultaneously.
-            children = await self._expand_batch(nodes, link_reader)
-            scorer = self._fixed_scorer_for_frontier(frontier, frontiers, start_scorer, target_scorer)
-            admitted = frontier.admit(children, cost_threshold)
-            previous_solution = best_solution
-            best_solution = self._record_collisions(frontiers, frontier, admitted, best_solution)
-
-            # Publish a cheaper meeting before scoring more candidates can suspend traversal.
-            if best_solution is not None and best_solution is not previous_solution:
-                yield best_solution
-
-            # A newly cheaper meeting tightens both lanes' useful continuation costs.
-            cost_threshold = self._collide_cost_threshold(best_solution)
-            await frontier.enqueue(
-                admitted,
-                scorer,
-                cost_threshold=cost_threshold,
-            )
-            frontier.trim_queue(
-                self.queue_limit,
-                cost_threshold=cost_threshold,
-            )
-
-    @final
-    @validate_call(config=CALL_VALIDATION)
-    async def search_collide(
-        self,
-        start: LookupWord,
-        target: LookupWord,
-        edge_constraints: EdgeConstraints = DEFAULT_EDGE_CONSTRAINTS,
-        max_expansions: NonNegativeInt = 1000,
-        *,
-        timeout_seconds: NonNegativeFloat = math.inf,
-    ) -> CollideSearchResult | None:
-        """Follow links from both endpoints to find a word both sides can reach.
-
-        Args:
-            start: First root word, converted according to LookupWord.
-            target: Second root word, converted according to LookupWord.
-            edge_constraints: Dictionary link representation, lexical fields,
-                and target POS buckets shared by both lanes.
-            timeout_seconds: Cooperative timeout for traversal after target preparation.
-                Synchronous work may overrun until the reader next yields to the event loop.
-            max_expansions: Maximum source words expanded across both lanes.
-
-        Returns:
-            Two root-to-meeting paths, or ``None`` when no collision is
-            discovered within the configured cost, queue, and expansion limits.
-
-        Raises:
-            pydantic.ValidationError: An endpoint, budget, or timeout violates its
-                declared constraints.
-        """
-        # Equal normalized endpoints already meet without expanding either lane.
-        if start == target:
-            return CollideSearchResult(
-                start_path=(start,),
-                target_path=(target,),
-            )
-
-        if max_expansions == 0 or timeout_seconds == 0:
-            return None
-
-        # Both lanes share a session and expansion reader so every expanded word
-        # consumes the same operation-level budget.
-        roots = NodePair(
-            start=SearchNode(start, 0.0, 0),
-            target=SearchNode(target, 0.0, 0),
-        )
-        async with ASYNC_SESSION_MAKER() as session:
-            link_reader = make_budgeted_link_reader(
-                partial(self.link_lookup, session=session, edge_constraints=edge_constraints),
-                max_expansions,
-            )
-            start_scorer = await self.scorer.bind_target(roots.target, session, edge_constraints)
-            target_scorer = await self.scorer.bind_target(roots.start, session, edge_constraints)
-            # Both lanes report improvements to the same runner and share its stopping limits.
-            solution = await self._run_search(
-                self._collide_solutions(roots, link_reader, start_scorer, target_scorer),
-                timeout_seconds,
-            )
-
         return (
-            CollideSearchResult(
-                start_path=solution.start.path,
-                target_path=solution.target.path,
+            MeetingResult(
+                start_path=meeting.start.path,
+                target_path=meeting.target.path,
+                cost=meeting.cost,
             )
-            if solution is not None
+            if meeting is not None
             else None
         )

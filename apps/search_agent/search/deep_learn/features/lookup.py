@@ -21,7 +21,9 @@ from search_agent.search.deep_learn.features.language.lookup import WordEmbeddin
 from search_agent.search.deep_learn.features.rules import encode_rule_flags
 from search_agent.search.deep_learn.features.schema import COST_FEATURE_COUNT
 
-type TargetBoundFeatureLookup = Callable[[Collection[LookupWord]], Awaitable[torch.Tensor]]
+type TargetBoundFeatureLookup = Callable[
+    [Collection[LookupWord]], Awaitable[torch.Tensor]
+]
 
 
 class PairFeatureLookup:
@@ -50,7 +52,9 @@ class PairFeatureLookup:
         # Both endpoints must have the width expected by the common numerical layout.
         expected_width = EMBEDDING_DIMENSION if assembler.uses_embeddings else 0
         if embeddings.width != expected_width:
-            raise ValueError("Embedding provider width differs from the input assembler.")
+            raise ValueError(
+                "Embedding provider width differs from the input assembler."
+            )
 
         self.word_ids = word_ids
         self.embeddings = embeddings
@@ -69,8 +73,12 @@ class PairFeatureLookup:
         """
         # Fetch fixed-target inputs once and reuse them throughout one search request.
         target_vector = await self.embeddings.fetch([target], session)
-        gather_graph = self.graph.bind_target(self.word_ids.get(target, -1), constraints)
-        flags = torch.as_tensor(encode_rule_flags(constraints), device=self.device).unsqueeze(0)
+        gather_graph = self.graph.bind_target(
+            self.word_ids.get(target, -1), constraints
+        )
+        flags = torch.as_tensor(
+            encode_rule_flags(constraints), device=self.device
+        ).unsqueeze(0)
         target_tensor = torch.as_tensor(target_vector, device=self.device)
 
         async def gather(words: Collection[LookupWord]) -> torch.Tensor:
@@ -84,8 +92,12 @@ class PairFeatureLookup:
 
             # Use one ordering for embedding rows, vertex IDs and the returned tensor.
             ordered_words = tuple(words)
-            source = torch.as_tensor(await self.embeddings.fetch(ordered_words, session), device=self.device)
-            vertices = np.array([self.word_ids.get(word, -1) for word in ordered_words], dtype=np.int64)
+            source = torch.as_tensor(
+                await self.embeddings.fetch(ordered_words, session), device=self.device
+            )
+            vertices = np.array(
+                [self.word_ids.get(word, -1) for word in ordered_words], dtype=np.int64
+            )
             graph = torch.as_tensor(gather_graph(vertices), device=self.device)
 
             # Share the same tensor operations with offline evaluation and model export.

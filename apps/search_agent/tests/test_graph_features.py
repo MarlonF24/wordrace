@@ -15,6 +15,7 @@ import torch
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from search_agent.db import EMBEDDING_DIMENSION, SelectableLexicalKey, WinkPosTag
+from search_agent.search.adjacency import prepare_tagged_edges
 from search_agent.search.contracts import EdgeConstraints
 from search_agent.search.deep_learn.artifacts import sha256_file
 from search_agent.search.deep_learn.data.route_examples import (
@@ -28,7 +29,6 @@ from search_agent.search.deep_learn.features.graph.lookup import (
     GraphFeatureSettings,
     RelationHistograms,
     prepare_relation_histograms,
-    prepare_tagged_edges,
 )
 from search_agent.search.deep_learn.models.bundles import build_model, export_model
 from search_agent.search.deep_learn.models.config import (
@@ -359,14 +359,12 @@ def test_target_evidence_and_compact_search_respect_joint_rule_labels(
     tmp_path: Path,
 ) -> None:
     """Positive local witnesses and exact routes obey the selected field/POS pairs."""
-    from search_agent.search.deep_learn.evaluation.compact_search import (
-        bidirectional_route,
-    )
-    from search_agent.search.deep_learn.evaluation.production import SnapshotLinks
-    from search_agent.search.deep_learn.features.graph.lookup import TaggedNeighbours
+    from search_agent.search.adjacency import TaggedNeighbours
+    from search_agent.search.array_graph import ArrayGraph
     from search_agent.search.deep_learn.features.graph.neighbourhood import (
         TargetNeighbourhood,
     )
+    from search_agent.search.search import GeneralisedShortestPathSearch
 
     graph_dir = fixture_graph(tmp_path / "graph")
     bundle = tmp_path / "bundle"
@@ -375,7 +373,13 @@ def test_target_evidence_and_compact_search_respect_joint_rule_labels(
     pl.read_parquet(graph_dir / "wiktionary_nodes.parquet").write_parquet(
         bundle / "nodes.parquet"
     )
-    snapshot = SnapshotLinks(bundle)
+    snapshot = ArrayGraph.load(bundle / "nodes.parquet", tables)
+    search = GeneralisedShortestPathSearch.bidirectional_uniform_cost(
+        snapshot.outgoing,
+        snapshot.incoming,
+        outgoing_work=snapshot.outgoing.estimate_work,
+        incoming_work=snapshot.incoming.estimate_work,
+    )
     incoming, outgoing = [
         TaggedNeighbours(
             *[
@@ -401,15 +405,20 @@ def test_target_evidence_and_compact_search_respect_joint_rule_labels(
             lemmatized=form, available_lexical_fields=fields, available_pos=positions
         )
         graph = load_network(rules, graph_dir)
-        # The ARM reader must match the graph oracle for every selected label combination.
+        saved = asyncio.run(
+            snapshot.outgoing(
+                ["word0", "word3", "word8", "absent"],
+                session=AsyncMock(spec=AsyncSession),
+                edge_constraints=rules,
+            )
+        )
+        # The shared array reader must match the graph oracle for every selected label combination.
         for source in (0, 3, 8):
             expected = {
                 f"word{vertex}" for vertex in graph.neighbors(source, mode="out")
             }
-            assert {
-                edge.target for edge in snapshot.successors(f"word{source}", rules)
-            } == expected
-        assert snapshot.successors("absent", rules) == ()
+            assert {edge.target for edge in saved[f"word{source}"]} == expected
+        assert saved["absent"] == ()
         exact = np.asarray(graph.distances())
         pairs = np.array(
             [(source, target) for source in (0, 3, 8) for target in (1, 4, 9)]
@@ -422,12 +431,12 @@ def test_target_evidence_and_compact_search_respect_joint_rule_labels(
                 assert exact[source, target] <= 2
             if row[4] > 0:
                 assert exact[source, target] <= 3
-            route = bidirectional_route(
-                int(source), int(target), rules, incoming, outgoing
-            )
-            assert (route.path is not None) == np.isfinite(exact[source, target])
-            if route.path is not None:
-                assert len(route.path) - 1 == exact[source, target]
+            route = asyncio.run(search.search(f"word{source}", f"word{target}", rules))
+            assert (route is not None) == np.isfinite(exact[source, target])
+            if route is not None:
+                assert (
+                    len(route.regular_result().start_path) - 1 == exact[source, target]
+                )
 
 
 def test_search_plot_reports_no_reachable_queries(tmp_path: Path) -> None:

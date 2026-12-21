@@ -10,12 +10,23 @@ from __future__ import annotations
 from typing import Optional
 import enum
 
-from sqlalchemy import CheckConstraint, Computed, Enum, Identity, Index, Integer, PrimaryKeyConstraint, Text
+from sqlalchemy import (
+    CheckConstraint,
+    Computed,
+    Enum,
+    Identity,
+    Index,
+    Integer,
+    PrimaryKeyConstraint,
+    Text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+
 class Base(DeclarativeBase):
     """SQLAlchemy metadata base for tables in the dictionary schema."""
+
     pass
 
 
@@ -27,18 +38,19 @@ class SelectableLexicalKey(str, enum.Enum):
     hyponyms narrower terms, holonyms wholes, and meronyms parts. Declaration order
     also defines the numeric field IDs used by the exported graph and feature masks.
     """
-    ANTONYMS = 'antonyms'
-    SYNONYMS = 'synonyms'
-    HYPERNYMS = 'hypernyms'
-    HYPONYMS = 'hyponyms'
-    HOLONYMS = 'holonyms'
-    MERONYMS = 'meronyms'
-    DERIVED = 'derived'
-    RELATED = 'related'
-    COORDINATE_TERMS = 'coordinate_terms'
-    GLOSSES = 'glosses'
-    EXAMPLES = 'examples'
-    CATEGORIES = 'categories'
+
+    ANTONYMS = "antonyms"
+    SYNONYMS = "synonyms"
+    HYPERNYMS = "hypernyms"
+    HYPONYMS = "hyponyms"
+    HOLONYMS = "holonyms"
+    MERONYMS = "meronyms"
+    DERIVED = "derived"
+    RELATED = "related"
+    COORDINATE_TERMS = "coordinate_terms"
+    GLOSSES = "glosses"
+    EXAMPLES = "examples"
+    CATEGORIES = "categories"
 
 
 class WiktionaryPosTag(str, enum.Enum):
@@ -47,34 +59,35 @@ class WiktionaryPosTag(str, enum.Enum):
     These label a whole dictionary entry. They are separate from WinkPosTag, which
     labels individual words in surrounding text and controls clickable-token rules.
     """
-    PHRASE = 'phrase'
-    ADV_PHRASE = 'adv_phrase'
-    SUFFIX = 'suffix'
-    INFIX = 'infix'
-    PREP = 'prep'
-    ADV = 'adv'
-    ARTICLE = 'article'
-    PREP_PHRASE = 'prep_phrase'
-    CONTRACTION = 'contraction'
-    INTJ = 'intj'
-    NAME = 'name'
-    PRON = 'pron'
-    POSTP = 'postp'
-    ADJ = 'adj'
-    CIRCUMFIX = 'circumfix'
-    NUM = 'num'
-    VERB = 'verb'
-    PROVERB = 'proverb'
-    CONJ = 'conj'
-    AFFIX = 'affix'
-    NOUN = 'noun'
-    PUNCT = 'punct'
-    SYMBOL = 'symbol'
-    PREFIX = 'prefix'
-    CHARACTER = 'character'
-    PARTICLE = 'particle'
-    DET = 'det'
-    INTERFIX = 'interfix'
+
+    PHRASE = "phrase"
+    ADV_PHRASE = "adv_phrase"
+    SUFFIX = "suffix"
+    INFIX = "infix"
+    PREP = "prep"
+    ADV = "adv"
+    ARTICLE = "article"
+    PREP_PHRASE = "prep_phrase"
+    CONTRACTION = "contraction"
+    INTJ = "intj"
+    NAME = "name"
+    PRON = "pron"
+    POSTP = "postp"
+    ADJ = "adj"
+    CIRCUMFIX = "circumfix"
+    NUM = "num"
+    VERB = "verb"
+    PROVERB = "proverb"
+    CONJ = "conj"
+    AFFIX = "affix"
+    NOUN = "noun"
+    PUNCT = "punct"
+    SYMBOL = "symbol"
+    PREFIX = "prefix"
+    CHARACTER = "character"
+    PARTICLE = "particle"
+    DET = "det"
+    INTERFIX = "interfix"
 
 
 class WinkPosTag(str, enum.Enum):
@@ -84,24 +97,25 @@ class WinkPosTag(str, enum.Enum):
     POS of its destination dictionary entry. Declaration order defines POS feature
     mask columns; it must agree with the web tokenization and exported graph values.
     """
-    ADJ = 'ADJ'
-    ADP = 'ADP'
-    ADV = 'ADV'
-    AUX = 'AUX'
-    CCONJ = 'CCONJ'
-    DET = 'DET'
-    INTJ = 'INTJ'
-    NOUN = 'NOUN'
-    NUM = 'NUM'
-    PART = 'PART'
-    PRON = 'PRON'
-    PROPN = 'PROPN'
-    PUNCT = 'PUNCT'
-    SCONJ = 'SCONJ'
-    SYM = 'SYM'
-    VERB = 'VERB'
-    X = 'X'
-    SPACE = 'SPACE'
+
+    ADJ = "ADJ"
+    ADP = "ADP"
+    ADV = "ADV"
+    AUX = "AUX"
+    CCONJ = "CCONJ"
+    DET = "DET"
+    INTJ = "INTJ"
+    NOUN = "NOUN"
+    NUM = "NUM"
+    PART = "PART"
+    PRON = "PRON"
+    PROPN = "PROPN"
+    PUNCT = "PUNCT"
+    SCONJ = "SCONJ"
+    SYM = "SYM"
+    VERB = "VERB"
+    X = "X"
+    SPACE = "SPACE"
 
 
 class Dictionary(Base):
@@ -118,17 +132,24 @@ class Dictionary(Base):
             verbs. Extraction reads only lexical_entries; destination existence is
             checked separately by consumers, not by this column.
     """
-    __tablename__ = 'dictionary'
+
+    __tablename__ = "dictionary"
     __table_args__ = (
-        CheckConstraint('word = lower(word)', name='lowercase_word'),
-        PrimaryKeyConstraint('word', name='dictionary_pkey'),
-        Index('idx_word', 'word'),
-        {'schema': 'dictionary'}
+        CheckConstraint("word = lower(word)", name="lowercase_word"),
+        PrimaryKeyConstraint("word", name="dictionary_pkey"),
+        Index("idx_word", "word"),
+        {"schema": "dictionary"},
     )
 
     word: Mapped[str] = mapped_column(Text, primary_key=True)
     lexical_entries: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    all_links: Mapped[Optional[dict]] = mapped_column(JSONB, Computed("flatten_lexical_blob_mapped(lexical_entries, ARRAY['antonyms'::text, 'synonyms'::text, 'hypernyms'::text, 'hyponyms'::text, 'holonyms'::text, 'meronyms'::text, 'derived'::text, 'related'::text, 'coordinate_terms'::text, 'glosses'::text, 'examples'::text, 'categories'::text])", persisted=True))
+    all_links: Mapped[Optional[dict]] = mapped_column(
+        JSONB,
+        Computed(
+            "flatten_lexical_blob_mapped(lexical_entries, ARRAY['antonyms'::text, 'synonyms'::text, 'hypernyms'::text, 'hyponyms'::text, 'holonyms'::text, 'meronyms'::text, 'derived'::text, 'related'::text, 'coordinate_terms'::text, 'glosses'::text, 'examples'::text, 'categories'::text])",
+            persisted=True,
+        ),
+    )
 
 
 class DictionaryRaw(Base):
@@ -139,13 +160,26 @@ class DictionaryRaw(Base):
         raw_data: One source entry as JSON, corresponding to the TypeScript RawEntry
             shape. Multiple rows can represent different entries for the same word.
     """
-    __tablename__ = 'dictionary_raw'
+
+    __tablename__ = "dictionary_raw"
     __table_args__ = (
-        PrimaryKeyConstraint('id', name='dictionary_raw_pkey'),
-        {'schema': 'dictionary'}
+        PrimaryKeyConstraint("id", name="dictionary_raw_pkey"),
+        {"schema": "dictionary"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, Identity(always=True, start=1, increment=1, minvalue=1, maxvalue=2147483647, cycle=False, cache=1), primary_key=True)
+    id: Mapped[int] = mapped_column(
+        Integer,
+        Identity(
+            always=True,
+            start=1,
+            increment=1,
+            minvalue=1,
+            maxvalue=2147483647,
+            cycle=False,
+            cache=1,
+        ),
+        primary_key=True,
+    )
     raw_data: Mapped[dict] = mapped_column(JSONB, nullable=False)
 
 
@@ -159,15 +193,45 @@ class DummyTable(Base):
 
     This metadata table does not supply game moves or model input examples.
     """
-    __tablename__ = 'dummy_table'
+
+    __tablename__ = "dummy_table"
     __table_args__ = (
-        PrimaryKeyConstraint('selectable_lexical_keys_dummy', 'wiktionary_pos_tags_dummy', 'wink_pos_tags_dummy', name='dummy_table_pkey'),
-        {'schema': 'dictionary'}
+        PrimaryKeyConstraint(
+            "selectable_lexical_keys_dummy",
+            "wiktionary_pos_tags_dummy",
+            "wink_pos_tags_dummy",
+            name="dummy_table_pkey",
+        ),
+        {"schema": "dictionary"},
     )
 
-    selectable_lexical_keys_dummy: Mapped[SelectableLexicalKey] = mapped_column(Enum(SelectableLexicalKey, values_callable=lambda cls: [member.value for member in cls], name='selectable_lexical_key', schema='dictionary'), primary_key=True)
-    wiktionary_pos_tags_dummy: Mapped[WiktionaryPosTag] = mapped_column(Enum(WiktionaryPosTag, values_callable=lambda cls: [member.value for member in cls], name='wiktionary_pos_tag', schema='dictionary'), primary_key=True)
-    wink_pos_tags_dummy: Mapped[WinkPosTag] = mapped_column(Enum(WinkPosTag, values_callable=lambda cls: [member.value for member in cls], name='wink_pos_tag', schema='dictionary'), primary_key=True)
+    selectable_lexical_keys_dummy: Mapped[SelectableLexicalKey] = mapped_column(
+        Enum(
+            SelectableLexicalKey,
+            values_callable=lambda cls: [member.value for member in cls],
+            name="selectable_lexical_key",
+            schema="dictionary",
+        ),
+        primary_key=True,
+    )
+    wiktionary_pos_tags_dummy: Mapped[WiktionaryPosTag] = mapped_column(
+        Enum(
+            WiktionaryPosTag,
+            values_callable=lambda cls: [member.value for member in cls],
+            name="wiktionary_pos_tag",
+            schema="dictionary",
+        ),
+        primary_key=True,
+    )
+    wink_pos_tags_dummy: Mapped[WinkPosTag] = mapped_column(
+        Enum(
+            WinkPosTag,
+            values_callable=lambda cls: [member.value for member in cls],
+            name="wink_pos_tag",
+            schema="dictionary",
+        ),
+        primary_key=True,
+    )
 
 
 class Words(Base):
@@ -177,11 +241,12 @@ class Words(Base):
         word: Primary dictionary spelling, referenced by ml.embeddings.word. A key
             does not itself contain selected dictionary text or a numeric embedding.
     """
-    __tablename__ = 'words'
+
+    __tablename__ = "words"
     __table_args__ = (
-        CheckConstraint('word = lower(word)', name='lowercase_word'),
-        PrimaryKeyConstraint('word', name='words_pkey'),
-        {'schema': 'dictionary'}
+        CheckConstraint("word = lower(word)", name="lowercase_word"),
+        PrimaryKeyConstraint("word", name="words_pkey"),
+        {"schema": "dictionary"},
     )
 
     word: Mapped[str] = mapped_column(Text, primary_key=True)

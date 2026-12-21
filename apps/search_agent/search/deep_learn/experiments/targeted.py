@@ -601,6 +601,7 @@ def launch(settings: Settings) -> None:
     benchmark_compact(
         root / "fresh-routes/queries.parquet",
         {case.identifier: case.constraints for case in rules},
+        source_settings.graph_dir / "wiktionary_nodes.parquet",
         data / "tables",
         root / "compact-queries.parquet",
     )

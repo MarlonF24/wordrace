@@ -11,10 +11,6 @@ on:
       - .github/workflows/deploy-search-agent.yml
   workflow_dispatch:
     inputs:
-      model_revision:
-        description: Hugging Face model tag or full commit (defaults to the repository variable)
-        required: false
-        type: string
       graph_revision:
         description: Hugging Face dataset tag or full commit (defaults to the repository variable)
         required: false
@@ -26,7 +22,6 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  SEARCH_MODEL_REVISION: ${{ inputs.model_revision || vars.SEARCH_MODEL_REVISION }}
   SEARCH_GRAPH_REVISION: ${{ inputs.graph_revision || vars.SEARCH_GRAPH_REVISION }}
 
 jobs:
@@ -39,11 +34,8 @@ jobs:
     steps:
       - name: Validate search artifact configuration
         env:
-          SEARCH_MODEL_REPOSITORY: ${{ vars.SEARCH_MODEL_REPOSITORY }}
           SEARCH_GRAPH_REPOSITORY: ${{ vars.SEARCH_GRAPH_REPOSITORY }}
         run: |
-          test -n "$SEARCH_MODEL_REPOSITORY"
-          test -n "$SEARCH_MODEL_REVISION"
           test -n "$SEARCH_GRAPH_REPOSITORY"
           test -n "$SEARCH_GRAPH_REVISION"
 
@@ -80,8 +72,6 @@ jobs:
           platforms: linux/arm64
           push: true
           build-args: |
-            SEARCH_MODEL_REPOSITORY=${{ vars.SEARCH_MODEL_REPOSITORY }}
-            SEARCH_MODEL_REVISION=${{ env.SEARCH_MODEL_REVISION }}
             SEARCH_GRAPH_REPOSITORY=${{ vars.SEARCH_GRAPH_REPOSITORY }}
             SEARCH_GRAPH_REVISION=${{ env.SEARCH_GRAPH_REVISION }}
           secrets: |

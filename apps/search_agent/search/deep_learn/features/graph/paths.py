@@ -16,12 +16,12 @@ from pathlib import Path
 import numpy as np
 
 from search_agent.db import SelectableLexicalKey, WinkPosTag
-from search_agent.search.contracts import EdgeConstraints
-from search_agent.search.deep_learn.features.graph.index import GraphFeatureIndex
-from search_agent.search.deep_learn.features.rules import (
+from search_agent.search.adjacency import (
     RELATION_TAG_SHAPE,
     allowed_tags,
 )
+from search_agent.search.contracts import EdgeConstraints
+from search_agent.search.deep_learn.features.graph.index import GraphFeatureIndex
 from search_agent.search.network_analysis import load_network
 from search_agent.search.profiles import (
     ALL_LEXICAL_FIELDS,

@@ -30,6 +30,7 @@ ML_SCHEMA_NAME = "ml"
 
 class MLBase(DeclarativeBase, AsyncAttrs):
     """SQLAlchemy metadata base for ml tables, with asynchronous attribute support."""
+
     __table_args__ = {"schema": ML_SCHEMA_NAME}
 
 
@@ -50,6 +51,7 @@ class Embeddings(MLBase):
             supports approximate cosine-neighbor queries; the vector itself is also
             read directly for model features and exact archive matching.
     """
+
     __tablename__ = "embeddings"
     __table_args__ = (
         ForeignKeyConstraint(["word"], [Words.word], name="embeddings_word_fkey"),
@@ -86,6 +88,7 @@ class Graph(MLBase):
     The four fields form the primary key. IgraphSearch reads the separate exported
     node/edge Parquets rather than querying this table during route search.
     """
+
     __tablename__ = "graph"
     __table_args__ = {"schema": ML_SCHEMA_NAME}
 

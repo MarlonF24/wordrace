@@ -27,7 +27,9 @@ async def get_semantic_embeddings(
     result = await session.execute(
         select(Embeddings.word, Embeddings.embedding).where(Embeddings.word.in_(words))
     )
-    return [(word, np.asarray(vector, dtype=np.float32)) for word, vector in result.tuples()]
+    return [
+        (word, np.asarray(vector, dtype=np.float32)) for word, vector in result.tuples()
+    ]
 
 
 class WordEmbeddingLookup(Protocol):
@@ -39,7 +41,9 @@ class WordEmbeddingLookup(Protocol):
 
     width: int
 
-    async def fetch(self, words: Collection[LookupWord], session: AsyncSession) -> np.ndarray:
+    async def fetch(
+        self, words: Collection[LookupWord], session: AsyncSession
+    ) -> np.ndarray:
         """Return finite float32 rows in request order, with zeros for missing words."""
         ...
 
@@ -55,7 +59,9 @@ class DatabaseEmbeddingLookup:
         """Select stored vectors or zero-width rows from the model's requirements."""
         self.width = EMBEDDING_DIMENSION if enabled else 0
 
-    async def fetch(self, words: Collection[LookupWord], session: AsyncSession) -> np.ndarray:
+    async def fetch(
+        self, words: Collection[LookupWord], session: AsyncSession
+    ) -> np.ndarray:
         """Align finite float32 vectors for normalized LookupWord keys in request order.
 
         Missing words receive zero vectors. See get_semantic_embeddings for the

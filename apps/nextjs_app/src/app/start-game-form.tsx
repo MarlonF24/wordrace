@@ -118,7 +118,7 @@ export default function StartGameForm() {
         () => new Set(INITIAL_SELECTED_LEXICAL_FIELDS)
     );
     const [lemmatise, setLemmatise] = useState(true);
-    const [aiHintsEnabled, setAiHintsEnabled] = useState(false);
+    const [aiHintsEnabled, setAiHintsEnabled] = useState(true);
 
     const [error, setError] = useState<string | null>(null);
 

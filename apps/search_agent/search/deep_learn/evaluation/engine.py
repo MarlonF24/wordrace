@@ -31,8 +31,7 @@ from search_agent.search.scoring import (
     make_policy_scorer,
 )
 from search_agent.search.search import (
-    CollideShortestPathSearch,
-    RegularShortestPathSearch,
+    GeneralisedShortestPathSearch,
     SearchEdge,
 )
 
@@ -206,13 +205,13 @@ async def search_case(
         return heuristic(sources, goal)
 
     scorer = make_policy_scorer(ArrayHeuristic(observe_and_score, word_ids), policy)
-    regular_search = RegularShortestPathSearch(
+    regular_search = GeneralisedShortestPathSearch.one_way(
         scorer,
         max_cost=budget + 1,
-        solution_found_callback=record_solution,
+        solution_observer=record_solution,
         link_lookup=read_links,
     )
-    collide_search = CollideShortestPathSearch(
+    collide_search = GeneralisedShortestPathSearch.collide(
         scorer,
         max_cost=budget + 1,
         solution_observer=record_solution,
@@ -222,19 +221,22 @@ async def search_case(
         else False,
     )
     if mode == "regular":
-        solution = await regular_search.search_regular(
+        solution = await regular_search.search(
             words[source],
             words[target],
             max_expansions=budget,
             timeout_seconds=seconds,
         )
+        solution = solution.regular_result() if solution is not None else None
     else:
-        solution = await collide_search.search_collide(
+        solution = await collide_search.search(
             words[source],
             words[target],
             max_expansions=budget,
             timeout_seconds=seconds,
         )
+
+        solution = solution.collide_result() if solution is not None else None
 
     # Validate complete routes against the same filtered graph used by the reader.
     length = None

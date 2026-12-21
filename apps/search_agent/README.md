@@ -1,6 +1,6 @@
 # WordRace Search Agent
 
-Search services for the WordRace dictionary graph. The API can use exact igraph search or learned-cost search, selected with `SEARCH_ALGORITHM` (default: `learned`).
+Search services for the WordRace dictionary graph. The API defaults to `SEARCH_ALGORITHM=uniform_cost`, which traverses saved graph arrays without database queries.
 
 ## Running the API
 
@@ -11,6 +11,84 @@ uv run --directory apps --project search_agent python -m search_agent.main serve
 ```
 
 `GET /health` is reserved for process/container readiness checks.
+
+## Python formatting
+
+Ruff is installed by the project's development dependencies. From the repository
+root, format the Python application, notebooks and deployment scripts together:
+
+```bash
+# Apply the project's Python formatting rules in one pass.
+apps/search_agent/.venv/bin/ruff format apps/search_agent scripts
+
+# Check formatting without modifying files.
+apps/search_agent/.venv/bin/ruff format --check apps/search_agent scripts
+```
+
+## Search with saved adjacency arrays
+
+`ArrayGraph` supplies incoming and outgoing links from one memory-mapped snapshot.
+Each reader filters relation labels for the request's word form, field and POS.
+
+```python
+from pathlib import Path
+
+from search_agent.search import ArrayGraph, GeneralisedShortestPathSearch, MeetingResult
+from search_agent.search.assembly import convert_search_result
+
+# The deployment supplies both graph directions and knows how to join their paths.
+snapshot = Path("/path/to/serving-bundle")
+graph = ArrayGraph.load(snapshot / "nodes.parquet", snapshot / "tables/tagged")
+traversal = GeneralisedShortestPathSearch.bidirectional_uniform_cost(
+    graph.outgoing,
+    graph.incoming,
+    outgoing_work=graph.outgoing.estimate_work,
+    incoming_work=graph.incoming.estimate_work,
+)
+regular_search = convert_search_result(traversal.search, MeetingResult.regular_result)
+```
+
+Call `await regular_search(start, target, constraints)` for a regular API result.
+`traversal.search(...)` returns neutral `MeetingResult` paths and total cost.
+The algorithm does not decide how its readers' directions relate to the game.
+Assembly uses `regular_result()` when the target path follows predecessors, and
+`collide_result()` when both paths follow outgoing links. Igraph's methods already
+return API results and can be passed directly as search callables.
+
+The `one_way()`, `directed()`, `collide()` and `bidirectional_uniform_cost()`
+constructors configure the same traversal. One-way search expands only the start
+queue and keeps the target as a discovered meeting node. Uniform-cost search orders
+paths by accumulated edge cost. Breadth-first scoring orders by move count instead.
+A complete-frontier batch (`batch_size=None`) is supported, as are bounded batches.
+No layer-specific setting is required.
+
+`max_expansions` is shared across both lanes. `timeout_seconds` is cooperative and
+starts after reader/scorer preparation. `max_solutions` limits the number of
+strictly improving solutions published by the search. None allows all improvements
+within the resource limits. A finite solution limit can return a longer route.
+Even uniform-cost bidirectional search can discover a long meeting first, so its
+cost bounds must exclude improvements before optimality is established. The
+forward/reverse constructor uses the two pending score bounds plus the minimum
+edge cost. This is safe because every shared discovered word is checked for a
+meeting immediately. Collide uses the weaker minimum of the two lane bounds,
+since its paths may meet words already explored by the other lane.
+
+The scorer declares two separate guarantees. `is_path_cost_lower_bound` bounds
+that lane's accumulated path cost and can be used with either reader direction.
+`is_goal_cost_lower_bound` bounds the complete route to the supplied fixed goal
+and is used by one-way search. An admissible heuristic to the other root need not
+bound the cost of a Collide meeting.
+
+`stop_when_either_lane_exhausted` refers to empty expansion queues, independently
+of the shared budget. Forward/reverse searches can finish when either complete
+reachable side is exhausted. Collide can continue from one side toward words
+already discovered by the exhausted side. Queue trimming prevents treating a
+partially explored side as complete.
+
+`search.adjacency.prepare_tagged_edges` creates the shared format from exported
+edges. Node and edge files must belong to one export. Vocabulary remains the
+snapshot's vocabulary, including its existing single-token restrictions. The API's
+configured algorithm selection is unchanged.
 
 ## Runtime Artifacts
 
@@ -46,9 +124,23 @@ GPU-seeded database. The new script defaults to a 256-token limit. Regeneration
 creates a new embedding dataset that needs validation with any model using language
 features.
 
-The search image includes the learned checkpoint and the exact-search graph snapshot. Production builds download them from pinned Hugging Face Model and Dataset revisions. The downloads happen during image builds, so running containers require neither Hub credentials nor network access. Local builds use the artifacts already downloaded under `search/deep_learn/artifacts/models` and `search/graph`.
+The production image includes a pinned compact graph under `search/graph/compact`.
+It contains `nodes.parquet`, `tagged/layout.json`, and six NumPy arrays for incoming
+and outgoing neighbours, offsets, and relation labels. Rules select allowed labels
+per request, so arbitrary field/POS combinations and both word-form settings share
+one snapshot. Containers build no filtered graphs and perform no traversal DB queries.
 
-`SEARCH_ALGORITHM=igraph` selects exact unweighted shortest-path search over the packaged Parquet graph. `SEARCH_ALGORITHM=learned` selects the learned A-star search over dictionary links and PostgreSQL embeddings. Both artifacts are included in each production image so changing the setting does not require a server-side file upload. Publish graph snapshots when dictionary links change, and keep their Dataset revision aligned with the database release.
+Regular games use bidirectional uniform-cost search. Collide follows outgoing links
+from both endpoints to find a common word. Both use a shared limit of 500 expanded
+words and a cooperative 2-second traversal timeout, configured with
+`SEARCH_MAX_EXPANSIONS` and `SEARCH_TIMEOUT_SECONDS`. The cheapest discovered answer
+is returned when a budget expires. Automatic bounds can prove optimality earlier.
+`max_solutions=None` allows all strictly improving answers until these stopping rules.
+
+The current snapshot covers nonempty single-token dictionary keys. Re-export it when
+dictionary links change. `SEARCH_GRAPH_DIR` selects its directory. Alternative
+`igraph` and `learned` configurations require their own separately supplied graph
+or model artifacts. The production workflow packages the uniform-cost graph only.
 
 Database embeddings and the processed dictionary live in PostgreSQL rather than the image. Export their runtime tables from any reachable PostgreSQL instance using portable custom-format dumps:
 
@@ -72,34 +164,19 @@ pg_dump \
 
 Use the libpq `postgresql://` scheme rather than a SQLAlchemy driver scheme such as `postgresql+asyncpg://`. Percent-encode reserved characters in URI credentials.
 
-Upload and tag the Model repository:
+Upload the prepared compact directory to the Dataset repository:
 
 ```bash
-uvx --from huggingface-hub hf upload OWNER/wordrace-model \
-  apps/search_agent/search/deep_learn/artifacts/models/best_CostApproximation.pt \
-  best_CostApproximation.pt \
-  --commit-message 'Publish WordRace model v1'
-uvx --from huggingface-hub hf repos tag create OWNER/wordrace-model v1
+# Upload the node map and both adjacency directions as one snapshot.
+uvx --from huggingface-hub hf upload OWNER/wordrace-data \
+  apps/search_agent/search/graph/compact graph/compact --repo-type dataset
 ```
 
-Upload the graph and database dumps to the Dataset repository, then tag its completed state:
-
-```bash
-uvx --from huggingface-hub hf upload OWNER/wordrace-data \
-  apps/search_agent/search/graph graph \
-  --repo-type dataset \
-  --include '*.parquet'
-uvx --from huggingface-hub hf upload OWNER/wordrace-data \
-  apps/nextjs_app/dictionary.dump database/dictionary.dump \
-  --repo-type dataset
-uvx --from huggingface-hub hf upload OWNER/wordrace-data \
-  apps/search_agent/ml_embeddings.dump database/ml_embeddings.dump \
-  --repo-type dataset
-uvx --from huggingface-hub hf repos tag create \
-  OWNER/wordrace-data v1 --repo-type dataset
-```
-
-Production builds select the checkpoint through `SEARCH_MODEL_REPOSITORY` and `SEARCH_MODEL_REVISION`, and the graph through `SEARCH_GRAPH_REPOSITORY` and `SEARCH_GRAPH_REVISION`. Database dumps are one-time PostgreSQL bootstrap inputs and are not needed for routine app deployments. The root README contains release and Oracle bootstrap commands.
+Set GitHub production variables `SEARCH_GRAPH_REPOSITORY` and
+`SEARCH_GRAPH_REVISION` to this Dataset repository and its full commit ID.
+The workflow downloads explicit filenames and fails on missing files.
+`HF_TOKEN` needs read access to that dataset during the build. No model repository
+is required. Database dumps remain separate PostgreSQL bootstrap inputs.
 
 uv installs the locked Python environment inside the image with `uv sync`. `uv build` is not used because it produces Python distribution archives rather than deployable OCI images, and this service is not published as a Python library.
 
@@ -151,9 +228,8 @@ conversion applies specifically to `LookupWord` fields, so case-sensitive values
 such as the `"NOUN"` POS tag retain their spelling. Internal readers and scorers
 receive normalized keys and avoid repeated call validation during traversal.
 
-Both endpoints use the configured `SEARCH_ALGORITHM`. Set it to `igraph` for exact
-unweighted shortest paths, or to `learned` for learned A-star ordering with weight
-`1.0` and unreachable penalty `0`.
+Both endpoints use `SEARCH_ALGORITHM`. The production default is `uniform_cost`
+with the saved graph and resource limits described above.
 
 ## Search Model
 
@@ -344,8 +420,7 @@ the word predictor used by `LearnedCostHeuristic` use the same numerical layout.
 
 Install the development dependencies with `uv sync --project apps/search_agent`.
 Lightning, TorchMetrics, Captum, and notebook tools belong to the development
-dependency group. The inference model imports none of them. The default serving
-artifact is the original dense network. Configurable neural
+dependency group. The inference model imports none of them. Learned search uses a separately supplied model artifact. Configurable neural
 bundles record their family and feature schema. Graph models additionally require
 a JSON serving manifest identifying their lookup tables. `SEARCH_MODEL_PATH`
 selects that artifact without changing search scoring. See the

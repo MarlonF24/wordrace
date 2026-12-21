@@ -28,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
 
 from search_agent.db import SelectableLexicalKey, WinkPosTag
+from search_agent.search.adjacency import prepare_tagged_edges
 from search_agent.search.contracts import EdgeConstraints
 from search_agent.search.deep_learn.artifacts import sha256_file
 from search_agent.search.deep_learn.data.sampled_pairs import MapCostDataset
@@ -42,7 +43,6 @@ from search_agent.search.deep_learn.features.graph.lookup import (
     GraphFeatureSettings,
     RelationHistograms,
     prepare_relation_histograms,
-    prepare_tagged_edges,
 )
 from search_agent.search.deep_learn.features.graph.paths import (
     PathWitnesses,

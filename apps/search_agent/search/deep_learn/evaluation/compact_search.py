@@ -1,144 +1,127 @@
-"""Benchmark bounded bidirectional BFS directly on tagged adjacency arrays.
+"""Benchmark shared bidirectional uniform-cost search against exact route labels.
 
-Regular search follows outgoing links from the source and incoming links from the
-target. Whole BFS layers preserve shortest-route semantics. No filtered graph or
-language embeddings are constructed. This comparator uses the same word-expansion
-budget as the learned searches and reports failures explicitly.
+Traversal, budgets, BFS ordering, meeting detection and timeouts live in
+search.search. This module measures that engine through saved graph arrays.
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
 import polars as pl
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from search_agent.search.array_graph import ArrayGraph, ArrayLinkLookup
 from search_agent.search.contracts import EdgeConstraints
-from search_agent.search.deep_learn.features.graph.lookup import TaggedNeighbours
-from search_agent.search.deep_learn.features.rules import allowed_tags
+from search_agent.search.search import (
+    GeneralisedShortestPathSearch,
+    LinkBatch,
+)
 
 
-@dataclass(frozen=True)
-class CompactResult:
-    """Record one legal path and the work spent finding it.
+@dataclass
+class MeasuredLookup:
+    """Count expanded words without changing neighbour reads or work estimates.
 
     Attributes:
-        path: Vertex IDs from source through target, or None within the budget.
-        expansions: Total words read across both BFS directions.
-        seconds: Query duration, including rule-mask construction.
+        lookup: Neighbour provider whose behaviour is measured.
+        expansions: Total words requested from this direction during one query.
     """
 
-    path: tuple[int, ...] | None
-    expansions: int
-    seconds: float
+    lookup: ArrayLinkLookup
+    expansions: int = 0
 
+    def estimate_work(self, words: Collection[str]) -> int:
+        """Preserve the provider's relation count used for lane selection."""
+        return self.lookup.estimate_work(words)
 
-def bidirectional_route(
-    source: int,
-    target: int,
-    rules: EdgeConstraints,
-    incoming: TaggedNeighbours,
-    outgoing: TaggedNeighbours,
-    budget: int = 500,
-) -> CompactResult:
-    """Expand complete layers, choosing the frontier with fewer stored relations."""
-    started = time.perf_counter()
-    if source == target:
-        return CompactResult((source,), 0, time.perf_counter() - started)
-    permitted = allowed_tags(rules)
-    frontiers = ({source}, {target})
-    parents: tuple[dict[int, int | None], dict[int, int | None]] = (
-        {source: None},
-        {target: None},
-    )
-    expansions = 0
-
-    # The reverse lane stores next steps toward the target, enabling direct reconstruction.
-    while all(frontiers) and expansions < budget:
-        work = [
-            sum(int(adjacency.offsets[v + 1] - adjacency.offsets[v]) for v in frontier)
-            for adjacency, frontier in zip((outgoing, incoming), frontiers)
-        ]
-        lane = int(work[1] < work[0])
-        adjacency = (outgoing, incoming)[lane]
-        following: set[int] = set()
-        for vertex in sorted(frontiers[lane]):
-            if expansions >= budget:
-                return CompactResult(None, expansions, time.perf_counter() - started)
-            expansions += 1
-            section = slice(adjacency.offsets[vertex], adjacency.offsets[vertex + 1])
-            neighbours = adjacency.neighbours[section][
-                permitted[adjacency.tags[section]]
-            ]
-            for neighbour in np.unique(neighbours):
-                node = int(neighbour)
-                if node in parents[lane]:
-                    continue
-                parents[lane][node] = vertex
-                if node in parents[1 - lane]:
-                    # At a first layer intersection, these parent chains form a shortest path.
-                    left, right = [node], []
-                    previous = parents[0][node]
-                    while previous is not None:
-                        left.append(previous)
-                        previous = parents[0][previous]
-                    following_node = parents[1][node]
-                    while following_node is not None:
-                        right.append(following_node)
-                        following_node = parents[1][following_node]
-                    path = tuple(reversed(left)) + tuple(right)
-                    return CompactResult(
-                        path, expansions, time.perf_counter() - started
-                    )
-                following.add(node)
-        frontiers = (
-            (following, frontiers[1]) if lane == 0 else (frontiers[0], following)
+    async def __call__(
+        self,
+        source_words: Collection[str],
+        /,
+        *,
+        session: AsyncSession,
+        edge_constraints: EdgeConstraints,
+    ) -> LinkBatch:
+        """Count requests after the engine has applied its shared expansion budget."""
+        self.expansions += len(source_words)
+        return await self.lookup(
+            source_words, session=session, edge_constraints=edge_constraints
         )
-    return CompactResult(None, expansions, time.perf_counter() - started)
 
 
-def benchmark_compact(
-    queries: Path, cases: dict[int, EdgeConstraints], tables: Path, output: Path
-) -> None:
-    """Assess fixed regular queries and retain exact-label checks in a separate report."""
-    incoming, outgoing = [
-        TaggedNeighbours(
-            *[
-                np.load(tables / "tagged" / f"{direction}_{name}.npy", mmap_mode="r")
-                for name in ("offsets", "neighbours", "tags")
-            ]
-        )
-        for direction in ("in", "out")
-    ]
-    population = (
-        pl.read_parquet(queries)
-        .filter(pl.col("mode") == "regular")
-        .unique(["case", "source", "target"])
-    )
+async def _benchmark(
+    population: pl.DataFrame,
+    cases: dict[int, EdgeConstraints],
+    graph: ArrayGraph,
+) -> pl.DataFrame:
+    """Run fixed regular queries serially and reject disagreement with exact costs."""
     rows = []
     for query in population.iter_rows(named=True):
-        result = bidirectional_route(
-            query["source"], query["target"], cases[query["case"]], incoming, outgoing
+        outgoing, incoming = (
+            MeasuredLookup(graph.outgoing),
+            MeasuredLookup(graph.incoming),
         )
-        length = len(result.path) - 1 if result.path else None
-        if length is not None and length != query["exact"]:
-            raise ValueError("Compact BFS disagrees with the exact reference label.")
+        search = GeneralisedShortestPathSearch.bidirectional_uniform_cost(
+            outgoing,
+            incoming,
+            outgoing_work=outgoing.estimate_work,
+            incoming_work=incoming.estimate_work,
+        )
+        started = time.perf_counter()
+        result = await search.search(
+            graph.outgoing.words[query["source"]],
+            graph.outgoing.words[query["target"]],
+            cases[query["case"]],
+            max_expansions=500,
+            timeout_seconds=2.0,
+        )
+        elapsed = time.perf_counter() - started
+        length = len(result.regular_result().start_path) - 1 if result else None
+
+        # Independently check shortest-path correctness, rather than only path discovery.
+        if length is not None and (query["exact"] < 0 or length < query["exact"]):
+            raise ValueError(
+                "Uniform-cost result contradicts the exact reference label."
+            )
         rows.append(
             {
                 **query,
                 "model": "compact-bidirectional",
-                "success": result.path is not None,
+                "success": result is not None,
                 "length": length,
-                "expansions": result.expansions,
-                "seconds": result.seconds,
-                # Query inputs carry another model's diagnostics. Record this algorithm's own values.
-                "first_solution_seconds": result.seconds if result.path else None,
+                "expansions": outgoing.expansions + incoming.expansions,
+                "seconds": elapsed,
+                "first_solution_seconds": elapsed if result else None,
                 "extra_moves": length - query["exact"] if length is not None else None,
                 "scored_words": 0,
                 "feature_seconds": 0.0,
                 "inference_seconds": 0.0,
             }
         )
-    pl.DataFrame(rows).write_parquet(output)
+    return pl.DataFrame(rows)
+
+
+def benchmark_compact(
+    queries: Path,
+    cases: dict[int, EdgeConstraints],
+    nodes: Path,
+    tables: Path,
+    output: Path,
+) -> None:
+    """Assess fixed pairs through public search with shared vertex IDs in nodes/tables.
+
+    Output uses the route evaluator's per-query schema. No language model or
+    filtered graph is constructed. Both directories must belong to one export.
+    """
+    graph = ArrayGraph.load(nodes, tables / "tagged")
+    population = (
+        pl.read_parquet(queries)
+        .filter(pl.col("mode") == "regular")
+        .unique(["case", "source", "target"])
+    )
+    asyncio.run(_benchmark(population, cases, graph)).write_parquet(output)

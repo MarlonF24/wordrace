@@ -9,17 +9,20 @@ that remain legal under the particular request's rules.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, Self
 
 import numpy as np
-import polars as pl
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from search_agent.db import SelectableLexicalKey, WinkPosTag
+from search_agent.search.adjacency import (
+    RELATION_TAG_SHAPE,
+    TaggedNeighbours,
+    allowed_tags,
+)
 from search_agent.search.contracts import EdgeConstraints
 from search_agent.search.deep_learn.features.graph.index import (
     GraphFeatureIndex,
@@ -29,10 +32,6 @@ from search_agent.search.deep_learn.features.graph.neighbourhood import (
     TargetNeighbourhood,
 )
 from search_agent.search.deep_learn.features.graph.paths import PathWitnesses
-from search_agent.search.deep_learn.features.rules import (
-    RELATION_TAG_SHAPE,
-    allowed_tags,
-)
 
 ALLOWED_NEIGHBOUR_FEATURE_NAMES = (
     "log_in_degree",
@@ -143,97 +142,6 @@ class GraphFeatureSettings(BaseModel, frozen=True):
         return source, target
 
 
-@dataclass
-class TaggedNeighbours:
-    """Store one direction of adjacency as arrays grouped by the source vertex.
-
-    Attributes:
-        offsets: Array of length number_of_vertices + 1. Relations for vertex v
-            occupy neighbours[offsets[v]:offsets[v + 1]].
-        neighbours: Opposite endpoint ID for each stored relation.
-        tags: Integer code for the word form, dictionary field and part of speech
-            of each relation. `allowed_tags` selects these codes together so that
-            labels from different relations cannot accidentally satisfy one rule.
-            Multiple labels can describe the same neighbour. `degree` counts it once.
-    """
-
-    offsets: np.ndarray
-    neighbours: np.ndarray
-    tags: np.ndarray
-
-    def degree(self, vertices: np.ndarray, allowed: np.ndarray) -> np.ndarray:
-        """Count distinct allowed neighbours. ID -1 represents a missing dictionary word."""
-        # Compute each distinct vertex once because batches often repeat a fixed target.
-        unique, inverse = np.unique(vertices, return_inverse=True)
-        counts = np.zeros(len(unique), dtype=np.float32)
-        for position, vertex in enumerate(unique):
-            if vertex < 0:
-                continue
-            section = slice(self.offsets[vertex], self.offsets[vertex + 1])
-            selected = self.neighbours[section][allowed[self.tags[section]]]
-            counts[position] = len(np.unique(selected))
-        # Restore the requested order, including repeated targets and unknown IDs.
-        return counts[inverse]
-
-
-def prepare_tagged_edges(edges_path: Path, output: Path, vertices: int) -> None:
-    """Write portable adjacency arrays once, without enumerating rule combinations.
-
-    Files use NumPy's memory-mappable format. Identical endpoint/tag rows are
-    collapsed, while distinct labels on the same pair remain available for filtering.
-    The output directory must be new or belong to an interrupted identical preparation.
-    """
-    output.mkdir(parents=True, exist_ok=True)
-    positions = {pos.value: index for index, pos in enumerate(WinkPosTag)}
-    # Store the joint tag so selecting definition+noun cannot accept a synonym+noun
-    # relation combined with a definition+verb relation on the same edge.
-    relations = (
-        pl.scan_parquet(edges_path)
-        .filter(pl.col("source_id") != pl.col("target_id"))
-        .select(
-            "source_id",
-            "target_id",
-            (
-                (pl.col("lemmatized") * len(SelectableLexicalKey) + pl.col("edge_type"))
-                * len(WinkPosTag)
-                + pl.col("target_pos").replace_strict(positions, return_dtype=pl.Int32)
-            )
-            .cast(pl.UInt16)
-            .alias("tag"),
-        )
-        .unique()
-        .collect(engine="streaming")
-    )
-
-    # A reverse copy makes filtered incoming degree proportional to that word's
-    # neighbours rather than requiring a scan over the complete dictionary.
-    for direction, source, target in (
-        ("out", "source_id", "target_id"),
-        ("in", "target_id", "source_id"),
-    ):
-        ordered = relations.sort(source, target, "tag")
-        sources = ordered[source].to_numpy()
-        offsets = np.concatenate(
-            ([0], np.bincount(sources, minlength=vertices).cumsum())
-        ).astype(np.int64)
-        np.save(output / f"{direction}_offsets.npy", offsets)
-        np.save(
-            output / f"{direction}_neighbours.npy",
-            ordered[target].to_numpy().astype(np.int32),
-        )
-        np.save(output / f"{direction}_tags.npy", ordered["tag"].to_numpy())
-    (output / "layout.json").write_text(
-        json.dumps(
-            {
-                "fields": [field.value for field in SelectableLexicalKey],
-                "positions": [pos.value for pos in WinkPosTag],
-                "vertices": vertices,
-            },
-            indent=2,
-        )
-    )
-
-
 def _load_background(path: Path, count: int) -> GraphFeatureIndex:
     """Retain only the requested reference prefix so small models also use less RAM."""
     index = GraphFeatureIndex.load(path)
@@ -285,24 +193,9 @@ class GraphFeatureLookup:
         cls, directory: Path, settings: GraphFeatureSettings
     ) -> GraphFeatureLookup:
         """Read shared indices and map compact adjacency files produced during preparation."""
-        # Stored label codes depend on enum order. Reject a different vocabulary.
-        layout = json.loads((directory / "tagged/layout.json").read_text())
-        if layout["fields"] != [
-            field.value for field in SelectableLexicalKey
-        ] or layout["positions"] != [pos.value for pos in WinkPosTag]:
-            raise ValueError(
-                "Tagged edge labels differ from the current rule-mask vocabulary."
-            )
-        # Map adjacency files without copying the complete edge store into RAM.
+        # Both numerical features and traversal read the same validated adjacency format.
         incoming, outgoing = (
-            TaggedNeighbours(
-                *(
-                    np.load(
-                        directory / "tagged" / f"{direction}_{name}.npy", mmap_mode="r"
-                    )
-                    for name in ("offsets", "neighbours", "tags")
-                )
-            )
+            TaggedNeighbours.load(directory / "tagged", direction)
             for direction in ("in", "out")
         )
         # Retain the requested reference prefix and verify the shared vertex count.
@@ -310,7 +203,7 @@ class GraphFeatureLookup:
             _load_background(directory / f"{name}.npz", settings.landmarks)
             for name in ("raw", "lemma")
         )
-        if layout["vertices"] != len(raw.local):
+        if len(incoming.offsets) != len(raw.local) + 1:
             raise ValueError(
                 "Tagged edges and backgrounds use different vertex mappings."
             )

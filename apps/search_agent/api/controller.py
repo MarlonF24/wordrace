@@ -23,9 +23,22 @@ def _build_search_algorithm() -> SearchAlgorithms:
     """Construct the configured route search implementation."""
     # Construct only the selected algorithm and pass prepared objects to its scorer.
     match ENV.search_algorithm:
+        case "uniform_cost":
+            from search_agent.search.array_graph import ArrayGraph
+            from search_agent.search.assembly import build_array_search
+
+            # Load one shared snapshot. Rules filter its relation labels per request.
+            graph = ArrayGraph.load(
+                ENV.search_graph_dir / "nodes.parquet", ENV.search_graph_dir / "tagged"
+            )
+            return build_array_search(
+                graph,
+                max_expansions=ENV.search_max_expansions,
+                timeout_seconds=ENV.search_timeout_seconds,
+            )
         case "igraph":
             algorithm = IgraphSearch()
-            return SearchAlgorithms(algorithm, algorithm)
+            return SearchAlgorithms(algorithm.search_regular, algorithm.search_collide)
         case "learned":
             import torch
 
@@ -108,10 +121,10 @@ async def search(request: SearchRequest) -> RegularSearchResult:
     Raises:
         HTTPException: Status 404 when the configured search finds no route.
     """
-    result = await search_algorithm.regular.search_regular(
+    result = await search_algorithm.regular(
         request.start,
         request.target,
-        edge_constraints=request.constraints,
+        request.constraints,
     )
     if result is None:
         raise HTTPException(
@@ -148,10 +161,10 @@ async def collide_search(request: SearchRequest) -> CollideSearchResult:
     Raises:
         HTTPException: Status 404 when the configured search finds no meeting paths.
     """
-    result = await search_algorithm.collide.search_collide(
+    result = await search_algorithm.collide(
         request.start,
         request.target,
-        edge_constraints=request.constraints,
+        request.constraints,
     )
     if result is None:
         raise HTTPException(

@@ -13,8 +13,9 @@ receive these normalized keys without repeating validation for each visited word
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Annotated, Literal, Protocol
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -80,56 +81,44 @@ class CollideSearchResult(RegularSearchResult):
     target_path: tuple[str, ...]
 
 
-class RegularSearchAlgorithm(Protocol):
-    """Find routes using the same game rules across search implementations.
+class MeetingResult(BaseModel):
+    """Two root-to-meeting paths, each following its supplied reader's direction.
 
-    Implementations may impose search limits. A None result means no route was
-    found; it does not always prove that no route exists.
+    Attributes:
+        start_path: Words from the start root through the shared meeting.
+        target_path: Words from the target root through the same meeting.
+        cost: Sum of edge costs across both paths. Dictionary edges currently cost 1.
+
+    The caller supplies graph directions, so it chooses the appropriate conversion
+    below. The traversal makes no assumption that a target reader follows reverse
+    edges or outgoing edges.
     """
 
-    async def search_regular(
-        self,
-        start: LookupWord,
-        target: LookupWord,
-        edge_constraints: EdgeConstraints = DEFAULT_EDGE_CONSTRAINTS,
-    ) -> RegularSearchResult | None:
-        """Find a directed route from the start word to the requested target.
+    start_path: tuple[str, ...]
+    target_path: tuple[str, ...]
+    cost: float
 
-        Args:
-            start: Initial word, converted according to LookupWord.
-            target: Destination word, converted according to LookupWord.
-            edge_constraints: Legal dictionary sections, token POS tags, and raw/lemma
-                link representation; see EdgeConstraints.
+    def regular_result(self) -> RegularSearchResult:
+        """Join paths when the target reader follows predecessors in the original graph.
 
-        Returns:
-            A RegularSearchResult or None when no route is found. Implementations with
-            resource limits may return None without proving the target is unreachable.
+        Also applies to one-way search, whose target path contains just its root.
         """
-        ...
+        return RegularSearchResult(
+            start_path=self.start_path + tuple(reversed(self.target_path[:-1]))
+        )
+
+    def collide_result(self) -> CollideSearchResult:
+        """Keep both paths when both readers follow outgoing edges in the game graph."""
+        return CollideSearchResult(
+            start_path=self.start_path, target_path=self.target_path
+        )
 
 
-class CollideSearchAlgorithm(Protocol):
-    """Find two outgoing routes to a common meeting word."""
-
-    async def search_collide(
-        self,
-        start: LookupWord,
-        target: LookupWord,
-        edge_constraints: EdgeConstraints = DEFAULT_EDGE_CONSTRAINTS,
-    ) -> CollideSearchResult | None:
-        """Follow outgoing links from both endpoints until a shared word is found.
-
-        Args:
-            start: Initial word of the first lane, converted according to LookupWord.
-            target: Initial word of the second lane, not a fixed destination for the
-                first. Converted according to LookupWord.
-            edge_constraints: Legal-link rules applied to both lanes.
-
-        Returns:
-            A CollideSearchResult whose two paths end together, or None when no meeting
-            is found. Resource-limited implementations need not prove unreachability.
-        """
-        ...
+# Callers pass normalized endpoints and rules positionally. Implementations may
+# expose additional optional limits. A bound method or async callable both fit.
+type SearchFunction[Result] = Callable[
+    [str, str, EdgeConstraints], Awaitable[Result | None]
+]
 
 
 class SearchPolicy(BaseModel):
@@ -175,16 +164,13 @@ class SearchPolicies(BaseModel):
 
 
 @dataclass(frozen=True)
-class SearchAlgorithms[
-    Regular: RegularSearchAlgorithm,
-    Collide: CollideSearchAlgorithm,
-]:
-    """Keep the deployed algorithm for each game objective.
+class SearchAlgorithms:
+    """Keep typed search callables for each game objective.
 
     Attributes:
-        regular: Algorithm that searches toward a fixed destination.
-        collide: Algorithm that searches for a common descendant of two roots.
+        regular: Callable returning a start-to-target route.
+        collide: Callable returning two outgoing paths to a common word.
     """
 
-    regular: Regular
-    collide: Collide
+    regular: SearchFunction[RegularSearchResult]
+    collide: SearchFunction[CollideSearchResult]

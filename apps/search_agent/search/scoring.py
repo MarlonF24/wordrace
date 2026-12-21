@@ -126,8 +126,17 @@ class Scorer(ABC):
         return []
 
     @property
-    def is_regular_lower_bound(self) -> bool:
-        """Return whether queue scores lower-bound regular solution cost."""
+    def is_goal_cost_lower_bound(self) -> bool:
+        """Whether scores bound the complete cost to the fixed goal supplied at binding."""
+        return False
+
+    @property
+    def is_path_cost_lower_bound(self) -> bool:
+        """Whether each score bounds the accumulated cost of that lane's path.
+
+        Such a bound also bounds any nonnegative-cost meeting containing that
+        path, regardless of which direction the other reader follows.
+        """
         return False
 
     def __repr__(self) -> str:
@@ -190,8 +199,13 @@ class UniformCostScorer(UninformedScorer):
         return node.cost
 
     @property
-    def is_regular_lower_bound(self) -> bool:
+    def is_goal_cost_lower_bound(self) -> bool:
         """Return that accumulated cost lower-bounds every completion."""
+        return True
+
+    @property
+    def is_path_cost_lower_bound(self) -> bool:
+        """Accumulated cost is exact for this path and bounds every continuation."""
         return True
 
 
@@ -218,7 +232,11 @@ class DepthBasedScorer(UninformedScorer):
 
 
 class BreadthFirstScorer(DepthBasedScorer):
-    """Expand shallow nodes before deep nodes."""
+    """Expand paths with fewer moves before paths with more moves.
+
+    Depth counts moves independently of their weights. UniformCostScorer uses
+    accumulated costs and supplies the cost bounds needed for safe pruning.
+    """
 
     def score_depth(self, depth: int) -> float:
         """Return increasing queue score as depth increases."""
@@ -663,8 +681,8 @@ class AStarScorer(InformedScorer):
         return node.cost + target.cost + self.heuristic_weight * heuristic_score
 
     @property
-    def is_regular_lower_bound(self) -> bool:
-        """Return whether queue scores lower-bound regular solution cost."""
+    def is_goal_cost_lower_bound(self) -> bool:
+        """Whether scores bound the complete cost to the fixed goal supplied at binding."""
         return self.heuristic.is_admissible and self.heuristic_weight <= 1.0
 
     @property
@@ -673,7 +691,7 @@ class AStarScorer(InformedScorer):
         return [
             *super().options_display,
             f"HeuristicWeight: {self.heuristic_weight}",
-            f"RegularLowerBound: {self.is_regular_lower_bound}",
+            f"GoalCostLowerBound: {self.is_goal_cost_lower_bound}",
         ]
 
 

@@ -23,9 +23,15 @@ class Settings(BaseSettings):
         api_host: Interface on which the HTTP process listens. 127.0.0.1 accepts
             local connections; deployment configuration can select another interface.
         api_port: HTTP port used when main.serve starts the service.
-        search_algorithm: "igraph" uses the exported graph for exact fewest-move
-            routes; "learned" uses bounded database search ordered by the serving
-            model. This selects HTTP search, not an experiment's network architecture.
+        search_algorithm: "uniform_cost" traverses saved graph arrays in both
+            directions for regular games and follows outgoing links from both
+            players in Collide. "igraph" and "learned" require their own artifacts.
+        search_graph_dir: Directory containing nodes.parquet and tagged/ adjacency
+            arrays. These files describe one dictionary snapshot for all rule masks.
+        search_max_expansions: Maximum number of words whose neighbours may be
+            read per array-backed request, shared between both search lanes.
+        search_timeout_seconds: Cooperative traversal timeout in seconds. A route
+            found before a resource limit is returned even if optimality is unproved.
         search_model_path: Weight file or JSON serving manifest selected by learned
             search. A manifest also supplies the model's graph lookup tables.
         max_filtered_graph_cache_size: Maximum number of rule-filtered graph copies
@@ -43,7 +49,10 @@ class Settings(BaseSettings):
     db_password: str = "12345678"
     api_host: str = "127.0.0.1"
     api_port: int = 8000
-    search_algorithm: Literal["igraph", "learned"] = "learned"
+    search_algorithm: Literal["uniform_cost", "igraph", "learned"] = "uniform_cost"
+    search_graph_dir: Path = Path(__file__).parent / "search" / "graph" / "compact"
+    search_max_expansions: int = Field(default=500, ge=1)
+    search_timeout_seconds: float = Field(default=2, gt=0)
     search_model_path: Path = (
         Path(__file__).parent
         / "search"

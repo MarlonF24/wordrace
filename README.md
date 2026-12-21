@@ -123,7 +123,7 @@ The Next.js server resolves database, schema, seed, and search-service values th
 
 ## Containers
 
-Copy `.env.example` to `.env` for local Compose use. Search-agent builds include both the learned checkpoint and the graph snapshot. Production builds download them from pinned Hugging Face Model and Dataset revisions; set `SEARCH_ALGORITHM` to `igraph` or `learned` to select the active implementation.
+Copy `.env.example` to `.env` for local Compose use. Search-agent builds package a pinned compact graph from the Hugging Face Dataset repository. `SEARCH_ALGORITHM=uniform_cost` selects the production default.
 
 ```bash
 docker compose config
@@ -141,7 +141,13 @@ Hugging Face stores two private repositories with distinct responsibilities:
 
 Matching release tags are convenient labels, while full commit IDs provide strict immutability. A Hugging Face Collection may group the repositories for navigation but is not part of deployment.
 
-Search-agent images contain both `best_CostApproximation.pt` and the graph Parquets. Production image builds download them from pinned Model and Dataset revisions, so the active implementation can be changed with `SEARCH_ALGORITHM` without uploading artifacts to Oracle. `igraph` searches the packaged graph snapshot; `learned` traverses dictionary edges and uses the predictor selected by `SEARCH_MODEL_PATH`. The default dense model reads language vectors from PostgreSQL. Graph models additionally require the lookup files described in the [learning code guide](apps/search_agent/search/deep_learn/README.md). Keep the graph revision aligned with the dictionary data it represents. Database dumps are downloaded onto Oracle for initial PostgreSQL bootstrap and restored into the persistent database; normal deployments do not upload or restore them. Running applications need neither Hugging Face credentials nor network access.
+Production search-agent images contain `graph/compact/nodes.parquet` and the
+`graph/compact/tagged/` incoming/outgoing adjacency arrays. Bidirectional uniform-cost
+search uses these saved relations directly and filters rule labels per request.
+No model download or database query is needed for traversal. Keep the snapshot aligned
+with dictionary data. See the [search deployment guide](apps/search_agent/README.md)
+for file layout and limits. Database dumps remain initial PostgreSQL bootstrap inputs.
+
 
 ### Export database data
 
@@ -174,15 +180,9 @@ The `hf` CLI uses HTTPS and a user access token; it does not use the SSH key con
 ```bash
 uvx --from huggingface-hub hf auth login
 
-uvx --from huggingface-hub hf upload OWNER/wordrace-model \
-  apps/search_agent/search/deep_learn/artifacts/models/best_CostApproximation.pt \
-  best_CostApproximation.pt \
-  --commit-message 'Publish WordRace model v1'
-
 uvx --from huggingface-hub hf upload OWNER/wordrace-data \
-  apps/search_agent/search/graph graph \
+  apps/search_agent/search/graph/compact graph/compact \
   --repo-type dataset \
-  --include '*.parquet' \
   --commit-message 'Publish WordRace graph v1'
 uvx --from huggingface-hub hf upload OWNER/wordrace-data \
   apps/nextjs_app/dictionary.dump database/dictionary.dump \
@@ -193,17 +193,15 @@ uvx --from huggingface-hub hf upload OWNER/wordrace-data \
   --repo-type dataset \
   --commit-message 'Publish WordRace embeddings v1'
 
-uvx --from huggingface-hub hf repos tag create OWNER/wordrace-model v1
 uvx --from huggingface-hub hf repos tag create \
   OWNER/wordrace-data v1 --repo-type dataset
 ```
 
 Configure the GitHub `production` environment with these repository variables:
 
-- `SEARCH_MODEL_REPOSITORY` and `SEARCH_MODEL_REVISION` for the learned checkpoint.
-- `SEARCH_GRAPH_REPOSITORY` and `SEARCH_GRAPH_REVISION` for the Dataset repository containing `graph/wiktionary_nodes.parquet` and `graph/wiktionary_edges.parquet`.
+- `SEARCH_GRAPH_REPOSITORY` and `SEARCH_GRAPH_REVISION` for the Dataset repository containing `graph/compact/nodes.parquet` and `graph/compact/tagged/`.
 
-Repository values use `OWNER/name`; revisions use a tag or full commit ID. Give the GitHub `HF_TOKEN` secret fine-grained read access to both private repositories. GitHub Actions receives it only while building the image. A manual search-agent workflow run can override either revision; ordinary runs use the configured repository variables.
+Repository values use `OWNER/name`; revisions use a tag or full commit ID. Give the GitHub `HF_TOKEN` secret fine-grained read access to the private Dataset repository. GitHub Actions receives it only while building the image. A manual search-agent workflow run can override the graph revision; ordinary runs use the configured repository variables.
 
 Developers who need the exact graph release can download it into the local paths expected by training and benchmark commands:
 
@@ -266,12 +264,14 @@ Set application runtime settings in the GitHub `production` environment under Se
 | `NEXTJS_RUNTIME_ENV` | `nextjs_app` |
 | `SEARCH_AGENT_RUNTIME_ENV` | `search_agent_app` |
 
-For example, the search-agent map selects learned search explicitly:
+For example, the search-agent map selects the compact graph explicitly:
 
 ```json
 {
-  "SEARCH_ALGORITHM": "learned",
-  "MAX_FILTERED_GRAPH_CACHE_SIZE": 4
+  "SEARCH_ALGORITHM": "uniform_cost",
+  "SEARCH_GRAPH_DIR": "/app/search_agent/search/graph/compact",
+  "SEARCH_MAX_EXPANSIONS": 500,
+  "SEARCH_TIMEOUT_SECONDS": 2
 }
 ```
 
@@ -300,7 +300,7 @@ docker compose --env-file .env.production --file docker-compose.yml \
 
 Before the first workflow deployment has created that file, omit the second `--file`. A plain Compose command without the override uses the base file and `.env.production` instead. For configuration-only changes, `up -d` recreates a changed container; `restart` retains the container's existing environment.
 
-Provision Docker with the Compose plugin on the Oracle instance, then create `~/wordrace/.env.production` from `.env.example`. Point `NEXTJS_APP_IMAGE` and `SEARCH_AGENT_APP_IMAGE` at this repository's GHCR `main` tags. `SEARCH_ALGORITHM` defaults to `learned`. To change it, edit `.env.production` or the GitHub runtime map, then recreate the search-agent service. A persisted GitHub override takes precedence when its Compose file is included. Deploy Next.js once before the first search-agent deployment so the referenced dictionary schema exists.
+Provision Docker with the Compose plugin on the Oracle instance, then create `~/wordrace/.env.production` from `.env.example`. Point `NEXTJS_APP_IMAGE` and `SEARCH_AGENT_APP_IMAGE` at this repository's GHCR `main` tags. `SEARCH_ALGORITHM` defaults to `uniform_cost`. To change it, edit `.env.production` or the GitHub runtime map, then recreate the search-agent service. A persisted GitHub override takes precedence when its Compose file is included. Deploy Next.js once before the first search-agent deployment so the referenced dictionary schema exists.
 
 PostgreSQL is bound to `127.0.0.1:${DB_HOST_PORT:-5432}` on the Oracle host. To inspect production from a local database client without exposing PostgreSQL to the internet, open an SSH tunnel:
 
@@ -314,7 +314,7 @@ Configure the GitHub `production` environment with these secrets:
 
 - `ORACLE_HOST`, `ORACLE_USER`, and `ORACLE_SSH_KEY` for deployment access.
 - `ORACLE_HOST_FINGERPRINT`, containing the verified SHA-256 fingerprint of the Oracle SSH host key.
-- `HF_TOKEN` with read access to the private Hugging Face Model and Dataset repositories.
+- `HF_TOKEN` with read access to the private Hugging Face Dataset repository.
 
 Each workflow updates one `main` image tag and invokes Compose with `--no-deps` for that application. SHA image tags remain in GHCR for traceability and manual rollback; deploying one application does not restart the other.
 

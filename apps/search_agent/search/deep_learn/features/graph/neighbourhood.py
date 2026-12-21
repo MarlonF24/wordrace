@@ -12,11 +12,11 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from search_agent.search.adjacency import allowed_tags
 from search_agent.search.contracts import EdgeConstraints
-from search_agent.search.deep_learn.features.rules import allowed_tags
 
 if TYPE_CHECKING:
-    from search_agent.search.deep_learn.features.graph.lookup import TaggedNeighbours
+    from search_agent.search.adjacency import TaggedNeighbours
 
 
 class TargetNeighbourhood:

@@ -45,7 +45,7 @@ from search_agent.search.scoring import (
     PredictedCostHeuristic,
     WordEmbeddingSimilarityHeuristic,
 )
-from search_agent.search.search import CollideShortestPathSearch, RegularShortestPathSearch
+from search_agent.search.search import GeneralisedShortestPathSearch
 
 type SearchMode = Literal["regular", "collide"]
 type BenchmarkStatus = Literal["success", "no_route", "error"]
@@ -86,14 +86,14 @@ class BenchmarkAlgorithm:
 
     Attributes:
         name: Identifier used to select this configuration and group its results.
-        search_collide: RegularShortestPathSearch containing the scorer and queue/cost
+        algorithm: GeneralisedShortestPathSearch containing the scorer and queue/cost
             limits; each benchmark call supplies its separate expansion budget.
         uses_learned_model: Whether to run untimed learned-model warm-up for this
             configuration before measuring a suite. It does not choose an architecture.
     """
 
     name: str
-    search: RegularShortestPathSearch | CollideShortestPathSearch
+    algorithm: GeneralisedShortestPathSearch
     uses_learned_model: bool = False
 
 
@@ -159,8 +159,12 @@ class BenchmarkResult:
     def to_csv_row(self) -> dict[str, object]:
         """Return a flat row with paths serialized as JSON arrays."""
         row = asdict(self)
-        row["start_path"] = json.dumps(self.start_path) if self.start_path is not None else None
-        row["target_path"] = json.dumps(self.target_path) if self.target_path is not None else None
+        row["start_path"] = (
+            json.dumps(self.start_path) if self.start_path is not None else None
+        )
+        row["target_path"] = (
+            json.dumps(self.target_path) if self.target_path is not None else None
+        )
         return row
 
 
@@ -269,7 +273,7 @@ def _learned_astar(
     name: str,
     predictor: CostPredictor,
     *,
-    search_type: type[RegularShortestPathSearch | CollideShortestPathSearch] = RegularShortestPathSearch,
+    mode: SearchMode = "regular",
     heuristic_weight: float = 1.0,
     unreachable_penalty: float = 0.0,
 ) -> BenchmarkAlgorithm:
@@ -278,16 +282,21 @@ def _learned_astar(
     Args:
         name: Identifier for benchmark tables and manual selection.
         predictor: Loaded prediction provider shared by the compared scoring policies.
-        search_type: Search objective to construct around the configured scorer.
+        mode: Search objective to construct around the configured scorer.
         heuristic_weight: Multiplier of predicted remaining cost in AStarScorer.
         unreachable_penalty: Extra cost scaled by predicted unreachability probability.
 
     Returns:
         BenchmarkAlgorithm flagged for untimed learned-model warm-up.
     """
+    build_search = (
+        GeneralisedShortestPathSearch.one_way
+        if mode == "regular"
+        else GeneralisedShortestPathSearch.collide
+    )
     return BenchmarkAlgorithm(
         name=name,
-        search=search_type.best_first_search(
+        algorithm=build_search(
             scorer=AStarScorer(
                 PredictedCostHeuristic(
                     predictor,
@@ -318,7 +327,7 @@ def _embedding_astar(
     """
     return BenchmarkAlgorithm(
         name=name,
-        search=RegularShortestPathSearch(
+        algorithm=GeneralisedShortestPathSearch.one_way(
             scorer=AStarScorer(
                 WordEmbeddingSimilarityHeuristic(),
                 heuristic_weight=heuristic_weight,
@@ -335,13 +344,13 @@ def regular_algorithms() -> tuple[BenchmarkAlgorithm, ...]:
     return (
         BenchmarkAlgorithm(
             "breadth-first",
-            RegularShortestPathSearch.best_first_search(
+            GeneralisedShortestPathSearch.one_way(
                 scorer=BreadthFirstScorer(),
             ),
         ),
         BenchmarkAlgorithm(
             "embedding-global-greedy",
-            RegularShortestPathSearch.best_first_search(
+            GeneralisedShortestPathSearch.one_way(
                 scorer=GreedyScorer(WordEmbeddingSimilarityHeuristic()),
             ),
         ),
@@ -357,7 +366,7 @@ def regular_algorithms() -> tuple[BenchmarkAlgorithm, ...]:
         ),
         BenchmarkAlgorithm(
             "learned-global-greedy",
-            RegularShortestPathSearch.best_first_search(
+            GeneralisedShortestPathSearch.one_way(
                 scorer=GreedyScorer(PredictedCostHeuristic(predictor)),
             ),
             uses_learned_model=True,
@@ -387,33 +396,33 @@ def collide_algorithms() -> tuple[BenchmarkAlgorithm, ...]:
     return (
         BenchmarkAlgorithm(
             "breadth-first",
-            CollideShortestPathSearch.best_first_search(
+            GeneralisedShortestPathSearch.collide(
                 scorer=BreadthFirstScorer(),
             ),
         ),
         BenchmarkAlgorithm(
             "embedding-a-star-w1",
-            CollideShortestPathSearch.best_first_search(
+            GeneralisedShortestPathSearch.collide(
                 scorer=AStarScorer(WordEmbeddingSimilarityHeuristic()),
             ),
         ),
-        _learned_astar("learned-a-star-w1-p0", predictor, search_type=CollideShortestPathSearch),
+        _learned_astar("learned-a-star-w1-p0", predictor, mode="collide"),
         _learned_astar(
             "learned-a-star-w1-p1",
             predictor,
-            search_type=CollideShortestPathSearch,
+            mode="collide",
             unreachable_penalty=1.0,
         ),
         _learned_astar(
             "learned-a-star-w1-p3",
             predictor,
-            search_type=CollideShortestPathSearch,
+            mode="collide",
             unreachable_penalty=3.0,
         ),
         _learned_astar(
             "learned-a-star-w0.5-p0",
             predictor,
-            search_type=CollideShortestPathSearch,
+            mode="collide",
             heuristic_weight=0.5,
         ),
     )
@@ -522,7 +531,9 @@ async def generate_regular_cases(
             profile.edge_constraints,
         )
         valid_indices = np.argwhere(
-            np.isfinite(distances) & (distances >= min_path_length) & (distances < max_cost)
+            np.isfinite(distances)
+            & (distances >= min_path_length)
+            & (distances < max_cost)
         )
         rng.shuffle(valid_indices)
 
@@ -654,43 +665,6 @@ async def exact_cost(
     return len(result.start_path) + len(result.target_path) - 2
 
 
-async def _run_search(
-    mode: SearchMode,
-    algorithm: RegularShortestPathSearch | CollideShortestPathSearch,
-    start: str,
-    target: str,
-    profile: BenchmarkProfile,
-    max_expansions: int,
-) -> SearchResult | None:
-    """Invoke one candidate with the same case rules and budget as its competitors.
-
-    Args:
-        mode: regular or collide method to call.
-        algorithm: Configured candidate database search_collide, not its benchmark label.
-        start: First endpoint word.
-        target: Regular destination or second collide root.
-        profile: Shared game rules applied to the candidate.
-        max_expansions: Number of outgoing-word reads allowed across the operation.
-
-    Returns:
-        The candidate's route/meeting result or None. Exceptions propagate for the
-        timing wrapper to record rather than being converted to a no-route result.
-    """
-    if isinstance(algorithm, RegularShortestPathSearch):
-        return await algorithm.search_regular(
-            start,
-            target,
-            edge_constraints=profile.edge_constraints,
-            max_expansions=max_expansions,
-        )
-    return await algorithm.search_collide(
-        start,
-        target,
-        edge_constraints=profile.edge_constraints,
-        max_expansions=max_expansions,
-    )
-
-
 def _paths_and_cost(
     mode: SearchMode,
     result: SearchResult | None,
@@ -765,13 +739,13 @@ async def benchmark_case(
     error: str | None = None
 
     try:
-        result = await _run_search(
-            mode,
-            algorithm.search,
-            start,
-            target,
-            profile,
-            max_expansions,
+        result = await algorithm.algorithm.search(
+            start, target, profile.edge_constraints, max_expansions=max_expansions
+        )
+        result = (
+            (result.regular_result() if mode == "regular" else result.collide_result())
+            if result is not None
+            else None
         )
         (
             start_path,
@@ -796,7 +770,9 @@ async def benchmark_case(
         error = f"{type(exception).__name__}: {exception}"
 
     duration_ms = (time.perf_counter() - started_at) * 1000
-    combined_links = start_links + (target_links or 0) if start_links is not None else None
+    combined_links = (
+        start_links + (target_links or 0) if start_links is not None else None
+    )
     optimality = (
         shortest_cost / combined_links
         if shortest_cost is not None and combined_links
@@ -810,9 +786,11 @@ async def benchmark_case(
         mode=mode,
         profile=profile.name,
         algorithm=algorithm.name,
-        max_cost=algorithm.search.max_cost,
+        max_cost=algorithm.algorithm.max_cost,
         lemmatized=constraints.lemmatized,
-        lexical_fields=",".join(sorted(field.value for field in constraints.available_lexical_fields)),
+        lexical_fields=",".join(
+            sorted(field.value for field in constraints.available_lexical_fields)
+        ),
         available_pos=",".join(sorted(pos.value for pos in constraints.available_pos)),
         start_word=start,
         target_word=target,
@@ -853,13 +831,8 @@ async def warm_learned_algorithms(
         # Warm each model/configuration under the same mode and constraints that
         # the timed suite uses; failures are logged and retried as measured data.
         try:
-            await _run_search(
-                mode,
-                algorithm.search,
-                start,
-                target,
-                profile,
-                max_expansions,
+            await algorithm.algorithm.search(
+                start, target, profile.edge_constraints, max_expansions=max_expansions
             )
         except Exception:
             logger.exception(
@@ -964,9 +937,17 @@ def summarize_results(
         stage, mode, profile, algorithm, max_cost = key
         reachable = [result for result in group if result.exact_cost is not None]
         successes = [result for result in reachable if result.status == "success"]
-        measured_durations = [result.duration_ms for result in group if result.status != "error"]
-        path_lengths = [result.combined_links for result in successes if result.combined_links is not None]
-        optimalities = [result.optimality for result in successes if result.optimality is not None]
+        measured_durations = [
+            result.duration_ms for result in group if result.status != "error"
+        ]
+        path_lengths = [
+            result.combined_links
+            for result in successes
+            if result.combined_links is not None
+        ]
+        optimalities = [
+            result.optimality for result in successes if result.optimality is not None
+        ]
 
         # Percentiles are reported over all finite, non-exception search calls,
         # including exhausted no-route attempts.
@@ -980,11 +961,25 @@ def summarize_results(
                 total_cases=len(group),
                 reachable_cases=len(reachable),
                 successes=len(successes),
-                reachable_success_rate=(len(successes) / len(reachable) if reachable else 0.0),
-                mean_duration_ms=(float(np.mean(measured_durations)) if measured_durations else 0.0),
-                p50_duration_ms=(float(np.percentile(measured_durations, 50)) if measured_durations else 0.0),
-                p95_duration_ms=(float(np.percentile(measured_durations, 95)) if measured_durations else 0.0),
-                mean_path_length=(float(np.mean(path_lengths)) if path_lengths else 0.0),
+                reachable_success_rate=(
+                    len(successes) / len(reachable) if reachable else 0.0
+                ),
+                mean_duration_ms=(
+                    float(np.mean(measured_durations)) if measured_durations else 0.0
+                ),
+                p50_duration_ms=(
+                    float(np.percentile(measured_durations, 50))
+                    if measured_durations
+                    else 0.0
+                ),
+                p95_duration_ms=(
+                    float(np.percentile(measured_durations, 95))
+                    if measured_durations
+                    else 0.0
+                ),
+                mean_path_length=(
+                    float(np.mean(path_lengths)) if path_lengths else 0.0
+                ),
                 mean_optimality=(float(np.mean(optimalities)) if optimalities else 0.0),
                 exception_count=sum(result.status == "error" for result in group),
             )
@@ -1026,7 +1021,9 @@ def rank_screening_finalists(
             continue
         reachable = [result for result in group if result.exact_cost is not None]
         successes = [result for result in reachable if result.status == "success"]
-        optimalities = [result.optimality for result in successes if result.optimality is not None]
+        optimalities = [
+            result.optimality for result in successes if result.optimality is not None
+        ]
         durations = [result.duration_ms for result in group]
         success_rate = len(successes) / len(reachable) if reachable else 0.0
         mean_optimality = float(np.mean(optimalities)) if optimalities else 0.0
@@ -1034,7 +1031,9 @@ def rank_screening_finalists(
         ranked.append((-success_rate, -mean_optimality, p95_latency, algorithm))
 
     if len(ranked) < finalist_count:
-        raise ValueError(f"Only {len(ranked)} exception-free {mode} algorithms are available.")
+        raise ValueError(
+            f"Only {len(ranked)} exception-free {mode} algorithms are available."
+        )
     return tuple(row[3] for row in sorted(ranked)[:finalist_count])
 
 
@@ -1056,7 +1055,11 @@ def write_csv(
     path.parent.mkdir(parents=True, exist_ok=True)
     first_row = rows[0]
     if isinstance(first_row, BenchmarkResult):
-        serialized_rows = [result.to_csv_row() for result in rows if isinstance(result, BenchmarkResult)]
+        serialized_rows = [
+            result.to_csv_row()
+            for result in rows
+            if isinstance(result, BenchmarkResult)
+        ]
     else:
         serialized_rows = [asdict(row) for row in rows]
 
@@ -1146,10 +1149,16 @@ async def run_screening(
         rng_seed=42,
     )
     if len(regular_dynamic) != 10 or len(collide_dynamic) != 10:
-        raise RuntimeError("Could not generate 10 exact-range dynamic cases for both modes.")
+        raise RuntimeError(
+            "Could not generate 10 exact-range dynamic cases for both modes."
+        )
 
     raw_path = BENCHMARK_OUTPUT_DIR / "screening_raw.csv"
-    results = [result for result in read_benchmark_results(raw_path) if result.stage == "screening"]
+    results = [
+        result
+        for result in read_benchmark_results(raw_path)
+        if result.stage == "screening"
+    ]
     mode_settings: tuple[
         tuple[
             SearchMode,
@@ -1169,7 +1178,9 @@ async def run_screening(
         for profile in screening_profiles():
             expected_rows = len(test_cases) * len(algorithms)
             completed_rows = [
-                result for result in results if result.mode == mode and result.profile == profile.name
+                result
+                for result in results
+                if result.mode == mode and result.profile == profile.name
             ]
             if len(completed_rows) == expected_rows:
                 logger.info(
@@ -1182,7 +1193,9 @@ async def run_screening(
             # Discard a partial profile before rerunning it so every matrix cell
             # has one complete, comparable result set.
             results = [
-                result for result in results if not (result.mode == mode and result.profile == profile.name)
+                result
+                for result in results
+                if not (result.mode == mode and result.profile == profile.name)
             ]
             results.extend(
                 await run_benchmark(
@@ -1265,7 +1278,9 @@ async def run_final_benchmarks(
                 )
             )
             if len(dynamic_cases) != 90:
-                raise RuntimeError(f"Could not generate 90 final cases for {mode}/{profile.name}.")
+                raise RuntimeError(
+                    f"Could not generate 90 final cases for {mode}/{profile.name}."
+                )
             test_cases = (*DEFAULT_TEST_CASES, *dynamic_cases)
             results.extend(
                 await run_benchmark(

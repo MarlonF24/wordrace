@@ -33,7 +33,7 @@ class CostPredictionBatch:
 
 @dataclass(frozen=True)
 class CategoricalCostPredictionBatch(CostPredictionBatch):
-    """ Cost prediction that classifies instances into discrete cost groups rather than predicting a continuous cost value.
+    """Cost prediction that classifies instances into discrete cost groups rather than predicting a continuous cost value.
         Thus we can include classification logits as an additional field.
 
     Attributes:

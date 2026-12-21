@@ -12,13 +12,11 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable
 from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
-import numpy as np
-import polars as pl
 import torch
 from pydantic import (
     BaseModel,
@@ -29,22 +27,22 @@ from pydantic import (
     PositiveInt,
 )
 from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from search_agent.db import ASYNC_ENGINE, ASYNC_SESSION_MAKER
+from search_agent.search.array_graph import ArrayGraph
 from search_agent.search.contracts import (
     CollideSearchResult,
     EdgeConstraints,
     RegularSearchResult,
 )
-from search_agent.search.deep_learn.evaluation.compact_search import bidirectional_route
-from search_agent.search.deep_learn.features.graph.lookup import TaggedNeighbours
-from search_agent.search.deep_learn.features.rules import allowed_tags
 from search_agent.search.deep_learn.serving.config import ServingManifest
 from search_agent.search.deep_learn.serving.predictor import LearnedCostPredictor
 from search_agent.search.learned_search import build_learned_search
 from search_agent.search.scoring import UniformCostScorer
-from search_agent.search.search import CollideShortestPathSearch, SearchEdge, get_links
+from search_agent.search.search import (
+    GeneralisedShortestPathSearch,
+    get_links,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +101,7 @@ class ProductionReport(BaseModel):
         method: Implementation selected for this execution.
         concurrency: Maximum admitted queries sharing this process.
         expansions: Maximum expanded words per query, summed across lanes.
-        timeout_seconds: Cooperative traversal limit, or None for compact BFS.
+        timeout_seconds: Cooperative traversal limit for the selected algorithm.
         batch_seconds: Time to execute the complete batch, excluding validation.
         queries: Timed outcomes including failed and timed-out operations.
         snapshot_mismatches: Sampled source/rule sets differing from the live database.
@@ -118,7 +116,7 @@ class ProductionReport(BaseModel):
     method: str
     concurrency: int
     expansions: int
-    timeout_seconds: float | None
+    timeout_seconds: float
     batch_seconds: float = 0
     queries: list[QueryMeasurement] = Field(default_factory=list)
     snapshot_mismatches: int = 0
@@ -139,8 +137,8 @@ class ProductionSettings(BaseSettings):
             Target preparation and synchronous work can increase elapsed_seconds.
             The search returns its best result when its own traversal timeout expires.
         method: Compare live DB links, saved links with DB embeddings, compact
-            regular BFS, or model-free Collide with saved links. Compact regular
-            BFS uses the expansion limit and has no wall-time cutoff.
+            regular BFS, or model-free Collide with saved links. All methods share
+            the expansion allowance and cooperative traversal timeout.
         concurrency: Maximum admitted operations sharing one process and CPU budget.
     """
 
@@ -154,64 +152,6 @@ class ProductionSettings(BaseSettings):
         "learned-database", "learned-snapshot", "compact", "collide-snapshot"
     ] = "learned-database"
     concurrency: PositiveInt = 1
-
-
-class SnapshotLinks:
-    """Read outgoing or incoming links from one rule-independent saved dictionary.
-
-    Arrays are mapped from disk. A request selects allowed joint field/POS/form
-    tags before repeated destination IDs are collapsed. No filtered graph is built.
-
-    Attributes:
-        words: Dictionary key at each exported vertex ID.
-        word_ids: Exported vertex ID indexed by dictionary key.
-        incoming: Grouped predecessor IDs and relation tags for each vertex.
-        outgoing: Grouped successor IDs and relation tags for each vertex.
-    """
-
-    def __init__(self, directory: Path) -> None:
-        """Load node identities and map the two adjacency directions without a model."""
-        nodes = pl.read_parquet(directory / "nodes.parquet").sort("node_id")
-        self.words = nodes["word"].to_list()
-        self.word_ids = dict(zip(self.words, range(len(self.words))))
-        self.incoming, self.outgoing = (
-            TaggedNeighbours(
-                *(
-                    np.load(
-                        directory / "tables" / "tagged" / f"{direction}_{name}.npy",
-                        mmap_mode="r",
-                    )
-                    for name in ("offsets", "neighbours", "tags")
-                )
-            )
-            for direction in ("in", "out")
-        )
-
-    def successors(self, word: str, rules: EdgeConstraints) -> tuple[SearchEdge, ...]:
-        """Return unique legal destinations in the same lexical order as get_links."""
-        vertex = self.word_ids.get(word)
-        if vertex is None:
-            return ()
-        section = slice(
-            self.outgoing.offsets[vertex], self.outgoing.offsets[vertex + 1]
-        )
-        selected = self.outgoing.neighbours[section][
-            allowed_tags(rules)[self.outgoing.tags[section]]
-        ]
-        return tuple(
-            SearchEdge(word) for word in sorted({self.words[int(v)] for v in selected})
-        )
-
-    async def __call__(
-        self,
-        source_words: Collection[str],
-        /,
-        *,
-        session: AsyncSession,
-        edge_constraints: EdgeConstraints,
-    ) -> dict[str, tuple[SearchEdge, ...]]:
-        """Supply the existing search engine's lookup interface without querying session."""
-        return {word: self.successors(word, edge_constraints) for word in source_words}
 
 
 type ProductionOperation = Callable[
@@ -262,7 +202,10 @@ async def measure_query(
 async def measure(settings: ProductionSettings) -> None:
     """Load one bundle, execute legal live queries and record process memory/latency."""
     started = time.perf_counter()
-    snapshot = SnapshotLinks(settings.manifest.parent)
+    snapshot = ArrayGraph.load(
+        settings.manifest.parent / "nodes.parquet",
+        settings.manifest.parent / "tables/tagged",
+    )
     cases = [
         ProductionCase.model_validate(case)
         for case in json.loads(settings.cases.read_text())
@@ -276,25 +219,26 @@ async def measure(settings: ProductionSettings) -> None:
                     "Compact bidirectional BFS supports regular queries only."
                 )
 
+            regular = GeneralisedShortestPathSearch.bidirectional_uniform_cost(
+                snapshot.outgoing,
+                snapshot.incoming,
+                outgoing_work=snapshot.outgoing.estimate_work,
+                incoming_work=snapshot.incoming.estimate_work,
+            )
+
             async def compact_operation(
                 case: ProductionCase,
             ) -> RegularSearchResult | None:
-                """Read both saved adjacency directions and reconstruct a minimum-move route."""
-                result = bidirectional_route(
-                    snapshot.word_ids[case.start],
-                    snapshot.word_ids[case.target],
+                """Use the shared engine, BFS scorer and both graph directions."""
+                result = await regular.search(
+                    case.start,
+                    case.target,
                     case.constraints,
-                    snapshot.incoming,
-                    snapshot.outgoing,
                     settings.expansions,
+                    timeout_seconds=settings.seconds,
                 )
-                return (
-                    RegularSearchResult(
-                        start_path=tuple(snapshot.words[v] for v in result.path)
-                    )
-                    if result.path
-                    else None
-                )
+
+                return result.regular_result() if result is not None else None
 
             operation: ProductionOperation = compact_operation
         case "collide-snapshot":
@@ -311,24 +255,26 @@ async def measure(settings: ProductionSettings) -> None:
                 )
 
             # Prepare the selected Collide engine without loading an unused regular model.
-            collide = CollideShortestPathSearch(
+            collide = GeneralisedShortestPathSearch.collide(
                 UniformCostScorer(),
                 max_cost=float("inf"),
                 alternate_lanes=policy.alternate_lanes,
-                link_lookup=snapshot,
+                link_lookup=snapshot.outgoing,
             )
 
             async def collide_operation(
                 case: ProductionCase,
             ) -> CollideSearchResult | None:
                 """Use the public Collide algorithm with saved outgoing links."""
-                return await collide.search_collide(
+                result = await collide.search(
                     case.start,
                     case.target,
                     case.constraints,
                     settings.expansions,
                     timeout_seconds=settings.seconds,
                 )
+
+                return result.collide_result() if result is not None else None
 
             operation = collide_operation
         case "learned-database" | "learned-snapshot":
@@ -340,26 +286,24 @@ async def measure(settings: ProductionSettings) -> None:
                 ServingManifest.model_validate_json(
                     settings.manifest.read_text()
                 ).search,
+                link_lookup=snapshot.outgoing
+                if settings.method == "learned-snapshot"
+                else get_links,
+                max_expansions=settings.expansions,
+                timeout_seconds=settings.seconds,
             )
-            if settings.method == "learned-snapshot":
-                algorithm.regular.link_lookup = snapshot
-                algorithm.collide.link_lookup = snapshot
 
             async def learned_operation(
                 case: ProductionCase,
             ) -> RegularSearchResult | CollideSearchResult | None:
                 """Call the public algorithm with its own mode and the fixed resource limits."""
                 search = (
-                    algorithm.regular.search_regular
-                    if case.mode == "regular"
-                    else algorithm.collide.search_collide
+                    algorithm.regular if case.mode == "regular" else algorithm.collide
                 )
                 return await search(
                     case.start,
                     case.target,
                     case.constraints,
-                    settings.expansions,
-                    timeout_seconds=settings.seconds,
                 )
 
             operation = learned_operation
@@ -369,17 +313,20 @@ async def measure(settings: ProductionSettings) -> None:
         method=settings.method,
         concurrency=settings.concurrency,
         expansions=settings.expansions,
-        timeout_seconds=None if settings.method == "compact" else settings.seconds,
+        timeout_seconds=settings.seconds,
     )
 
     # The tagged snapshot supplies a cheap independent check of selected live link sets.
     for case in cases:
         async with ASYNC_SESSION_MAKER() as session:
             live = await get_links({case.start, case.target}, session, case.constraints)
+            saved = await snapshot.outgoing(
+                {case.start, case.target},
+                session=session,
+                edge_constraints=case.constraints,
+            )
         for word in (case.start, case.target):
-            expected = {
-                edge.target for edge in snapshot.successors(word, case.constraints)
-            }
+            expected = {edge.target for edge in saved[word]}
             actual = {edge.target for edge in live.get(word, ())}
             report.snapshot_mismatches += int(expected != actual)
 
