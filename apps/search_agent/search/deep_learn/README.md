@@ -11,6 +11,41 @@ number of moves. Supporting weighted edges later requires changing label
 generation and validating cost groups and graph features. Cost-based names do
 not imply that weighted generation is already implemented.
 
+## Reading experiment results
+
+Each experiment directory under `runs/` contains its own results. For the completed
+target-neighbourhood experiment, start with
+[`runs/targeted-round/REPORT.md`](runs/targeted-round/REPORT.md). Generated run files
+are kept outside source control. That report links the plots, numerical summaries,
+per-query records and production ARM measurements.
+
+Search reports distinguish finding a legal route from finding a shortest route:
+
+| Field | Meaning |
+| --- | --- |
+| `success` | A legal route was returned within the configured search limits. |
+| `exact` | Minimum possible move count from an independent graph calculation. A negative value represents an unreachable pair. |
+| `length` | Number of moves in the returned route. Collide adds the moves in both outgoing paths. |
+| `extra_moves` | `length - exact` for successful reachable queries. Zero means the route is shortest. |
+| `seconds` | Time to complete the query, including any search after the first solution. |
+| `first_solution_seconds` | Time until the first legal solution, when one was found. |
+| `expansions` | Number of words whose outgoing links were read, shared across both lanes. |
+| `scored_words` | Number of candidate words passed to the heuristic, including repeated scoring. |
+| `feature_seconds`, `inference_seconds` | Time constructing model inputs and evaluating the model, respectively. These exclude database costs in offline evaluation. |
+
+`evaluation.search.write_route_report` first summarizes reachable queries within
+each rule case, then averages those summaries with equal weight per case. In
+`summary.csv`, `p95_ms` therefore means the **mean of the individual rule cases'
+95th-percentile times**. It is not the 95th percentile of all requests pooled
+together. Failed searches remain in timing statistics. `extra_moves` averages
+successful routes, so read it alongside success rate.
+
+Offline route timing excludes graph construction, asset loading, HTTP and database
+access. It cannot establish production throughput. `evaluation.production` measures
+asset loading, live-database searches, saved-link searches and compact regular BFS
+in separate resource-limited executions. Its JSON reports retain execution time,
+time including admission waits, batch duration, query errors and peak memory.
+
 ## Concepts and inputs
 
 A **vertex** represents a dictionary word. A directed **edge** represents a move

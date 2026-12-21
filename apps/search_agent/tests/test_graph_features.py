@@ -362,14 +362,20 @@ def test_target_evidence_and_compact_search_respect_joint_rule_labels(
     from search_agent.search.deep_learn.evaluation.compact_search import (
         bidirectional_route,
     )
+    from search_agent.search.deep_learn.evaluation.production import SnapshotLinks
     from search_agent.search.deep_learn.features.graph.lookup import TaggedNeighbours
     from search_agent.search.deep_learn.features.graph.neighbourhood import (
         TargetNeighbourhood,
     )
 
     graph_dir = fixture_graph(tmp_path / "graph")
-    tables = tmp_path / "tables"
+    bundle = tmp_path / "bundle"
+    tables = bundle / "tables" / "tagged"
     prepare_tagged_edges(graph_dir / "wiktionary_edges.parquet", tables, 12)
+    pl.read_parquet(graph_dir / "wiktionary_nodes.parquet").write_parquet(
+        bundle / "nodes.parquet"
+    )
+    snapshot = SnapshotLinks(bundle)
     incoming, outgoing = [
         TaggedNeighbours(
             *[
@@ -395,6 +401,15 @@ def test_target_evidence_and_compact_search_respect_joint_rule_labels(
             lemmatized=form, available_lexical_fields=fields, available_pos=positions
         )
         graph = load_network(rules, graph_dir)
+        # The ARM reader must match the graph oracle for every selected label combination.
+        for source in (0, 3, 8):
+            expected = {
+                f"word{vertex}" for vertex in graph.neighbors(source, mode="out")
+            }
+            assert {
+                edge.target for edge in snapshot.successors(f"word{source}", rules)
+            } == expected
+        assert snapshot.successors("absent", rules) == ()
         exact = np.asarray(graph.distances())
         pairs = np.array(
             [(source, target) for source in (0, 3, 8) for target in (1, 4, 9)]
@@ -420,5 +435,5 @@ def test_search_plot_reports_no_reachable_queries(tmp_path: Path) -> None:
     from search_agent.search.deep_learn.evaluation.search import plot_searches
 
     output = tmp_path / "empty-search.png"
-    plot_searches(pl.DataFrame(schema={"scope":pl.String, "mode":pl.String}), output)
+    plot_searches(pl.DataFrame(schema={"scope": pl.String, "mode": pl.String}), output)
     assert output.is_file()
