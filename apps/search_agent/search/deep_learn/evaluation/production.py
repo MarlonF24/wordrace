@@ -1,7 +1,7 @@
 """Measure one serving bundle on the production CPU with read-only live database queries.
 
 Run this entry point in a separate resource-limited container. It loads the normal
-serving predictor and search policies, validates returned links, samples graph
+serving predictor and search_collide policies, validates returned links, samples graph
 snapshot parity and records actual request latency. It does not publish a model or
 modify the running application.
 """
@@ -18,7 +18,7 @@ from typing import Literal
 
 import numpy as np
 import torch
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeFloat, NonNegativeInt
 from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
 
 from search_agent.db import ASYNC_ENGINE, ASYNC_SESSION_MAKER
@@ -27,9 +27,10 @@ from search_agent.search.contracts import (
     EdgeConstraints,
     RegularSearchResult,
 )
-from search_agent.search.deep_learn.features.lookup import allowed_tags
-from search_agent.search.deep_learn.serving.predictor import SavedWordPredictor
-from search_agent.search.learned_search import LearnedSearch
+from search_agent.search.deep_learn.features.rules import allowed_tags
+from search_agent.search.deep_learn.serving.config import ServingManifest
+from search_agent.search.deep_learn.serving.predictor import LearnedCostPredictor
+from search_agent.search.learned_search import build_learned_search
 from search_agent.search.search import get_links
 
 logger = logging.getLogger(__name__)
@@ -41,9 +42,9 @@ class ProductionCase(BaseModel):
     Attributes:
         start: Source dictionary word.
         target: Fixed destination or second Collide root.
-        mode: Directed destination search or common-descendant search.
+        mode: Directed destination search_collide or common-descendant search_collide.
         constraints: Dictionary fields, contextual POS and word-form selection.
-        exact: Offline exact distance, with -1 for unreachable pairs.
+        exact: Offline exact cost, with -1 for unreachable pairs.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -91,23 +92,27 @@ class ProductionSettings(BaseSettings):
         cases: JSON array of ProductionCase objects, selected before this check.
         output: JSON report path, including any query failure or snapshot mismatch.
         expansions: Maximum expanded words per query across both lanes.
-        seconds: Maximum asynchronous duration per query. Synchronous model work
-            can overrun this deadline and remains visible in elapsed_seconds.
+        seconds: Cooperative traversal timeout passed to the public search method.
+            Target preparation and synchronous work can increase elapsed_seconds.
+            The search returns its best result when its own traversal timeout expires.
     """
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
     manifest: Path
     cases: Path
     output: Path
-    expansions: int = 256
-    seconds: float = 3
+    expansions: NonNegativeInt = 256
+    seconds: NonNegativeFloat = 3
 
 
 async def measure(settings: ProductionSettings) -> None:
     """Load one bundle, execute legal live queries and record process memory/latency."""
     started = time.perf_counter()
-    predictor = SavedWordPredictor.load(settings.manifest, torch.device("cpu"))
-    algorithm = LearnedSearch(predictor, predictor.policies)
+    predictor = LearnedCostPredictor.load(settings.manifest, torch.device("cpu"))
+    algorithm = build_learned_search(
+        predictor,
+        ServingManifest.model_validate_json(settings.manifest.read_text()).search,
+    )
     report = ProductionReport(load_seconds=time.perf_counter() - started)
     cases = [
         ProductionCase.model_validate(case)
@@ -120,13 +125,13 @@ async def measure(settings: ProductionSettings) -> None:
         np.load(tables / f"out_{name}.npy", mmap_mode="r")
         for name in ("offsets", "neighbours", "tags")
     )
-    words = [""] * len(predictor.word_ids)
-    for word, vertex in predictor.word_ids.items():
+    words = [""] * len(predictor.feature_lookup.word_ids)
+    for word, vertex in predictor.feature_lookup.word_ids.items():
         words[vertex] = word
     for case in cases:
         async with ASYNC_SESSION_MAKER() as session:
             live = await get_links({case.start}, session, case.constraints)
-        vertex = predictor.word_ids.get(case.start)
+        vertex = predictor.feature_lookup.word_ids.get(case.start)
         expected = set()
         if vertex is not None:
             section = slice(offsets[vertex], offsets[vertex + 1])
@@ -141,15 +146,18 @@ async def measure(settings: ProductionSettings) -> None:
         started = time.perf_counter()
         result, error = None, None
         try:
-            async with asyncio.timeout(settings.seconds):
-                operation = (
-                    algorithm.search_regular
-                    if case.mode == "regular"
-                    else algorithm.search_collide
-                )
-                result = await operation(
-                    case.start, case.target, case.constraints, settings.expansions
-                )
+            operation = (
+                algorithm.regular.search_regular
+                if case.mode == "regular"
+                else algorithm.collide.search_collide
+            )
+            result = await operation(
+                case.start,
+                case.target,
+                case.constraints,
+                settings.expansions,
+                timeout_seconds=settings.seconds,
+            )
         except Exception as exception:
             error = type(exception).__name__
             logger.exception(

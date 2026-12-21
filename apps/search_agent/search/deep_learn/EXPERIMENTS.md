@@ -39,7 +39,7 @@ training through `training.trees`. Their Pydantic settings define the accepted i
 2. A target pool of 512 new dictionary words excludes the preceding round's
    targets. Sampling includes multiword entries and words without language vectors.
    Reverse breadth-first searches supply exact distance and reachability labels.
-   Random, distance-balanced and legal-next-word examples remain distinguishable.
+   Random, cost-balanced and legal-next-word examples remain distinguishable.
    For selected targets, actual teacher-search candidates replace some random rows.
 3. Whole target IDs enter separate training, validation and final-test partitions.
    Candidate fits share these partitions. Matched-volume ablations isolate the
@@ -64,7 +64,7 @@ and settings of each round.
 
 ## Search evaluation
 
-`evaluation.search` uses the production `GeneralizedShortestPathSearch` with
+`evaluation.search` uses the production `RegularSearch` and `CollideSearch` with
 memory-backed legal links. All compared scorers receive the same expansion budget
 and soft wall-time limit. An unlearned uniform-cost scorer provides a control.
 The path-cost ceiling is above the expansion budget so routes longer than seven
@@ -78,7 +78,7 @@ answer is the minimum combined distance from the two roots to any common outgoin
 descendant. This assesses the actual two-lane engine.
 
 Reports separate known rules and unseen rules, using targets held out from fitting. Query files retain
-the source sampling group. A deliberately distance-balanced population is useful
+the source sampling group. A deliberately cost-balanced population is useful
 for stress testing and does not estimate the natural frequency of gameplay routes.
 A bounded search failure means no route was found within the budget. It does not
 establish that no legal route exists.
@@ -111,6 +111,4 @@ intentionally rejected. Local cleanup does not alter source archives or results.
 
 Earlier experiments using graph measurements specific to named configurations
 establish results within those graphs. Changing to unrestricted background inputs
-requires retraining. Existing version-1 weight metadata remains supported for
-analysis through `models.legacy`, without retaining the old experiment launchers
-or a second production serving path.
+requires retraining. Archived weights and datasets remain readable through their frozen experiment source.

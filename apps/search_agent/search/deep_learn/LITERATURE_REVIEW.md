@@ -166,7 +166,7 @@ rule filtering or its bounded search budget.
 [IQE paper and experiments](https://www.tongzhouwang.info/interval_quasimetric_embedding/),
 [official implementation](https://github.com/quasimetric-learning/torch-quasimetric).
 
-`models.quasimetric.IQEDistanceModel` uses one shared deterministic encoder
+`models.quasimetric.IQECostModel` uses one shared deterministic encoder
 f(word_features, rules) for both endpoints. For each fixed rule set, the same word
 has the same representation in every pair. Per-word language and graph inputs may
 be included. Pair-dependent similarity scores, same-component flags and pair bounds

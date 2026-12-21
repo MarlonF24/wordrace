@@ -13,12 +13,12 @@ from search_agent.search.deep_learn.artifacts import sha256_file
 from search_agent.search.deep_learn.data.loaders import CostDataModule
 from search_agent.search.deep_learn.data.route_examples import sample_goal_rows
 from search_agent.search.deep_learn.data.sampled_pairs import MapCostDataset
-from search_agent.search.deep_learn.features.graph import (
+from search_agent.search.deep_learn.features.graph.index import (
     LANDMARK_PAIR_WIDTH,
     LOCAL_PAIR_WIDTH,
     GraphFeatureIndex,
 )
-from search_agent.search.deep_learn.features.language import COST_FEATURE_COUNT
+from search_agent.search.deep_learn.features.schema import COST_FEATURE_COUNT
 from search_agent.search.deep_learn.models.bundles import (
     build_model,
     export_model,
@@ -27,7 +27,7 @@ from search_agent.search.deep_learn.models.bundles import (
 from search_agent.search.deep_learn.models.config import MODEL_SETTINGS
 from search_agent.search.deep_learn.training.config import DataSettings
 from search_agent.search.deep_learn.training.objectives import (
-    DistanceObjective,
+    CostObjective,
     ObjectiveSettings,
     legal_move_ranking_loss,
 )
@@ -129,7 +129,7 @@ def test_endpoint_attention_categories_export_and_train_as_a_distribution(
         MODEL_SETTINGS.validate_python(
             {
                 "architecture": "endpoint_attention",
-                "distance_categories": 17,
+                "cost_categories": 17,
                 "features": {"graph_feature_count": 78},
                 "endpoint": {"include_graph": True, "shared_weights": False},
             }
@@ -137,13 +137,17 @@ def test_endpoint_attention_categories_export_and_train_as_a_distribution(
     ).eval()
     features = torch.randn(4, COST_FEATURE_COUNT + 78)
     prediction = model(features)
-    assert prediction.distance_logits is not None
+    from search_agent.search.deep_learn.models.outputs import (
+        CategoricalCostPredictionBatch,
+    )
+
+    assert isinstance(prediction, CategoricalCostPredictionBatch)
     torch.testing.assert_close(
         prediction.cost,
-        (prediction.distance_logits.softmax(-1) * torch.arange(17)).sum(-1),
+        (prediction.cost_logits.softmax(-1) * torch.arange(17)).sum(-1),
     )
-    objective = DistanceObjective(
-        ObjectiveSettings(distance_classification_weight=1), torch.ones(17)
+    objective = CostObjective(
+        ObjectiveSettings(cost_classification_weight=1), torch.ones(17)
     )
     loss = objective(prediction, torch.tensor([2.0, 4.0, 25.0, -1.0]))
     assert torch.isfinite(loss)

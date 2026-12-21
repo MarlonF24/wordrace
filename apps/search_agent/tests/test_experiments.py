@@ -10,7 +10,7 @@ import torch
 from search_agent.search.deep_learn.artifacts import sha256_file
 from search_agent.search.deep_learn.data.loaders import CostDataModule
 from search_agent.search.deep_learn.data.sampled_pairs import MapCostDataset
-from search_agent.search.deep_learn.features.language import (
+from search_agent.search.deep_learn.features.schema import (
     COST_FEATURE_COUNT,
     COST_FEATURE_SLICES,
     FeatureGroup,
@@ -21,15 +21,15 @@ from search_agent.search.deep_learn.models.bundles import (
     load_model,
 )
 from search_agent.search.deep_learn.models.config import MODEL_SETTINGS
-from search_agent.search.deep_learn.models.outputs import CostPrediction
+from search_agent.search.deep_learn.models.outputs import CostPredictionBatch
 from search_agent.search.deep_learn.training.config import (
     DataSettings,
 )
 from search_agent.search.deep_learn.training.objectives import (
-    DistanceMacroMAE,
-    DistanceObjective,
+    CostGroupMAE,
+    CostObjective,
     ObjectiveSettings,
-    distance_weights,
+    cost_group_weights,
 )
 
 
@@ -71,45 +71,32 @@ def test_model_export_preserves_predictions_and_isolates_examples(
     torch.testing.assert_close(expected.reachable_logit, actual.reachable_logit)
 
 
-@pytest.mark.parametrize("drop_language", [False, True])
-def test_removed_language_features_cannot_affect_predictions(
-    drop_language: bool,
-) -> None:
-    """Feature removal excludes the selected columns from the actual network inputs."""
+def test_removed_language_features_cannot_affect_predictions() -> None:
+    """Disabling language excludes all embedding columns from the network inputs."""
     model = build_model(
         MODEL_SETTINGS.validate_python(
-            {
-                "architecture": "dense_mlp",
-                "features": {
-                    "language": ("none" if drop_language else "without_product")
-                },
-            }
+            {"architecture": "dense_mlp", "features": {"language": False}}
         )
     ).eval()
     features = torch.randn(3, COST_FEATURE_COUNT)
     changed = features.clone()
-    columns = (
-        slice(0, COST_FEATURE_SLICES[FeatureGroup.LEMMATIZED].start)
-        if drop_language
-        else COST_FEATURE_SLICES[FeatureGroup.PRODUCT_VECTOR]
-    )
-    changed[:, columns] = 100
+    changed[:, : COST_FEATURE_SLICES[FeatureGroup.LEMMATIZED].start] = 100
     with torch.inference_mode():
         torch.testing.assert_close(model(features).cost, model(changed).cost)
 
 
-def test_distance_weights_and_macro_metric_exclude_unreachable_labels() -> None:
-    """Rare distances receive bounded weights; macro MAE weights bins equally."""
+def test_cost_group_weights_and_macro_metric_exclude_unreachable_labels() -> None:
+    """Rare costs receive bounded weights; macro MAE weights bins equally."""
     labels = torch.tensor([2.0, 4.0, 4.0, 4.0, 4.0, -1.0])
-    settings = ObjectiveSettings(balance_distances=True)
-    weights = distance_weights(labels, settings)
+    settings = ObjectiveSettings(balance_costs=True)
+    weights = cost_group_weights(labels, settings)
     assert weights[2] == 2 and weights[4] == 1
-    assert weights.max() <= settings.max_distance_weight
-    macro = DistanceMacroMAE()
+    assert weights.max() <= settings.max_cost_weight
+    macro = CostGroupMAE()
     macro.update(torch.tensor([4.0, 5.0, 5.0, 5.0, 5.0, 100.0]), labels)
     assert macro.compute() == 1.5
-    objective = DistanceObjective(settings, weights)
-    prediction = CostPrediction(
+    objective = CostObjective(settings, weights)
+    prediction = CostPredictionBatch(
         torch.ones(3, requires_grad=True), torch.zeros(3, requires_grad=True)
     )
     loss = objective(prediction, torch.full((3,), -1.0))
@@ -153,7 +140,9 @@ def test_iqe_graph_encoder_keeps_word_representations_independent_of_the_other_w
     None
 ):
     """Rule-conditioned graph encoding preserves the IQE contract across ordered pairs."""
-    from search_agent.search.deep_learn.features.lookup import GraphFeatureSettings
+    from search_agent.search.deep_learn.features.graph.lookup import (
+        GraphFeatureSettings,
+    )
     from search_agent.search.deep_learn.models.config import FeatureInputs, IQESettings
 
     # Construct consistent per-word inputs while varying values shared by each pair.
@@ -162,9 +151,9 @@ def test_iqe_graph_encoder_keeps_word_representations_independent_of_the_other_w
     model = build_model(
         IQESettings(
             features=FeatureInputs(
-                language="none", graph_feature_count=graph.column_count
+                language=False, graph_feature_count=graph.column_count
             ),
-            graph=graph,
+            graph_feature_setting=graph,
             width=16,
             latent_width=16,
             dimensions_per_component=8,

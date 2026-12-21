@@ -21,7 +21,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from search_agent.search.deep_learn.data.route_examples import SourceCohort
 from search_agent.search.deep_learn.data.sampling import SamplingStrategy
-from search_agent.search.deep_learn.features.language import COST_FEATURE_COUNT
+from search_agent.search.deep_learn.features.schema import COST_FEATURE_COUNT
 from search_agent.search.deep_learn.models.config import DenseMLPSettings, ModelSettings
 from search_agent.search.deep_learn.training.objectives import ObjectiveSettings
 
@@ -39,7 +39,7 @@ class DataSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=False):
 
     Attributes:
         path: Tensor dataset created by `MapCostDataset.save`. It contains the base
-            language features and distance labels, without appended graph features.
+            language features and cost labels, without appended graph features.
         graph_revision: Name of the graph release used to produce the labels.
             "unrecorded" means that this origin is unknown. It is not inferred.
         embeddings_revision: Identifier for the encoder and settings that produced
@@ -137,7 +137,7 @@ class GenerationSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=F
 
     Attributes:
         examples: Total number of word pairs to retain, including unreachable pairs.
-        source_batch_size: Number of source words in one distance matrix.
+        source_batch_size: Number of source words in one cost matrix.
         target_batch_size: Number of target words compared with every source in that
             matrix. Four sources and 4096 targets produce 16,384 labeled pairs.
         batches_in_embedding_cache: Multiplier used to size the in-memory pool of
@@ -218,7 +218,7 @@ class ExperimentSettings(BaseSettings):
         generation: Sampling recipe used only in "generate" mode.
         training: Optimizer recipe, random seed, device, and precision settings.
         model: Architecture and input-selection settings. See `models.config.ModelSettings`.
-        objective: Rules for combining distance and reachability errors. See
+        objective: Rules for combining cost and reachability errors. See
             `objectives.ObjectiveSettings`.
         test_after_fit: Evaluate the best checkpoint on test rows after training.
             False returns validation results only. Screening plans require False.
@@ -248,8 +248,17 @@ class ExperimentSettings(BaseSettings):
     checkpoint: Path | None = None
 
     @model_validator(mode="after")
-    def require_evaluation_checkpoint(self) -> Self:
-        """Reject evaluation without a saved Lightning checkpoint."""
+    def require_consistent_operation(self) -> Self:
+        """Require evaluation checkpoints and matching model/loss output choices."""
+        # Evaluation needs complete training state rather than a prediction-only bundle.
         if self.mode in {"validate", "evaluate"} and self.checkpoint is None:
             raise ValueError("Validation/evaluation requires --checkpoint.")
+
+        # Cost-group supervision requires the model to produce the corresponding group scores.
+        if bool(self.model.cost_categories) != bool(
+            self.objective.cost_classification_weight
+        ):
+            raise ValueError(
+                "Cost categories and their classification objective must be enabled together."
+            )
         return self

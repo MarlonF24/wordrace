@@ -1,4 +1,4 @@
-"""Accumulate distance errors and reachability decisions over complete partitions."""
+"""Accumulate cost errors and reachability decisions over complete partitions."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ from torchmetrics import MeanMetric, MetricCollection, SumMetric
 from torchmetrics.classification import BinaryPrecision, BinaryRecall, BinarySpecificity
 from torchmetrics.regression import MeanAbsoluteError, MeanSquaredError, R2Score
 
-from search_agent.search.deep_learn.models.outputs import CostPrediction
-from search_agent.search.deep_learn.training.objectives import DistanceMacroMAE
+from search_agent.search.deep_learn.models.outputs import CostPredictionBatch
+from search_agent.search.deep_learn.training.objectives import CostGroupMAE
 
 VALIDATION_COST_MAE = "val/reachable_cost_mae"
 
@@ -17,7 +17,7 @@ VALIDATION_COST_MAE = "val/reachable_cost_mae"
 class CostMetrics(nn.Module):
     """Accumulate whole-partition prediction errors and reachability decisions.
 
-    Distance metrics use only labels >= 0. Classification includes all rows and
+    Cost metrics use only labels >= 0. Classification includes all rows and
     predicts reachable when the logit is >= 0, equivalent to probability >= 0.5.
     Metrics are computed after all batches so short batches receive the correct
     weight. Undefined regression values are NaN. `metrics_json` writes them as null.
@@ -25,9 +25,9 @@ class CostMetrics(nn.Module):
     Attributes:
         regression: Running absolute-error and squared-error statistics.
         r2: State for R², which compares squared error with a constant-mean predictor.
-        macro_mae: Equal-weight average of error across observed distance groups.
-            See `objectives.DistanceMacroMAE`.
-        bias: Running mean of predicted distance minus true distance.
+        macro_mae: Equal-weight average of error across observed cost groups.
+            See `objectives.CostGroupMAE`.
+        bias: Running mean of predicted cost minus true cost.
         reachable_count: Number of reachable examples accumulated so far.
         classification: Counts used for precision, recall, and specificity.
             Precision asks how many predicted reachable pairs are reachable. Recall
@@ -45,7 +45,7 @@ class CostMetrics(nn.Module):
             }
         )
         self.r2 = R2Score()
-        self.macro_mae = DistanceMacroMAE()
+        self.macro_mae = CostGroupMAE()
         self.bias = MeanMetric()
         self.reachable_count = SumMetric()
         self.classification = MetricCollection(
@@ -56,15 +56,15 @@ class CostMetrics(nn.Module):
             }
         )
 
-    def update(self, prediction: CostPrediction, labels: Tensor) -> None:
+    def update(self, prediction: CostPredictionBatch, labels: Tensor) -> None:
         """Add one batch to the metric totals without retaining prediction gradients.
 
         Args:
-            prediction: Distance estimates and reachability logits, one value per row.
-            labels: Exact move counts, with -1 marking unreachable pairs. The row order
+            prediction: Cost estimates and reachability logits, one value per row.
+            labels: Exact route costs, with -1 marking unreachable pairs. The row order
                 must match `prediction`.
         """
-        # Classification sees every example. The distance metric excludes unreachable
+        # Classification sees every example. The cost metric excludes unreachable
         # labels.
         reachable = labels >= 0
         self.macro_mae.update(prediction.cost, labels)
@@ -84,7 +84,7 @@ class CostMetrics(nn.Module):
     def compute(self) -> dict[str, Tensor]:
         """Return named metrics over all accumulated rows.
 
-        Regression reports MAE, R², and population standard deviation of distance
+        Regression reports MAE, R², and population standard deviation of cost
         residuals. With no reachable rows these are NaN. R² is also NaN with only one.
         Undefined classification precision/recall use the metrics' zero convention.
         Calling this method does not clear totals. Call `reset` before a new partition.
@@ -107,7 +107,7 @@ class CostMetrics(nn.Module):
                 reachable_cost_mae=undefined, reachable_cost_residual_std=undefined
             )
         result["reachable_cost_r2"] = self.r2.compute() if count >= 2 else undefined
-        result["distance_macro_mae"] = self.macro_mae.compute()
+        result["cost_group_mae"] = self.macro_mae.compute()
         result["reachable_rows"] = count
         return result
 

@@ -19,24 +19,22 @@ from pydantic import (
     model_validator,
 )
 
-from search_agent.search.deep_learn.features.graph import landmarks_from_width
-from search_agent.search.deep_learn.features.lookup import GraphFeatureSettings
+from search_agent.search.deep_learn.features.graph.index import landmarks_from_width
+from search_agent.search.deep_learn.features.graph.lookup import GraphFeatureSettings
 
 
 class FeatureInputs(BaseModel):
     """Select groups from the common numerical input row.
 
     Attributes:
-        language: All language values, all except the elementwise product vector,
-            or none. Every choice retains game-rule flags. The three scalar
-            similarity scores remain when only the product vector is removed.
+        language: Include endpoint language vectors, their difference and scalar similarities.
         graph_feature_count: Number of graph columns appended after the base row.
             Zero requires no graph inputs. Their ordered names and reference-word
             identities are recorded and validated by the model's serving bundle.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-    language: Literal["all", "without_product", "none"] = "all"
+    language: bool = True
     graph_feature_count: Annotated[int, Field(ge=0)] = 0
 
 
@@ -73,43 +71,38 @@ class AttentionLayers(BaseModel):
     dropout: Annotated[float, Field(ge=0, lt=1)] = 0.1
 
 
-class NeuralSettings(BaseModel):
-    """Common feature selection and output meaning for neural distance models.
+class NeuralSettings(BaseModel, frozen=True):
+    """Common feature selection and output meaning for neural cost models.
 
     Attributes:
         features: Information selected from complete base-plus-graph input rows.
-        distance_categories: None predicts distance directly. An integer adds one
-            score per distance group. With 17 groups, indices 0 through 15 mean
-            those exact move counts and index 16 includes every longer distance.
+        cost_categories: None predicts cost directly. An integer adds one
+            score per cost group. With 17 groups, indices 0 through 15 mean
+            those integer cost values and index 16 includes every larger cost.
             Averaging group indices by predicted probabilities gives the estimate,
-            so 17 groups cannot estimate a distance above 16 moves. Reachability
+            so 17 groups cannot estimate a cost above 16 cost units. Reachability
             is always a separate output. DenseMLPSettings requires direct regression.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     features: FeatureInputs = Field(default_factory=FeatureInputs)
-    distance_categories: Annotated[int, Field(ge=2)] | None = None
+    cost_categories: Annotated[int, Field(ge=2)] | None = None
 
 
-class DenseMLPSettings(NeuralSettings):
+class DenseMLPSettings(NeuralSettings, frozen=True):
     """Choose the dense MLP whose layer widths halve from its selected input size.
 
     Attributes:
         architecture: Select the original dense network implementation.
-        distance_categories: This family predicts a scalar distance directly.
+        cost_categories: This family predicts a scalar cost directly.
     """
 
     architecture: Literal["dense_mlp"] = "dense_mlp"
 
-    @model_validator(mode="after")
-    def require_direct_distance(self) -> Self:
-        """Keep the dense network's scalar distance head consistent with its implementation."""
-        if self.distance_categories is not None:
-            raise ValueError("The dense MLP predicts distance directly.")
-        return self
+    cost_categories: None = None
 
 
-class ResidualMLPSettings(NeuralSettings):
+class ResidualMLPSettings(NeuralSettings, frozen=True):
     """Choose a projection followed by additive corrections to its hidden vector.
 
     Attributes:
@@ -126,7 +119,7 @@ class ResidualMLPSettings(NeuralSettings):
     dropout: Annotated[float, Field(ge=0, lt=1)] = 0.1
 
 
-class EndpointSettings(NeuralSettings):
+class EndpointSettings(NeuralSettings, frozen=True):
     """Common inputs and hidden sizes for models that represent words separately.
 
     Attributes:
@@ -145,7 +138,7 @@ class EndpointSettings(NeuralSettings):
     @model_validator(mode="after")
     def require_endpoint_inputs(self) -> Self:
         """Require language vectors and a recognized graph layout when assigned to words."""
-        if self.features.language == "none" and not (
+        if not self.features.language and not (
             self.endpoint.include_graph and self.graph_feature_setting
         ):
             raise ValueError(
@@ -164,7 +157,7 @@ class EndpointSettings(NeuralSettings):
         return self
 
 
-class EndpointMLPSettings(EndpointSettings):
+class EndpointMLPSettings(EndpointSettings, frozen=True):
     """Join projected source, target and context vectors without attention.
 
     Attributes:
@@ -174,7 +167,7 @@ class EndpointMLPSettings(EndpointSettings):
     architecture: Literal["endpoint_mlp"] = "endpoint_mlp"
 
 
-class EndpointAttentionSettings(EndpointSettings):
+class EndpointAttentionSettings(EndpointSettings, frozen=True):
     """Exchange information between source, target and context before joining them.
 
     Attributes:
@@ -195,50 +188,52 @@ class EndpointAttentionSettings(EndpointSettings):
         return self
 
 
-class IQESettings(NeuralSettings):
-    """Estimate directed distances with a rule-conditioned shared word encoder.
+class IQESettings(NeuralSettings, frozen=True):
+    """Estimate directed costs with a rule-conditioned shared word encoder.
 
-    An interval quasimetric embedding (IQE) represents asymmetric distances while
+    An interval quasimetric embedding (IQE) represents asymmetric costs while
     obeying the triangle inequality. These constraints apply separately for each
-    fixed set of rules. They do not guarantee accurate or admissible graph distances.
+    fixed set of rules. They do not guarantee accurate or admissible graph costs.
 
     Attributes:
-        architecture: Select the official torchqmet IQE distance component.
-        graph: Layout of independent per-word graph inputs, or None without graph inputs.
-            Pair-dependent graph values are excluded from the distance encoder.
+        architecture: Select the official torchqmet IQE cost component.
+        graph_feature_setting: Layout of independent per-word graph inputs, or None without graph inputs.
+            Pair-dependent graph values are excluded from the cost encoder.
         width: Number of values in the shared encoder's hidden layer.
         latent_width: Number of encoded values describing a word under fixed rules.
         dimensions_per_component: Number of latent coordinates combined into one IQE
             component. Must divide latent_width. See torchqmet.IQE.
-        reduction: Combine component distances by their sum or the library's learned
+        reduction: Combine component costs by their sum or the library's learned
             convex combination of their maximum and mean.
     """
 
     architecture: Literal["iqe"] = "iqe"
-    graph: GraphFeatureSettings | None = None
+    graph_feature_setting: GraphFeatureSettings | None = None
     width: PositiveInt = 128
     latent_width: PositiveInt = 128
     dimensions_per_component: PositiveInt = 16
     reduction: Literal["sum", "maxmean"] = "maxmean"
 
     @model_validator(mode="after")
-    def require_distance_inputs(self) -> Self:
-        """Check endpoint layout and scalar-distance requirements before constructing layers."""
-        # The IQE head outputs one continuous distance, with no categorical projection.
-        if self.distance_categories is not None:
-            raise ValueError("IQE predicts continuous distances directly.")
+    def require_cost_inputs(self) -> Self:
+        """Check endpoint layout and scalar-cost requirements before constructing layers."""
+        # The IQE head outputs one continuous cost, with no categorical projection.
+        if self.cost_categories is not None:
+            raise ValueError("IQE predicts continuous costs directly.")
         if self.latent_width % self.dimensions_per_component:
             raise ValueError(
                 "IQE latent_width must be divisible by dimensions_per_component."
             )
 
         # Require enough per-word information and one authoritative graph layout.
-        expected = self.graph.column_count if self.graph else 0
+        expected = (
+            self.graph_feature_setting.column_count if self.graph_feature_setting else 0
+        )
         if self.features.graph_feature_count != expected:
             raise ValueError(
                 "IQE graph settings must match the declared graph feature count."
             )
-        if not self.graph and self.features.language == "none":
+        if not self.graph_feature_setting and not self.features.language:
             raise ValueError(
                 "IQE needs language vectors or graph inputs to distinguish words."
             )

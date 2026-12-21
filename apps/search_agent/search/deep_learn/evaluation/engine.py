@@ -10,14 +10,19 @@ import numpy as np
 import torch
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from search_agent.db import SelectableLexicalKey, WinkPosTag
-from search_agent.search.contracts import EdgeConstraints, SearchPolicy
-from search_agent.search.deep_learn.features.encoding import PairInputEncoder
-from search_agent.search.deep_learn.features.lookup import (
-    GraphFeatureLookup,
+from search_agent.search.contracts import (
+    CollideSearchPolicy,
+    CollideSearchResult,
+    EdgeConstraints,
+    SearchPolicy,
 )
-from search_agent.search.deep_learn.models.outputs import InferenceModel
-from search_agent.search.deep_learn.serving.predictor import PREDICTION_BATCH_SIZE
+from search_agent.search.deep_learn.features.assembly import PairFeatureAssembler
+from search_agent.search.deep_learn.features.graph.lookup import (
+    GraphFeatures,
+)
+from search_agent.search.deep_learn.features.rules import encode_rule_flags
+from search_agent.search.deep_learn.models.common import CostModel
+from search_agent.search.deep_learn.models.outputs import INFERENCE_BATCH_SIZE
 from search_agent.search.scoring import (
     Heuristic,
     NodeScores,
@@ -26,8 +31,8 @@ from search_agent.search.scoring import (
     make_policy_scorer,
 )
 from search_agent.search.search import (
-    GeneralizedShortestPathSearch,
-    NodePair,
+    CollideShortestPathSearch,
+    RegularShortestPathSearch,
     SearchEdge,
 )
 
@@ -40,43 +45,32 @@ class VertexHeuristic:
 
     def __init__(
         self,
-        model: InferenceModel,
-        features: GraphFeatureLookup | None,
+        model: CostModel,
+        graph_features: GraphFeatures,
         embeddings: np.ndarray,
         rules: EdgeConstraints,
         unreachable_penalty: float = 0,
         unavailable_language: bool = False,
     ) -> None:
         """Bind prepared model/tables without reopening artifacts for each query."""
-        self.features, self.model = features, model
+        self.graph_features, self.model = graph_features, model
         self.unreachable_penalty = unreachable_penalty
         self.unavailable_language = unavailable_language
         self.gatherers: dict[int, Callable[[np.ndarray], np.ndarray]] = {}
-        language = model.features.language != "none"
+        language = model.features.language
         self.embeddings, self.rules, self.language = (
             embeddings,
             rules,
             language,
         )
-        self.encoder = PairInputEncoder(language)
-        self.flags = torch.tensor(
-            [
-                [
-                    float(rules.lemmatized),
-                    *(
-                        float(field in rules.available_lexical_fields)
-                        for field in SelectableLexicalKey
-                    ),
-                    *(float(pos in rules.available_pos) for pos in WinkPosTag),
-                ]
-            ]
-        )
+        self.encoder = PairFeatureAssembler(language)
+        self.flags = torch.from_numpy(encode_rule_flags(rules)).unsqueeze(0)
 
     def __call__(self, sources: np.ndarray, target: int) -> np.ndarray:
         """Limit each numerical prediction batch to the same size used in serving."""
         values = np.empty(len(sources), dtype=np.float32)
-        for start in range(0, len(sources), PREDICTION_BATCH_SIZE):
-            section = slice(start, start + PREDICTION_BATCH_SIZE)
+        for start in range(0, len(sources), INFERENCE_BATCH_SIZE):
+            section = slice(start, start + INFERENCE_BATCH_SIZE)
             values[section] = self._batch(sources[section], target)
         return values
 
@@ -94,14 +88,13 @@ class VertexHeuristic:
             target_tensor = torch.from_numpy(
                 np.nan_to_num(self.embeddings[target], nan=0, posinf=0, neginf=0)
             ).expand_as(source)
-        graph = torch.empty((len(sources), 0))
-        if self.features:
-            gather = self.gatherers.get(target)
-            if gather is None:
-                gather = self.features.bind_target(target, self.rules)
-                self.gatherers[target] = gather
-            graph = torch.from_numpy(gather(sources))
-        result = self.model.predict(
+        # Both populated and empty providers return the model's declared graph columns.
+        gather = self.gatherers.get(target)
+        if gather is None:
+            gather = self.graph_features.bind_target(target, self.rules)
+            self.gatherers[target] = gather
+        graph = torch.from_numpy(gather(sources))
+        result = self.model(
             self.encoder(
                 source, target_tensor, self.flags.expand(len(sources), -1), graph
             )
@@ -138,7 +131,7 @@ class ArrayHeuristic(Heuristic):
         target_id = self.word_ids[target.word]
 
         async def score(nodes: Collection[SearchNode]) -> NodeScores:
-            """Return one remaining-distance estimate for each discovered path."""
+            """Return one remaining-cost estimate for each discovered path."""
             selected = list(nodes)
             values = self.predict(
                 np.array(
@@ -175,22 +168,22 @@ async def search_case(
     scored_words = 0
     first_solution_seconds: float | None = None
 
-    async def read_links(requested):
-        """Return legal graph edges while enforcing one shared operation budget."""
+    async def read_links(
+        requested, session: AsyncSession, edge_constraints: EdgeConstraints
+    ):
+        """Read edges from the already-filtered graph and record requested expansions.
+
+        Session and constraints follow the public lookup contract. This graph
+        already contains exactly the links permitted for the evaluated rule case."""
         nonlocal expanded
-        remaining = max(0, budget - expanded)
-        selected = requested[:remaining]
-        if time.perf_counter() - started >= seconds:
-            return {}, True
-        expanded += len(selected)
-        edges = {
+        expanded += len(requested)
+        return {
             word: tuple(
                 SearchEdge(words[node])
                 for node in graph.neighbors(word_ids[word], mode="out")
             )
-            for word in selected
+            for word in requested
         }
-        return edges, len(selected) < len(requested)
 
     # Use the production engine with a ceiling above the allowed expansions.
     def record_solution() -> None:
@@ -200,7 +193,7 @@ async def search_case(
             first_solution_seconds = time.perf_counter() - started
 
     def observe_and_score(sources: np.ndarray, goal: int) -> np.ndarray:
-        """Expose candidates to dataset collection before calculating their priorities."""
+        """Expose candidates to dataset collection before calculating their queue scores."""
         nonlocal scored_words
         scored_words += len(sources)
         if observer is not None:
@@ -208,37 +201,43 @@ async def search_case(
         return heuristic(sources, goal)
 
     scorer = make_policy_scorer(ArrayHeuristic(observe_and_score, word_ids), policy)
-    search = GeneralizedShortestPathSearch(
-        scorer=scorer,
+    regular_search = RegularShortestPathSearch(
+        scorer,
         max_cost=budget + 1,
-        balance_collide_lanes=policy.balance_collide_lanes,
-        solution_observer=record_solution,
+        solution_found_callback=record_solution,
+        link_lookup=read_links,
     )
-    roots = NodePair(SearchNode(words[source], 0, 0), SearchNode(words[target], 0, 0))
-    async with AsyncSession() as session:
-        target_scores = await scorer.bind_target(
-            roots.target, session, EdgeConstraints()
+    collide_search = CollideShortestPathSearch(
+        scorer,
+        max_cost=budget + 1,
+        solution_observer=record_solution,
+        link_lookup=read_links,
+        alternate_lanes=policy.alternate_lanes
+        if isinstance(policy, CollideSearchPolicy)
+        else False,
+    )
+    if mode == "regular":
+        solution = await regular_search.search_regular(
+            words[source],
+            words[target],
+            max_expansions=budget,
+            timeout_seconds=seconds,
         )
-        if mode == "regular":
-            solution = await search._search_regular(
-                roots.start, words[target], read_links, target_scores
-            )
-            length = len(solution.path) - 1 if solution else None
-        else:
-            source_scores = await scorer.bind_target(
-                roots.start, session, EdgeConstraints()
-            )
-            solution = await search._search_collide(
-                roots, read_links, target_scores, source_scores
-            )
-            length = solution.start.depth + solution.target.depth if solution else None
+    else:
+        solution = await collide_search.search_collide(
+            words[source],
+            words[target],
+            max_expansions=budget,
+            timeout_seconds=seconds,
+        )
+
     # Validate complete routes against the same filtered graph used by the reader.
+    length = None
     if solution is not None:
-        paths = (
-            [solution.path]
-            if isinstance(solution, SearchNode)
-            else [solution.start.path, solution.target.path]
-        )
+        paths = [solution.start_path]
+        if isinstance(solution, CollideSearchResult):
+            paths.append(solution.target_path)
+        length = sum(len(path) - 1 for path in paths)
         if any(
             not graph.are_adjacent(word_ids[left], word_ids[right])
             for path in paths

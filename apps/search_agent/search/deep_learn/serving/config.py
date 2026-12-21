@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from search_agent.search.contracts import SearchPolicies
 from search_agent.search.deep_learn.artifacts import sha256_file
-from search_agent.search.deep_learn.features.lookup import GraphFeatureSettings
+from search_agent.search.deep_learn.features.graph.lookup import GraphFeatureSettings
 
 
 class SavedFile(BaseModel):
@@ -46,7 +46,7 @@ class ServingManifest(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-    format_version: Literal[1] = 1
+    format_version: Literal[2] = 2
     model: SavedFile
     nodes: SavedFile
     tables: tuple[SavedFile, ...]

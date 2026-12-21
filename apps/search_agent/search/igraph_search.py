@@ -14,21 +14,24 @@ from __future__ import annotations
 import warnings
 from collections.abc import Sequence
 from pathlib import Path
+from typing import ClassVar
 
 import igraph as ig
-from jaxtyping import Float
 import numpy as np
 import polars as pl
+from jaxtyping import Float
+from pydantic import ConfigDict, validate_call
 
 from search_agent.db import SelectableLexicalKey, WinkPosTag
 from search_agent.ENV import ENV
 from search_agent.logger import logger
 from search_agent.search.contracts import (
+    DEFAULT_EDGE_CONSTRAINTS,
     CollideSearchResult,
     EdgeConstraints,
+    LookupWord,
     RegularSearchResult,
 )
-
 
 GRAPH_DATA_DIR = Path(__file__).parent / "graph"
 GRAPH_NODES_FILENAME = "wiktionary_nodes.parquet"
@@ -37,6 +40,8 @@ REQUIRED_NODE_COLUMNS = frozenset({"node_id", "word"})
 REQUIRED_EDGE_COLUMNS = frozenset(
     {"source_id", "target_id", "edge_type", "lemmatized", "target_pos"}
 )
+# Validate public word inputs once, preserving the already-typed game constraints.
+CALL_VALIDATION = ConfigDict(strict=True)
 
 
 class IgraphSearch:
@@ -59,19 +64,21 @@ class IgraphSearch:
             small integer edge_type values written by graph.export_edges.
     """
 
-    _graphs: dict[bool, ig.Graph] = {}
-    _filtered_graphs: dict[
-        tuple[
-            bool,
-            frozenset[SelectableLexicalKey],
-            frozenset[WinkPosTag],
-        ],
-        ig.Graph,
+    _graphs: ClassVar[dict[bool, ig.Graph]] = {}
+    _filtered_graphs: ClassVar[
+        dict[
+            tuple[
+                bool,
+                frozenset[SelectableLexicalKey],
+                frozenset[WinkPosTag],
+            ],
+            ig.Graph,
+        ]
     ] = {}
-    _word_to_id: dict[str, int] = {}
-    _id_to_word: dict[int, str] = {}
-    _artifacts_validated = False
-    _lexical_field_to_id = {
+    _word_to_id: ClassVar[dict[str, int]] = {}
+    _id_to_word: ClassVar[dict[int, str]] = {}
+    _artifacts_validated: ClassVar[bool] = False
+    _lexical_field_to_id: ClassVar[dict[SelectableLexicalKey, int]] = {
         lexical_field: index for index, lexical_field in enumerate(SelectableLexicalKey)
     }
 
@@ -91,7 +98,8 @@ class IgraphSearch:
         edges_path = GRAPH_DATA_DIR / GRAPH_EDGES_FILENAME
         if not nodes_path.exists() or not edges_path.exists():
             logger.warning(
-                "Graph data not found at %s; IgraphSearch is unavailable.", GRAPH_DATA_DIR
+                "Graph data not found at %s; IgraphSearch is unavailable.",
+                GRAPH_DATA_DIR,
             )
             return
 
@@ -160,7 +168,9 @@ class IgraphSearch:
         if target_pos.null_count():
             raise ValueError(f"Graph artifact {path} contains null target_pos values.")
 
-        unknown_pos = set(target_pos.unique()).difference(pos.value for pos in WinkPosTag)
+        unknown_pos = set(target_pos.unique()).difference(
+            pos.value for pos in WinkPosTag
+        )
         if unknown_pos:
             raise ValueError(
                 f"Graph artifact {path} contains unknown target_pos values: "
@@ -243,17 +253,19 @@ class IgraphSearch:
         search_type._filtered_graphs[cache_key] = filtered_graph
         return filtered_graph
 
+    @validate_call(config=CALL_VALIDATION)
     async def search_regular(
         self,
-        start: str,
-        target: str,
-        edge_constraints: EdgeConstraints = EdgeConstraints(),
+        start: LookupWord,
+        target: LookupWord,
+        edge_constraints: EdgeConstraints = DEFAULT_EDGE_CONSTRAINTS,
     ) -> RegularSearchResult | None:
         """Return a route with the fewest moves from start to target.
 
         Args:
-            start: Word from which to follow outgoing links. Matching ignores case.
-            target: Word to reach. Matching ignores case.
+            start: Word from which to follow outgoing links, converted according
+                to LookupWord.
+            target: Word to reach, converted according to LookupWord.
             edge_constraints: Allowed link forms, dictionary fields, and parts of
                 speech.
 
@@ -261,9 +273,11 @@ class IgraphSearch:
             A path including both endpoints, or None if either word or the graph
             is unavailable, or no allowed route exists. Identical endpoints
             return a one-word path without checking the graph.
+
+        Raises:
+            pydantic.ValidationError: An endpoint violates LookupWord constraints.
         """
-        start = start.lower()
-        target = target.lower()
+        # Equal normalized endpoints need no graph loading.
         if start == target:
             return RegularSearchResult(start_path=(start,))
 
@@ -288,26 +302,29 @@ class IgraphSearch:
             start_path=tuple(self._id_to_word[word_id] for word_id in paths[0])
         )
 
+    @validate_call(config=CALL_VALIDATION)
     async def search_collide(
         self,
-        start: str,
-        target: str,
-        edge_constraints: EdgeConstraints = EdgeConstraints(),
+        start: LookupWord,
+        target: LookupWord,
+        edge_constraints: EdgeConstraints = DEFAULT_EDGE_CONSTRAINTS,
     ) -> CollideSearchResult | None:
         """Find meeting paths with the fewest moves across both sides combined.
 
         Args:
-            start: Initial word for the first side. Matching ignores case.
-            target: Initial word for the second side. Matching ignores case.
+            start: Initial word for the first side, converted according to LookupWord.
+            target: Initial word for the second side, converted according to LookupWord.
             edge_constraints: Allowed links, applied equally to both sides.
 
         Returns:
             Two paths including their initial and meeting words, or None if a
             word or graph is unavailable, or no common word is reachable.
             Identical endpoints return two one-word paths without checking the graph.
+
+        Raises:
+            pydantic.ValidationError: An endpoint violates LookupWord constraints.
         """
-        start = start.lower()
-        target = target.lower()
+        # Equal normalized endpoints already meet without loading the graph.
         if start == target:
             return CollideSearchResult(start_path=(start,), target_path=(target,))
 
@@ -352,23 +369,26 @@ class IgraphSearch:
             target_path=tuple(self._id_to_word[word_id] for word_id in target_path_ids),
         )
 
+    @validate_call(config=CALL_VALIDATION)
     def out_neighbors(
         self,
-        word: str,
-        edge_constraints: EdgeConstraints = EdgeConstraints(),
+        word: LookupWord,
+        edge_constraints: EdgeConstraints = DEFAULT_EDGE_CONSTRAINTS,
     ) -> tuple[str, ...]:
         """List the words reached by one outgoing move from a dictionary key.
 
         Args:
-            word: Source word, matched after lowercasing.
+            word: Source word, converted according to LookupWord.
             edge_constraints: Legal-link rules used to select the graph.
 
         Returns:
             Neighbor words in igraph's returned order, or an empty tuple when the word,
             graph, or outgoing moves are unavailable. Parallel relation edges can repeat
             a neighbor; this helper does not deduplicate them.
+
+        Raises:
+            pydantic.ValidationError: The word violates LookupWord constraints.
         """
-        word = word.lower()
         graph = self._get_graph(edge_constraints)
         word_id = self._word_to_id.get(word)
         if graph is None or word_id is None:
@@ -378,18 +398,20 @@ class IgraphSearch:
             for neighbor_id in graph.neighbors(word_id, mode="out")
         )
 
+    @validate_call(config=CALL_VALIDATION)
     def distance_matrix(
         self,
-        start_words: Sequence[str],
-        target_words: Sequence[str],
-        edge_constraints: EdgeConstraints = EdgeConstraints(),
+        start_words: Sequence[LookupWord],
+        target_words: Sequence[LookupWord],
+        edge_constraints: EdgeConstraints = DEFAULT_EDGE_CONSTRAINTS,
     ) -> Float[np.ndarray, "n_starts n_targets"]:
         """Calculate exact directed move counts for a matrix of endpoint pairs.
 
         Args:
-            start_words: Source words, one per output row; matching ignores case.
-            target_words: Destination words, one per output column; matching ignores
-                case.
+            start_words: Source words, one per output row. LookupWord converts each
+                word once before constructing the matrix.
+            target_words: Destination words, one per output column. The same
+                conversion applies, preserving order and repeated words.
             edge_constraints: Legal-link rules shared by every requested pair.
 
         Returns:
@@ -398,6 +420,9 @@ class IgraphSearch:
             dimension. Known identical endpoints have distance zero. When the graph is
             unavailable, equal lowercase strings also receive zero without lookup;
             otherwise even equal strings must have entries in the vertex mapping.
+
+        Raises:
+            pydantic.ValidationError: An input word violates LookupWord constraints.
         """
         # Reserve every requested row/column pair, including unavailable or unreachable
         # words.
@@ -413,7 +438,7 @@ class IgraphSearch:
         if graph is None:
             for start_index, start in enumerate(start_words):
                 for target_index, target in enumerate(target_words):
-                    if start.lower() == target.lower():
+                    if start == target:
                         distances[start_index, target_index] = 0.0
             return distances
 
@@ -422,12 +447,12 @@ class IgraphSearch:
         source_pairs = [
             (index, word_id)
             for index, word in enumerate(start_words)
-            if (word_id := self._word_to_id.get(word.lower())) is not None
+            if (word_id := self._word_to_id.get(word)) is not None
         ]
         target_pairs = [
             (index, word_id)
             for index, word in enumerate(target_words)
-            if (word_id := self._word_to_id.get(word.lower())) is not None
+            if (word_id := self._word_to_id.get(word)) is not None
         ]
         if not source_pairs or not target_pairs:
             return distances

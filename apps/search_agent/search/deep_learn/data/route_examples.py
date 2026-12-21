@@ -3,12 +3,15 @@
 Training rules, unseen validation rules and final-test rules are fixed before
 labels are generated. Both word forms of a held-out mask stay outside training.
 All rows use the same two unrestricted background graphs and tagged adjacency.
+Labels are minimum path costs. This generator currently assigns each move cost 1
+and obtains those labels through unweighted reverse breadth-first search.
 """
 
 from __future__ import annotations
 
 import asyncio
 import gc
+import inspect
 import json
 import shutil
 import time
@@ -32,22 +35,20 @@ from search_agent.search.deep_learn.evaluation.engine import (
     VertexHeuristic,
     search_case,
 )
-from search_agent.search.deep_learn.features.graph import GraphFeatureIndex
-from search_agent.search.deep_learn.features.language import (
-    COST_FEATURE_COUNT,
-    build_cost_features,
-)
-from search_agent.search.deep_learn.features.lookup import (
+from search_agent.search.deep_learn.features.assembly import build_cost_features
+from search_agent.search.deep_learn.features.graph.index import GraphFeatureIndex
+from search_agent.search.deep_learn.features.graph.lookup import (
     GraphFeatureLookup,
     GraphFeatureSettings,
     RelationHistograms,
     prepare_relation_histograms,
     prepare_tagged_edges,
 )
-from search_agent.search.deep_learn.features.paths import (
+from search_agent.search.deep_learn.features.graph.paths import (
     PathWitnesses,
     prepare_path_witnesses,
 )
+from search_agent.search.deep_learn.features.schema import COST_FEATURE_COUNT
 from search_agent.search.network_analysis import load_network
 from search_agent.search.profiles import (
     ALL_LEXICAL_FIELDS,
@@ -61,15 +62,15 @@ from search_agent.search.profiles import (
 class SourceCohort(IntEnum):
     """Identify how an example's source word was chosen. Values are saved in kinds.
 
-    UNIFORM samples source words directly. DISTANCE_STRATIFIED samples a distance
-    before choosing a source at that distance. NEXT_WORD_CHOICES pairs two outgoing
+    UNIFORM samples source words directly. COST_STRATIFIED samples a cost
+    before choosing a source at that cost. NEXT_WORD_CHOICES pairs two outgoing
     neighbours of one parent. UNIFORM_FALLBACK replaces a missing neighbour choice
     with an ordinary random source. SEARCH_FRONTIER samples words scored during
     an actual teacher-guided search. Reports keep these populations separate.
     """
 
     UNIFORM = 0
-    DISTANCE_STRATIFIED = 1
+    COST_STRATIFIED = 1
     NEXT_WORD_CHOICES = 2
     UNIFORM_FALLBACK = 3
     SEARCH_FRONTIER = 4
@@ -123,9 +124,9 @@ def sample_goal_rows(
     eligible_mask: np.ndarray,
     count: int,
     rng: np.random.Generator,
-    distances: np.ndarray | None = None,
+    costs_to_target: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Label random sources, distance-balanced sources, and actual outgoing moves.
+    """Label random sources, cost-balanced sources, and actual outgoing moves.
 
     Args:
         graph: Directed graph containing the links permitted by this rule case.
@@ -137,29 +138,31 @@ def sample_goal_rows(
         rng: Generator controlling source and neighbour sampling.
 
     Returns source IDs, exact labels (-1 for unreachable), cohort codes, local
-    partner-row indices, and parent vertex IDs. Random and distance-stratified
+    partner-row indices, and parent vertex IDs. Random and cost-stratified
     sources exclude the target itself. A legal next move can reach the target.
     Source sampling is with replacement. Repeated rows remain visible.
     """
     # One reversed search labels every source, including all of their neighbours.
-    if distances is None:
-        distances = np.asarray(
+    if costs_to_target is None:
+        costs_to_target = np.asarray(
             graph.distances(source=[goal], mode="in")[0], dtype=np.float32
         )
     pool = eligible[eligible != goal]
     random_count, balanced_count = count // 2, count // 4
     sources = rng.choice(pool, size=random_count).tolist()
-    reachable = np.isfinite(distances[pool])
-    observed = np.unique(distances[pool][reachable])
+    reachable = np.isfinite(costs_to_target[pool])
+    observed = np.unique(costs_to_target[pool][reachable])
 
-    # Spread the difficult cohort over observed distances without altering the random cohort.
+    # Spread the difficult cohort over observed costs without altering the random cohort.
     for _ in range(balanced_count):
         candidates = (
-            pool[distances[pool] == rng.choice(observed)] if len(observed) else pool
+            pool[costs_to_target[pool] == rng.choice(observed)]
+            if len(observed)
+            else pool
         )
         sources.append(int(rng.choice(candidates)))
     kinds = [SourceCohort.UNIFORM] * random_count + [
-        SourceCohort.DISTANCE_STRATIFIED
+        SourceCohort.COST_STRATIFIED
     ] * balanced_count
     partners = list(range(count))
     parent_ids = np.full(count, -1, dtype=np.int64)
@@ -172,7 +175,7 @@ def sample_goal_rows(
         )
         neighbours = neighbours[eligible_mask[neighbours]]
         if len(neighbours):
-            best = int(neighbours[np.argmin(distances[neighbours])])
+            best = int(neighbours[np.argmin(costs_to_target[neighbours])])
             other_choices = neighbours[neighbours != best]
             other = int(rng.choice(other_choices)) if len(other_choices) else best
             position = len(sources)
@@ -186,7 +189,7 @@ def sample_goal_rows(
             sources.extend(rng.choice(pool, size=2).tolist())
             kinds.extend((SourceCohort.UNIFORM_FALLBACK, SourceCohort.UNIFORM_FALLBACK))
     source_ids = np.asarray(sources, dtype=np.int64)
-    labels = distances[source_ids]
+    labels = costs_to_target[source_ids]
     return (
         source_ids,
         np.where(np.isfinite(labels), labels, -1),
@@ -233,7 +236,7 @@ class RouteDataSettings(BaseSettings):
         seed: Seed for frozen masks, goals and row sampling.
         shared_tables: Read-only existing background/tagged arrays copied without recomputing graph measurements.
         include_path_witnesses: Add bounded, labeled reference paths that can be
-            checked against arbitrary request masks. See features.paths.PathWitnesses.
+            checked against arbitrary request masks. See features.graph.paths.PathWitnesses.
         include_relation_histograms: Prepare projected relation-count feature comparisons.
         teacher_model: Frozen previous graph-only model for collecting search examples.
         traced_targets_per_rule: Targets whose first quarter of random rows is replaced
@@ -474,10 +477,12 @@ def assemble(settings: RouteDataSettings, cases: list[RuleCase], stage: str) -> 
     )
 
     # Each ablation uses its own lower bound, including the eight-reference control.
-    for spec in feature_variants(settings):
-        provider = GraphFeatureLookup.load(settings.output_dir / "tables", spec)
+    for feature_settings in feature_variants(settings):
+        provider = GraphFeatureLookup.load(
+            settings.output_dir / "tables", feature_settings
+        )
         schema = provider.schema()
-        path = directory / spec.dataset_filename
+        path = directory / feature_settings.dataset_filename
         matrix = np.lib.format.open_memmap(
             path.with_suffix(".npy"),
             mode="w+",
@@ -488,13 +493,16 @@ def assemble(settings: RouteDataSettings, cases: list[RuleCase], stage: str) -> 
             shard = settings.output_dir / "shards" / str(case.identifier)
             section = slice(offsets[position], offsets[position + 1])
             blocks = [
-                np.load(shard / f"background-{spec.landmarks}.npy", mmap_mode="r")
+                np.load(
+                    shard / f"background-{feature_settings.landmarks}.npy",
+                    mmap_mode="r",
+                )
             ]
-            if spec.filtered_local:
+            if feature_settings.filtered_local:
                 blocks.append(np.load(shard / "local.npy", mmap_mode="r"))
-            if spec.relation_histograms:
+            if feature_settings.relation_histograms:
                 blocks.append(np.load(shard / "relations.npy", mmap_mode="r"))
-            if spec.witness_references:
+            if feature_settings.witness_references:
                 blocks.append(np.load(shard / "paths.npy", mmap_mode="r"))
             matrix[section] = np.column_stack(blocks)
         matrix.flush()
@@ -504,7 +512,7 @@ def assemble(settings: RouteDataSettings, cases: list[RuleCase], stage: str) -> 
                 "features": torch.from_numpy(matrix),
                 "schema": list(schema),
                 "feature_scope": "unrestricted_background_plus_rule_filtered_local",
-                "spec": spec.model_dump(),
+                "spec": feature_settings.model_dump(),
             },
             path,
         )
@@ -529,9 +537,7 @@ def generate(settings: RouteDataSettings) -> None:
         "edges_sha256": sha256_file(settings.graph_dir / "wiktionary_edges.parquet"),
         "embeddings_sha256": sha256_file(settings.embeddings),
         "generator_sha256": sha256_file(Path(__file__)),
-        "features_sha256": sha256_file(
-            Path(__file__).parents[1] / "features/lookup.py"
-        ),
+        "features_sha256": sha256_file(Path(inspect.getfile(GraphFeatureLookup))),
     }
     # Archived background tables must describe the same graph as the new exact labels.
     provenance_path = settings.background_dir / "cached-index-provenance.json"
@@ -652,7 +658,7 @@ def generate(settings: RouteDataSettings) -> None:
     goals = np.load(goals_path)
 
     # Only labels use filtered graphs. Model inputs never use filtered components
-    # or configuration-specific reference distances.
+    # or configuration-specific reference costs.
     for case in cases:
         shard = root / "shards" / str(case.identifier)
         shard.mkdir(parents=True, exist_ok=True)
@@ -698,7 +704,7 @@ def generate(settings: RouteDataSettings) -> None:
                 shard / "paths.npy",
                 mode="w+",
                 dtype=np.float32,
-                shape=(rows, 8 * min(8, settings.landmarks) + 2),
+                shape=(rows, len(PathWitnesses.names(min(8, settings.landmarks)))),
             )
             if witnesses
             else None
@@ -738,8 +744,9 @@ def generate(settings: RouteDataSettings) -> None:
                 teacher, teacher_features, embeddings, case.constraints
             )
         for position, goal in enumerate(case_goals):
-            distances = np.asarray(
-                graph.distances(source=[int(goal)], mode="in")[0], dtype=np.float32
+            costs_to_target = np.asarray(
+                graph.distances(source=[int(goal)], mode="in")[0],
+                dtype=np.float32,
             )
             sources, costs, cohort, partner, parent = sample_goal_rows(
                 graph,
@@ -748,14 +755,15 @@ def generate(settings: RouteDataSettings) -> None:
                 valid,
                 settings.rows_per_goal,
                 rng,
-                distances,
+                costs_to_target,
             )
             # Record real scored candidates, with exact labels from the same reverse BFS.
             if scorer is not None and position < settings.traced_targets_per_rule:
                 observed: list[int] = []
 
                 starts = eligible[
-                    np.isfinite(distances[eligible]) & (distances[eligible] >= 3)
+                    np.isfinite(costs_to_target[eligible])
+                    & (costs_to_target[eligible] >= 3)
                 ]
                 start = int(rng.choice(starts if len(starts) else eligible))
                 asyncio.run(
@@ -776,8 +784,8 @@ def generate(settings: RouteDataSettings) -> None:
                     count = settings.rows_per_goal // 4
                     sources[:count] = rng.choice(observed, count)
                     costs[:count] = np.where(
-                        np.isfinite(distances[sources[:count]]),
-                        distances[sources[:count]],
+                        np.isfinite(costs_to_target[sources[:count]]),
+                        costs_to_target[sources[:count]],
                         -1,
                     )
                     cohort[:count] = SourceCohort.SEARCH_FRONTIER

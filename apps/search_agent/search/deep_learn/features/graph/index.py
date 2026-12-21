@@ -2,7 +2,7 @@
 
 Each GraphFeatureIndex stores measurements of the graph passed to `build`.
 Production features use unrestricted background graphs, as described by
-`features.lookup.GraphFeatureLookup`. Building traverses the graph once. Later
+`features.graph.lookup.GraphFeatureLookup`. Building traverses the graph once. Later
 word-pair lookups read saved arrays without recomputing connected components.
 """
 
@@ -187,6 +187,17 @@ class GraphFeatureIndex:
         count = len(self.landmarks) if count is None else count
         if not 0 < count <= len(self.landmarks):
             raise ValueError("Requested landmark prefix is outside the saved index.")
+        return self.column_names(count)
+
+    @staticmethod
+    def column_names(count: int) -> list[str]:
+        """Name the background columns for a positive number of reference words.
+
+        The order is shared by index lookup, model construction and saved metadata.
+        This declaration does not require loading graph arrays.
+        """
+        if count < 1:
+            raise ValueError("At least one reference word is required.")
         local_names = [
             f"{side}_{name}"
             for side in ("source", "target")

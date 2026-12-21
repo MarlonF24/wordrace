@@ -1,4 +1,4 @@
-"""Measure feature-group sensitivity of trained distance/reachability outputs.
+"""Measure feature-group sensitivity of trained cost/reachability outputs.
 
 Captum assigns one repeated attribution to every column in an ablated group.
 Keep one column per group, not the sum over its width. Zero ablation can create
@@ -15,22 +15,22 @@ import torch
 from captum.attr import FeatureAblation
 from torch import Tensor, nn
 
-from search_agent.search.deep_learn.features.language import (
+from search_agent.search.deep_learn.features.schema import (
     COST_FEATURE_COUNT,
     COST_FEATURE_SLICES,
     FeatureGroup,
 )
-from search_agent.search.deep_learn.models.outputs import CostPredictor
+from search_agent.search.deep_learn.models.bundles import NeuralModel
 
 
 class PredictionHeads(nn.Module):
     """Adapt named prediction outputs into the two-column tensor Captum expects.
 
     Attributes:
-        model: Trained CostPredictor whose weights are inspected without updates.
+        model: Trained neural model whose weights are inspected without updates.
     """
 
-    def __init__(self, model: CostPredictor) -> None:
+    def __init__(self, model: NeuralModel) -> None:
         """Store the already-trained model without changing its parameters."""
         super().__init__()
         self.model = model
@@ -42,14 +42,14 @@ class PredictionHeads(nn.Module):
             features: Word-pair matrix using the wrapped predictor's input layout.
 
         Returns:
-            Tensor (examples, 2): distance first, reachability logit second.
+            Tensor (examples, 2): cost first, reachability logit second.
         """
         prediction = self.model(features)
         return torch.stack((prediction.cost, prediction.reachable_logit), dim=1)
 
 
 def feature_attributions(
-    model: CostPredictor,
+    model: NeuralModel,
     batches: Iterable[tuple[Tensor, Tensor]],
     device: torch.device,
 ) -> pl.DataFrame:

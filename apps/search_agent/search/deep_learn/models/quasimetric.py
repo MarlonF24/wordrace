@@ -1,4 +1,4 @@
-"""Learn rule-conditioned directed distances with the official torchqmet IQE head.
+"""Learn rule-conditioned route costs with the official torchqmet IQE head.
 
 For fixed rules, each word always receives the same encoded representation.
 The shared encoder excludes pair-dependent features, separate endpoint weights,
@@ -13,16 +13,17 @@ import torch
 from torch import Tensor, nn
 from torchqmet import IQE
 
-from search_agent.search.deep_learn.features.language import (
+from search_agent.search.deep_learn.features.schema import (
     COST_FEATURE_COUNT,
     COST_FEATURE_SLICES,
     FeatureGroup,
 )
+from search_agent.search.deep_learn.models.common import NeuralCostModel
 from search_agent.search.deep_learn.models.config import IQESettings
-from search_agent.search.deep_learn.models.outputs import CostPrediction
+from search_agent.search.deep_learn.models.outputs import CostPredictionBatch
 
 
-class IQEDistanceModel(nn.Module):
+class IQECostModel(NeuralCostModel[IQESettings]):
     """Represent each word under the selected rules and compare it with IQE.
 
     Attributes:
@@ -32,7 +33,7 @@ class IQEDistanceModel(nn.Module):
         rule_columns: Word-form, field and POS flags shared by both endpoints.
         input_width: Number of independent values per endpoint, including rules.
         encoder: One deterministic network used for both words and every pair.
-        distance: Official IQE implementation, with nonnegative directed distances.
+        quasimetric: Official IQE component producing nonnegative asymmetric costs.
         reachability_head: Classifier of ordered encoded pairs under the selected rules.
     """
 
@@ -42,18 +43,19 @@ class IQEDistanceModel(nn.Module):
 
     def __init__(self, settings: IQESettings) -> None:
         """Construct the common encoder and checked graph-column assignment."""
-        super().__init__()
-        self.settings = settings
+        super().__init__(settings)
 
         # Read endpoint columns from the feature owners rather than repeating their order.
         source, target = [], []
-        if settings.features.language != "none":
+        if settings.features.language:
             source_slice = COST_FEATURE_SLICES[FeatureGroup.CURRENT_EMBEDDING]
             target_slice = COST_FEATURE_SLICES[FeatureGroup.TARGET_EMBEDDING]
             source.extend(range(source_slice.start, source_slice.stop))
             target.extend(range(target_slice.start, target_slice.stop))
-        if settings.graph:
-            graph_source, graph_target = settings.graph.endpoint_columns()
+        if settings.graph_feature_setting:
+            graph_source, graph_target = (
+                settings.graph_feature_setting.endpoint_columns()
+            )
             source.extend(COST_FEATURE_COUNT + index for index in graph_source)
             target.extend(COST_FEATURE_COUNT + index for index in graph_target)
         rules = list(
@@ -72,7 +74,7 @@ class IQEDistanceModel(nn.Module):
             nn.GELU(),
             nn.Linear(settings.width, settings.latent_width),
         )
-        self.distance = IQE(
+        self.quasimetric = IQE(
             input_size=settings.latent_width,
             dim_per_component=settings.dimensions_per_component,
             reduction=settings.reduction,
@@ -85,17 +87,17 @@ class IQEDistanceModel(nn.Module):
             nn.Linear(settings.width, 1),
         )
 
-    def forward(self, features: Tensor) -> CostPrediction:
+    def forward(self, features: Tensor) -> CostPredictionBatch:
         """Predict full input rows, preserving the per-rule quasimetric structure.
 
         Args:
             features: Complete language/rule columns followed by graph columns in
-                the layout specified by settings.graph. Pair-dependent values can be
+                the layout specified by settings.graph_feature_setting. Pair-dependent values can be
                 present in the row, but are excluded from the shared word encoder.
 
         Returns:
             Finite directed costs and untransformed reachability scores for each row.
-            Distance losses must exclude the dataset's -1 unreachable labels.
+            Cost losses must exclude the dataset's -1 unreachable labels.
         """
         # Condition both words on the same rules using the same encoder weights.
         rules = features[:, self.rule_columns]
@@ -107,8 +109,8 @@ class IQEDistanceModel(nn.Module):
         )
 
         # Keep the structured distance free of arbitrary pair-dependent corrections.
-        cost = self.distance(source, target)
+        cost = self.quasimetric(source, target)
         reachable = self.reachability_head(
             torch.cat((source, target, rules), dim=-1)
         ).squeeze(-1)
-        return CostPrediction(cost, reachable)
+        return CostPredictionBatch(cost, reachable)

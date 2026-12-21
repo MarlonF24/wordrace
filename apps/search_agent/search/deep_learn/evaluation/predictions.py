@@ -1,12 +1,11 @@
 """Compare two selected candidates on their saved validation rows.
 
-This diagnostic writes predictions and errors by distance, game settings, and
+This diagnostic writes predictions and errors by cost, game settings, and
 graph-identity coverage. It never evaluates the test partition or selects a model.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 from typing import Literal
@@ -17,15 +16,68 @@ import polars as pl
 import torch
 from pydantic import PositiveInt
 from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
+from scipy.stats import bootstrap
 from torch import Tensor
 
 from search_agent.search.deep_learn.artifacts import sha256_file
-from search_agent.search.deep_learn.features.language import (
+from search_agent.search.deep_learn.features.schema import (
     COST_FEATURE_SLICES,
     FeatureGroup,
 )
 from search_agent.search.deep_learn.models.bundles import load_model
 from search_agent.search.deep_learn.training.config import ExperimentIdentity
+
+
+def mean_error_difference(
+    group_sums: np.ndarray, group_counts: np.ndarray, axis: int = -1
+) -> np.ndarray:
+    """Compute the error difference per row after sampling complete groups.
+
+    Each sample includes a group's total error difference and its number of rows.
+    Summing both before division preserves the influence of differently sized groups.
+    SciPy supplies the resampling axis when evaluating multiple samples together.
+    """
+    return group_sums.sum(axis=axis) / group_counts.sum(axis=axis)
+
+
+def grouped_error_interval(
+    differences: np.ndarray, groups: np.ndarray
+) -> tuple[float, float]:
+    """Estimate a 95% percentile interval by resampling complete held-out groups.
+
+    Args:
+        differences: Candidate absolute error minus baseline absolute error for
+            each reachable example. Negative values favor the candidate.
+        groups: Group identity for each example, in the same row order.
+
+    Resampling uses 2000 draws and seed 42. Batches of 64 bound temporary memory.
+    One group gives a constant interval because between-group variation is unknown.
+    Empty or differently sized inputs raise ValueError.
+    """
+    # Collapse rows into paired totals and counts so entire groups stay together.
+    if differences.ndim != 1 or groups.shape != differences.shape or not len(groups):
+        raise ValueError(
+            "The interval requires aligned, nonempty error and group vectors."
+        )
+    _, indices = np.unique(groups, return_inverse=True)
+    sums = np.bincount(indices, weights=differences)
+    counts = np.bincount(indices)
+    if len(counts) == 1:
+        value = float(differences.mean())
+        return value, value
+
+    # Keep the original percentile method while delegating resampling to SciPy.
+    interval = bootstrap(
+        (sums, counts),
+        mean_error_difference,
+        paired=True,
+        vectorized=True,
+        n_resamples=2000,
+        batch=64,
+        method="percentile",
+        rng=np.random.default_rng(42),
+    ).confidence_interval
+    return float(interval.low), float(interval.high)
 
 
 class EvaluationSettings(BaseSettings):
@@ -41,7 +93,7 @@ class EvaluationSettings(BaseSettings):
         structural_path: Candidate's exact graph-feature file, or None for a
             language-only candidate. Its content hash must match the candidate run.
         output_dir: Directory receiving validation predictions, grouped error CSVs,
-            comparison.json, and the distance-prediction plot. Existing files of
+            comparison.json, and the cost-prediction plot. Existing files of
             those names are overwritten.
         batch_size: Maximum number of validation examples predicted together.
         device: CPU or CUDA device used for prediction. This does not change which
@@ -78,7 +130,7 @@ def predict_validation(
         settings: Prediction batch size and device. Other comparison paths are unused.
 
     Returns:
-        NumPy matrix with one row per requested index: predicted distance in column
+        NumPy matrix with one row per requested index: predicted cost in column
         zero and sigmoid reachability probability in column one. No model weights
         or labels are updated. Dropout is disabled by the bundle loader.
     """
@@ -102,8 +154,8 @@ def compare_validation(settings: EvaluationSettings) -> None:
         settings: Paths, candidate sidecar, output directory, and prediction options.
 
     Verifies dataset hashes and identical validation indices before predicting.
-    Outputs preserve row IDs and labels, then group reachable-distance errors by
-    true distance, raw/lemma mode, enabled field/POS counts, and optional endpoint
+    Outputs preserve row IDs and labels, then group reachable-cost errors by
+    true cost, raw/lemma mode, enabled field/POS counts, and optional endpoint
     identity coverage. Classification probabilities are retained in the Parquet.
 
     The reported interval resamples complete held-out groups 2000 times with seed
@@ -227,34 +279,28 @@ def compare_validation(settings: EvaluationSettings) -> None:
             COST_FEATURE_SLICES[FeatureGroup.LEMMATIZED].start, None
         ),
     }
-    group_hashes = (
-        np.array(
-            [
-                hashlib.sha256(vector.tobytes()).hexdigest()
-                for vector in features[rows, grouping_columns[split_by]].numpy()
-            ]
-        )
+    # Use the same row-equality grouping as data.loaders.split_indices.
+    groups = (
+        np.unique(
+            features[rows, grouping_columns[split_by]].numpy(),
+            axis=0,
+            return_inverse=True,
+        )[1]
         if split_by != "row"
         else rows.numpy()
     )
     reachable = frame["label"].to_numpy() >= 0
-    _, held_out_groups = np.unique(group_hashes[reachable], return_inverse=True)
     errors = [
         np.abs(values[:, 0] - frame["label"].to_numpy()) for values in predictions
     ]
     difference = errors[1][reachable] - errors[0][reachable]
-    sums = np.bincount(held_out_groups, weights=difference)
-    counts = np.bincount(held_out_groups)
-    sampled = np.random.default_rng(42).integers(len(counts), size=(2000, len(counts)))
-    intervals = sums[sampled].sum(1) / counts[sampled].sum(1)
+    interval = grouped_error_interval(difference, groups[reachable])
     report = {
         "baseline_mae": float(errors[0][reachable].mean()),
         "candidate_mae": float(errors[1][reachable].mean()),
         "candidate_minus_baseline_mae": float(difference.mean()),
-        "held_out_group_bootstrap_95_interval": np.quantile(
-            intervals, [0.025, 0.975]
-        ).tolist(),
-        "validation_groups_with_reachable_rows": len(counts),
+        "held_out_group_bootstrap_95_interval": list(interval),
+        "validation_groups_with_reachable_rows": len(np.unique(groups[reachable])),
         "bootstrap_grouping": split_by,
         "interpretation": (
             "Exploratory validation comparison. Selecting models on these rows makes the reported performance optimistic. "
@@ -263,7 +309,7 @@ def compare_validation(settings: EvaluationSettings) -> None:
     }
     (settings.output_dir / "comparison.json").write_text(json.dumps(report, indent=2))
 
-    # Show prediction compression and the distance groups hidden by ordinary MAE.
+    # Show prediction compression and the cost groups hidden by ordinary MAE.
     figure, axes = plt.subplots(1, 2, figsize=(11, 4), layout="constrained")
     by_distance = pl.read_csv(settings.output_dir / "by_label.csv")
     for name in ("baseline", "candidate"):
@@ -274,12 +320,12 @@ def compare_validation(settings: EvaluationSettings) -> None:
     axes[0].plot([0, maximum], [0, maximum], color="gray", linestyle="--")
     for axis, title, ylabel in zip(
         axes,
-        ("Mean prediction by true distance", "Error by true distance"),
-        ("Predicted distance", "Mean absolute error"),
+        ("Mean prediction by true cost", "Error by true cost"),
+        ("Predicted cost", "Mean absolute error"),
     ):
-        axis.set(xlabel="True directed distance", ylabel=ylabel, title=title)
+        axis.set(xlabel="True directed cost", ylabel=ylabel, title=title)
         axis.legend()
-    figure.savefig(settings.output_dir / "validation_distances.png", dpi=160)
+    figure.savefig(settings.output_dir / "validation_costs.png", dpi=160)
     plt.close(figure)
 
 

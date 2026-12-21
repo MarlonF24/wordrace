@@ -1,7 +1,6 @@
-"""Dense multilayer networks for distance and reachability prediction.
+"""Dense multilayer networks for cost and reachability prediction.
 
-DenseDistanceNetwork preserves the parameter names used by the original service.
-DenseDistanceModel adds configurable selection from the shared feature layout.
+DenseCostModel selects configured inputs and applies DenseCostNetwork.
 Neither implementation imports training libraries.
 """
 
@@ -10,23 +9,22 @@ from __future__ import annotations
 import torch
 from torch import Tensor, nn
 
-from search_agent.search.deep_learn.features.language import (
-    COST_FEATURE_COUNT,
-)
+from search_agent.search.deep_learn.features.schema import COST_FEATURE_COUNT
 from search_agent.search.deep_learn.models.common import (
+    NeuralCostModel,
     selected_columns,
 )
 from search_agent.search.deep_learn.models.config import (
     DenseMLPSettings,
 )
-from search_agent.search.deep_learn.models.outputs import CostPrediction
+from search_agent.search.deep_learn.models.outputs import CostPredictionBatch
 
 
-class DenseDistanceNetwork(nn.Module):
-    """Predict directed move count and reachability using fully connected layers.
+class DenseCostNetwork(nn.Module):
+    """Predict minimum route cost and reachability using fully connected layers.
 
     A shared sequence processes each row, then separate heads produce the two
-    CostPrediction outputs. The default width and parameter names must match the
+    CostPredictionBatch outputs. The default width and parameter names must match the
     tensors stored in plain serving-weight files.
 
     Attributes:
@@ -36,7 +34,7 @@ class DenseDistanceNetwork(nn.Module):
         WIDTH_SHRINK_FACTOR: Divisor used when creating the next narrower hidden layer.
         OUTPUT_WIDTH: One scalar output per head and example.
         model: Shared feature-processing layers.
-        cost_head: Layers producing the remaining-distance estimate.
+        cost_head: Layers producing the remaining-cost estimate.
         reachable_head: Layers producing the raw reachability logit.
     """
 
@@ -104,24 +102,23 @@ class DenseDistanceNetwork(nn.Module):
             input_width = width
         return nn.Sequential(*layers)
 
-    def forward(self, input: torch.Tensor) -> CostPrediction:
+    def forward(self, input: torch.Tensor) -> CostPredictionBatch:
         """Return one cost and raw reachability logit for each input row."""
         features = self.model(input)
-        return CostPrediction(
+        return CostPredictionBatch(
             cost=self.cost_head(features).squeeze(-1),
             reachable_logit=self.reachable_head(features).squeeze(-1),
         )
 
 
-class DenseDistanceModel(nn.Module):
+class DenseCostModel(NeuralCostModel[DenseMLPSettings]):
     """Apply the dense network to the input columns selected by DenseMLPSettings.
 
     Attributes:
         settings: Architecture and feature choices saved with the model's weights.
         columns: Retained indices in the complete input row, on the model's device.
         input_width: Number of retained numeric inputs.
-        baseline: DenseDistanceNetwork submodule. The attribute name is retained
-            because trained weight files use it as their parameter-key prefix.
+        network: DenseCostNetwork predicting the route cost and reachability.
     """
 
     columns: Tensor
@@ -129,13 +126,12 @@ class DenseDistanceModel(nn.Module):
     def __init__(self, settings: DenseMLPSettings) -> None:
         """Construct dense layers at the width implied by the selected input columns."""
         # Preserve the input layout even when an experiment removes selected features.
-        super().__init__()
-        self.settings = settings
+        super().__init__(settings)
         columns = selected_columns(settings)
         self.register_buffer("columns", torch.tensor(columns), persistent=False)
         self.input_width = len(columns)
-        self.baseline = DenseDistanceNetwork(input_feature_count=self.input_width)
+        self.network = DenseCostNetwork(input_feature_count=self.input_width)
 
-    def forward(self, features: Tensor) -> CostPrediction:
+    def forward(self, features: Tensor) -> CostPredictionBatch:
         """Predict complete base-plus-graph rows after applying the recorded selection."""
-        return self.baseline(features[:, self.columns])
+        return self.network(features[:, self.columns])

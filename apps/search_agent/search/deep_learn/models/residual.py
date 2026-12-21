@@ -6,13 +6,14 @@ import torch
 from torch import Tensor, nn
 
 from search_agent.search.deep_learn.models.common import (
+    NeuralCostModel,
     predictions_from_heads,
     selected_columns,
 )
 from search_agent.search.deep_learn.models.config import (
     ResidualMLPSettings,
 )
-from search_agent.search.deep_learn.models.outputs import CostPrediction
+from search_agent.search.deep_learn.models.outputs import CostPredictionBatch
 
 
 class ResidualBlock(nn.Module):
@@ -56,7 +57,7 @@ class ResidualBlock(nn.Module):
         return state + self.update(state)
 
 
-class ResidualDistanceModel(nn.Module):
+class ResidualCostModel(NeuralCostModel[ResidualMLPSettings]):
     """Refine a representation of all selected inputs through additive corrections.
 
     Attributes:
@@ -64,7 +65,7 @@ class ResidualDistanceModel(nn.Module):
         columns: Retained indices in each complete base-plus-graph input row.
         input_width: Number of retained inputs passed to the first linear layer.
         trunk: Initial projection followed by residual blocks and normalization.
-        distance_head: Output layer for direct distance or distance-group scores.
+        cost_head: Output layer for direct cost or cost-group scores.
         reachability_head: Output layer for the untransformed reachability score.
     """
 
@@ -73,8 +74,7 @@ class ResidualDistanceModel(nn.Module):
     def __init__(self, settings: ResidualMLPSettings) -> None:
         """Construct a residual network from validated hidden sizes and feature choices."""
         # Select inputs once so inference and training use identical feature removal.
-        super().__init__()
-        self.settings = settings
+        super().__init__(settings)
         columns = selected_columns(settings)
         self.register_buffer("columns", torch.tensor(columns), persistent=False)
         self.input_width = len(columns)
@@ -88,17 +88,15 @@ class ResidualDistanceModel(nn.Module):
             ],
             nn.LayerNorm(settings.width),
         )
-        # Predict distance and reachability from the same internal representation.
-        self.distance_head = nn.Linear(
-            settings.width, settings.distance_categories or 1
-        )
+        # Predict cost and reachability from the same internal representation.
+        self.cost_head = nn.Linear(settings.width, settings.cost_categories or 1)
         self.reachability_head = nn.Linear(settings.width, 1)
 
-    def forward(self, features: Tensor) -> CostPrediction:
+    def forward(self, features: Tensor) -> CostPredictionBatch:
         """Predict complete base-plus-graph rows using the selected numerical inputs."""
         state = self.trunk(features[:, self.columns])
         return predictions_from_heads(
-            self.distance_head(state),
+            self.cost_head(state),
             self.reachability_head(state),
-            self.settings.distance_categories is not None,
+            self.settings.cost_categories is not None,
         )

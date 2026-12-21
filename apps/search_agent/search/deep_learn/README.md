@@ -1,9 +1,15 @@
 # Learning to guide WordRace search
 
-The model estimates how many legal moves remain from a word to a target and how
-likely a route is to exist. Search uses those predictions to decide which word to
+The model estimates the minimum remaining route cost from a word to a target
+and how likely a route is to exist. Search uses those predictions to decide which word to
 explore next. The practical measure is how many routes search finds within its
-budget. Distance prediction error alone does not establish search quality.
+budget. Cost prediction error alone does not establish search quality.
+
+The learning interfaces predict minimum route **cost**. Current generators give
+every legal move cost 1 and use unweighted graph routines, so labels equal the
+number of moves. Supporting weighted edges later requires changing label
+generation and validating cost groups and graph features. Cost-based names do
+not imply that weighted generation is already implemented.
 
 ## Concepts and inputs
 
@@ -28,7 +34,7 @@ count distinct legal incoming and outgoing neighbours. An incoming neighbour can
 move to that word. An outgoing neighbour can be reached from it. Tagged adjacency
 arrays retain each relation's word form, field and part of speech together, so
 these counts can be filtered without constructing a graph for each request.
-`features.lookup.GraphFeatureLookup` supplies these inputs during both data
+`features.graph.lookup.GraphFeatureLookup` supplies these inputs during both data
 preparation and serving.
 
 **Relation histograms** count neighbours separately for each field/POS label.
@@ -39,12 +45,20 @@ A **path witness** stores one real route to or from a reference word, together
 with the fields and parts of speech used along it. A request can reuse that route
 whenever it permits all those labels. Compatible source-to-reference and
 reference-to-target routes give a legal route length. Missing compatible stored
-routes mean that the table has no answer. See `features.paths.PathWitnesses`.
+routes mean that the table has no answer. See `features.graph.paths.PathWitnesses`.
 
 Language vectors are optional numerical representations of word meaning, read
 from the archived embedding table during training and PostgreSQL during serving.
-Missing vectors become zero vectors. `features.encoding.PairInputEncoder` computes
-vector differences, products and similarities with the same layout as training.
+Missing vectors become zero vectors. `features.assembly.PairFeatureAssembler` computes
+vector differences and scalar similarities with the same layout as training.
+It has no trained weights. Learned projections or transformer layers are part of
+the numerical model, after these inputs have been assembled.
+
+The embedding heuristic delegates cosine normalization to scikit-learn. Learned
+feature rows retain their existing formula, `dot / (source_norm * target_norm +
+1e-12)`, because changing that formula would change inputs to saved weights.
+SciPy's pairwise distance matrices would compute unnecessary candidate-to-candidate
+comparisons here. NumPy and Torch already provide the row-wise norms and products.
 
 ## Code map
 
@@ -52,10 +66,14 @@ vector differences, products and similarities with the same layout as training.
 | --- | --- |
 | `data/route_examples.py` | Freeze rule cases, sample word pairs, compute exact route labels and assemble datasets. |
 | `data/loaders.py` | Validate datasets and keep complete word groups in separate training/evaluation partitions. |
-| `features/graph.py` | Build and read background graph measurements. |
-| `features/lookup.py` | Gather background inputs and count neighbours allowed by arbitrary rules. |
-| `features/paths.py` | Build and filter bounded real paths through reference words. |
-| `features/language.py`, `encoding.py`, `schema.py` | Define numerical columns, construct inputs and check their meaning. |
+| `features/graph/index.py` | Build and read background graph measurements. |
+| `features/rules.py` | Define model rule flags and the joint labels used by stored dictionary links. |
+| `features/graph/lookup.py` | Gather background inputs and count neighbours allowed by arbitrary rules. |
+| `features/graph/paths.py` | Build and filter bounded real paths through reference words. |
+| `features/language/lookup.py` | Define the embedding-provider interface and retrieve aligned PostgreSQL vectors. |
+| `features/language/vectors.py` | Calculate vector comparisons used by language features. |
+| `features/lookup.py` | Combine injected language and graph providers into aligned word-pair inputs. |
+| `features/assembly.py`, `schema.py` | Assemble numerical rows and define their shared column meanings and label conventions. |
 | `models/` | Define neural architectures, typed settings, tree artifacts and weight loading. |
 | `training/` | Fit neural or tree models, calculate losses and save checkpoints. |
 | `evaluation/` | Assess predictions, actual search and feature contributions. |
@@ -63,6 +81,27 @@ vector differences, products and similarities with the same layout as training.
 | `serving/predictor.py`, `config.py` | Load one model and its assets, then accept words and rules through one predictor interface. |
 | `notebooks/` | Explore training and the contribution of feature groups interactively. |
 | `runs/`, `artifacts/` | Store results, frozen source, datasets and weights outside source control. |
+
+## Library responsibilities
+
+Use library functionality for general processing and keep game-specific rules in this package.
+
+| Library | Responsibility |
+| --- | --- |
+| Pydantic and pydantic-settings | Validate configuration, model metadata and benchmark rows. Serialize typed settings and undefined metrics to JSON. |
+| Python csv | Preserve null cells separately from empty strings in benchmark files. JSON encodes path arrays within those cells. |
+| Lightning | Run training, resume optimizer state, stop early and select checkpoints. |
+| TorchMetrics | Accumulate regression and classification metrics over complete partitions. |
+| NumPy and PyTorch | Group equal rows, calculate vector norms and reduce tensor statistics. |
+| SciPy | Resample paired held-out groups and calculate percentile confidence intervals in validation diagnostics. |
+| igraph | Calculate directed distances, connected components and other graph measurements. |
+| Captum | Attribute model predictions to input features. |
+
+Project code owns legal-link filtering, exact labels, the separation of complete target
+or rule groups between partitions, and experiment selection. These rules describe
+WordRace's learning task. For example, bootstrap resampling must keep every row of
+one held-out group together and preserve the contribution of differently sized groups.
+The SciPy call in `evaluation.predictions.grouped_error_interval` applies that rule.
 
 ## Models and configuration
 
@@ -79,22 +118,41 @@ are rejected.
 | `iqe` | Encode both words with shared rule-conditioned weights, then apply the official asymmetric-distance component. |
 
 `FeatureInputs` selects language groups and the number of appended graph columns.
-Saved column names verify meaning as well as size. `ExperimentSettings` combines
+GraphFeatureSettings.column_names() owns the graph column order. Input widths and endpoint selections follow those declarations. Saved column names verify meaning as well as size. `ExperimentSettings` combines
 model, data, objective and training settings. Their owning classes document each
-field. `models.legacy` reads metadata from existing version-1 experiment bundles.
-Those completed runs and the plain production dense weights remain readable.
+field. Language inclusion is a boolean. Elementwise product vectors are absent.
+Current neural artifacts use format 4 and classical artifacts use format 3.
+Read earlier artifacts with their frozen experiment source, which preserves their original column layout.
 
 ## Serving and release
 
-`SavedWordPredictor.load(path, device)` accepts a neural weight file without graph
-inputs or a serving manifest containing one neural or classical model and its
-graph assets. A manifest records file hashes, the word-to-vertex mapping,
+`LearnedCostPredictor.load(path, device)` accepts one serving manifest containing
+a neural or classical model and its required assets. Numerical model files are
+loaded separately through `models.bundles.load_inference` for analysis. A manifest records file hashes, the word-to-vertex mapping,
 graph-feature settings and search policies. The
 predictor accepts any valid `EdgeConstraints` through `bind_target`, which returns
-a callable for batches of source words. `LearnedCostHeuristic` receives this
-prepared predictor and converts its outputs into search priorities.
-`LearnedSearch` applies the bundle's regular or Collide policy to that same model.
+a callable for batches of source words. `PredictedCostHeuristic` receives this
+prepared predictor and converts its outputs into queue scores.
+`build_learned_search` constructs separate regular and Collide algorithms around that same model.
 `models.bundles.load_inference` supplies the common numerical inference interface.
+
+Both feature families follow the same organization: their implementations live
+under `features/language/` or `features/graph/`, with provider interfaces and
+implementations in each family's `lookup.py`. Shared column definitions, rule
+encoding and feature assembly live directly under `features/`.
+
+`LearnedCostPredictor(model, feature_lookup)` receives two prepared dependencies.
+`CostModel` describes a numerical model that accepts complete input rows and exposes
+its own feature requirements and execution device. Neural families inherit that
+metadata behavior from `NeuralCostModel`. Classical estimators expose the same
+properties directly. There is no separate runtime container around a fitted model.
+
+`PairFeatureLookup` receives the embedding provider, graph provider, word-ID mapping,
+tensor assembler and execution device explicitly. It prepares the fixed target once,
+then returns aligned input rows for source words. The predictor owns batching and
+the association of model outputs with words. Its `load()` method is the composition
+point that reads a manifest and constructs these components. Tests or other callers
+can supply providers directly through the same constructor.
 
 Graph models use the same background scope and local filtering during training
 and serving. Configuration-specific graph tables are outside this serving format.
@@ -107,3 +165,25 @@ that distinction.
 [LITERATURE_REVIEW.md](LITERATURE_REVIEW.md) evaluates research directions and the conditions needed for a fair comparison. Production
 release requires live-graph alignment and ARM latency/memory checks on the shared
 6 GB host.
+
+### Search limits and validation
+
+Public search methods and constructors use Pydantic call validation with positive
+or nonnegative numeric types. Invalid values fail before database or model work.
+Model settings use field constraints for individual values. Cross-field validators
+remain responsible for relationships such as matching graph features to model inputs.
+
+Each search creates one request-local expansion reader. Traversal yields each
+cheaper solution before awaiting further work. A shared runner consumes
+these solutions, applies one traversal timeout, and retains the latest solution
+when its timeout or expansion budget ends. The traversal generators contain no
+timeout contexts or limit-exception handling. The runner closes traversal on every
+exit and returns its retained result after handling its own limits.
+
+An unlimited timeout schedules no timer. The production resource check
+passes its duration to the public search method rather than adding an outer timer.
+A caller can still wrap the entire request in `asyncio.timeout`, including target
+preparation. That caller owns the cancellation, which propagates normally. A lookup's
+own `TimeoutError` also propagates. The search consumes its own timeout expiry and
+returns the best route it discovered. Synchronous work can overrun until the reader
+yields control to the event loop.

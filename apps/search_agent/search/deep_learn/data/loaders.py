@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader, Dataset, Subset, TensorDataset
 
 from search_agent.search.deep_learn.artifacts import sha256_file
 from search_agent.search.deep_learn.data.sampled_pairs import MapCostDataset
-from search_agent.search.deep_learn.features.language import (
+from search_agent.search.deep_learn.features.schema import (
     COST_FEATURE_SLICES,
     GRAPH_SETTING_COLUMNS,
     TARGET_EMBEDDING_COLUMNS,
@@ -194,13 +194,13 @@ class CostDataModule(LightningDataModule):
             or not torch.isfinite(dataset.labels).all()
         ):
             raise ValueError("Dataset features and labels must be finite.")
-        # Only nonnegative distances and the -1 unreachable marker have defined
+        # Only nonnegative costs and the -1 unreachable marker have defined
         # meanings.
         if not (
             (dataset.labels >= 0) | (dataset.labels == dataset.SENTINEL_LABEL)
         ).all():
             raise ValueError(
-                "Labels must be nonnegative distances or the unreachable sentinel."
+                "Labels must be nonnegative costs or the unreachable sentinel."
             )
         # Choose partitions from base features before any graph columns are appended.
         metadata = None

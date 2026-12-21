@@ -22,7 +22,8 @@ from search_agent.search.deep_learn.evaluation.engine import (
     VertexHeuristic,
     search_case,
 )
-from search_agent.search.deep_learn.features.lookup import (
+from search_agent.search.deep_learn.features.graph.lookup import (
+    EmptyGraphFeatures,
     GraphFeatureLookup,
     GraphFeatureSettings,
 )
@@ -90,7 +91,7 @@ def predict_rows(
             values = base["features"][rows]
             if extra is not None:
                 values = torch.cat((values, extra["features"][rows]), dim=1)
-            result = model.predict(values.to(device))
+            result = model(values.to(device))
             costs.append(result.cost.cpu())
             probabilities.append(result.reachable_logit.sigmoid().cpu())
     return torch.cat(costs).numpy(), torch.cat(probabilities).numpy()
@@ -103,7 +104,7 @@ def prediction_report(
     output: Path,
     fresh: Path | None = None,
 ) -> pl.DataFrame:
-    """Report reachable-distance spread and classification for known and unseen rules.
+    """Report reachable-cost spread and classification for known and unseen rules.
 
     Validation uses partition 1. Final evaluation uses partition 2 after freezing
     candidate selection. Fresh targets are generated only for final assessment.
@@ -167,18 +168,18 @@ def prediction_report(
                     "recall": correct_positive / max(1, int(reachable.sum())),
                 }
             )
-            for distance in np.unique(labels[reachable]):
-                selected = costs[labels == distance]
+            for label_cost in np.unique(labels[reachable]):
+                selected = costs[labels == label_cost]
                 groups.append(
                     {
                         "model": name,
                         "scope": scope,
-                        "distance": float(distance),
+                        "cost": float(label_cost),
                         "count": len(selected),
                         "mean": float(selected.mean()),
                         "p10": float(np.quantile(selected, 0.1)),
                         "p90": float(np.quantile(selected, 0.9)),
-                        "mae": float(np.abs(selected - distance).mean()),
+                        "mae": float(np.abs(selected - label_cost).mean()),
                     }
                 )
             pl.DataFrame(
@@ -189,17 +190,17 @@ def prediction_report(
                     "reachable_probability": probabilities,
                 }
             ).write_parquet(output / f"{name}-{scope}.parquet")
-    # Save both aggregate errors and spread at each exact distance.
+    # Save both aggregate errors and spread at each exact cost.
     frame = pl.DataFrame(summaries)
     frame.write_csv(output / "summary.csv")
     spread = pl.DataFrame(groups)
-    spread.write_csv(output / "distance-spread.csv")
+    spread.write_csv(output / "cost-spread.csv")
     plot_prediction_spread(spread, output / "prediction-spread.png")
     return frame
 
 
 def plot_prediction_spread(frame: pl.DataFrame, path: Path) -> None:
-    """Show uncertainty per true distance, with counts available in the paired CSV."""
+    """Show uncertainty per true cost, with counts available in the paired CSV."""
     import matplotlib.pyplot as plt
 
     scopes = frame["scope"].unique(maintain_order=True).to_list()
@@ -208,15 +209,15 @@ def plot_prediction_spread(frame: pl.DataFrame, path: Path) -> None:
     )
     for axis, scope in zip(axes[0], scopes):
         selected = frame.filter(pl.col("scope") == scope)
-        maximum = float(selected["distance"].to_numpy().max())
+        maximum = float(selected["cost"].to_numpy().max())
         axis.plot(
             [0, maximum], [0, maximum], color="black", linestyle="--", linewidth=1
         )
         for model in selected["model"].unique(maintain_order=True):
-            rows = selected.filter(pl.col("model") == model).sort("distance")
-            axis.plot(rows["distance"], rows["mean"], label=model)
+            rows = selected.filter(pl.col("model") == model).sort("cost")
+            axis.plot(rows["cost"], rows["mean"], label=model)
             axis.fill_between(
-                rows["distance"].to_numpy(),
+                rows["cost"].to_numpy(),
                 rows["p10"].to_numpy(),
                 rows["p90"].to_numpy(),
                 alpha=0.1,
@@ -246,11 +247,11 @@ def route_report(
 
     Rule cases and held-out targets are frozen independently of the models. The
     same queries apply to every candidate. query_counts specifies random reachable,
-    distance-stratified reachable and random unreachable samples per rule case.
+    cost-stratified reachable and random unreachable samples per rule case.
     Exact reference computations and model/table loading are excluded from timing.
     """
     if include_oracle and modes != ("regular",):
-        raise ValueError("The directed-distance oracle is a regular-search diagnostic.")
+        raise ValueError("The directed-cost oracle is a regular-search diagnostic.")
     output.mkdir(parents=True, exist_ok=True)
     config = json.loads(
         ((fresh if fresh else root / "data") / "inputs.json").read_text()
@@ -348,18 +349,18 @@ def route_report(
         graph = load_network(case.constraints, graph_dir)
 
         # Only Collide needs two forward BFS arrays per query. Regular labels already exist.
-        oracles, reverse_distances = {}, {}
+        oracles, costs_to_target = {}, {}
         for (source, target), row in queries:
             values = {"regular": float(labels[row])}
             if "collide" in modes:
-                distances = np.asarray(
+                path_costs = np.asarray(
                     graph.distances(source=[source, target], mode="out"),
                     dtype=np.float32,
                 )
-                meeting = float((distances[0] + distances[1]).min())
+                meeting = float((path_costs[0] + path_costs[1]).min())
                 values["collide"] = meeting if np.isfinite(meeting) else -1
-            if include_oracle and target not in reverse_distances:
-                reverse_distances[target] = np.asarray(
+            if include_oracle and target not in costs_to_target:
+                costs_to_target[target] = np.asarray(
                     graph.distances(source=[target], mode="in")[0], dtype=np.float32
                 )
             oracles[(source, target)] = values
@@ -374,7 +375,7 @@ def route_report(
             ],
         ]
         if include_oracle:
-            experiments.append(("exact-distance-oracle", None, None))
+            experiments.append(("exact-cost-oracle", None, None))
         for name, candidate, model in experiments:
             for mode in modes:
                 policy = (
@@ -382,7 +383,7 @@ def route_report(
                     if candidate is not None
                     else SearchPolicy(heuristic_weight=0)
                 )
-                if name == "exact-distance-oracle":
+                if name == "exact-cost-oracle":
                     policy = SearchPolicy()
                 for (source, target), row in queries:
                     if candidate is not None and model is not None:
@@ -390,15 +391,15 @@ def route_report(
                             model,
                             providers[candidate.features]
                             if candidate.features
-                            else None,
+                            else EmptyGraphFeatures(),
                             embeddings,
                             case.constraints,
                             policy.unreachable_penalty,
                             candidate.missing_language_vectors == "unavailable",
                         )
-                    elif name == "exact-distance-oracle":
-                        scorer = lambda sources, goal, distances=reverse_distances: (
-                            np.nan_to_num(distances[goal][sources], posinf=1e6)
+                    elif name == "exact-cost-oracle":
+                        scorer = lambda sources, goal, target_costs=costs_to_target: (
+                            np.nan_to_num(target_costs[goal][sources], posinf=1e6)
                         )
                     else:
                         scorer = lambda sources, goal: np.zeros(

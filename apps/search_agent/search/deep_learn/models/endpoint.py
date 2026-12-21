@@ -6,13 +6,14 @@ import torch
 from torch import Tensor, nn
 
 from search_agent.db import EMBEDDING_DIMENSION
-from search_agent.search.deep_learn.features.graph import endpoint_feature_columns
-from search_agent.search.deep_learn.features.language import (
+from search_agent.search.deep_learn.features.graph.index import endpoint_feature_columns
+from search_agent.search.deep_learn.features.schema import (
     COST_FEATURE_COUNT,
     COST_FEATURE_SLICES,
     FeatureGroup,
 )
 from search_agent.search.deep_learn.models.common import (
+    NeuralCostModel,
     predictions_from_heads,
     selected_columns,
 )
@@ -20,10 +21,12 @@ from search_agent.search.deep_learn.models.config import (
     EndpointAttentionSettings,
     EndpointMLPSettings,
 )
-from search_agent.search.deep_learn.models.outputs import CostPrediction
+from search_agent.search.deep_learn.models.outputs import CostPredictionBatch
 
 
-class EndpointDistanceModel(nn.Module):
+class EndpointCostModel(
+    NeuralCostModel[EndpointMLPSettings | EndpointAttentionSettings]
+):
     """Represent source, target and shared context separately before predicting.
 
     Attributes:
@@ -39,7 +42,7 @@ class EndpointDistanceModel(nn.Module):
         roles: Learned vectors distinguishing source, target and shared context.
         contextualize: Transformer layers used by the attention configuration.
         trunk: Combines the three representations into one hidden vector.
-        distance_head: Output layer for direct distance or distance-group scores.
+        cost_head: Output layer for direct cost or cost-group scores.
         reachability_head: Output layer for the untransformed reachability score.
     """
 
@@ -53,19 +56,16 @@ class EndpointDistanceModel(nn.Module):
     ) -> None:
         """Construct endpoint projections and optional attention from ModelSettings."""
         # Assign input columns to the word they describe, leaving joint information in context.
-        super().__init__()
-        self.settings = settings
+        super().__init__(settings)
         columns = selected_columns(settings)
         self.register_buffer("columns", torch.tensor(columns), persistent=False)
         self.input_width = len(columns)
         source_columns = (
-            list(range(EMBEDDING_DIMENSION))
-            if settings.features.language != "none"
-            else []
+            list(range(EMBEDDING_DIMENSION)) if settings.features.language else []
         )
         target_columns = (
             list(range(EMBEDDING_DIMENSION, 2 * EMBEDDING_DIMENSION))
-            if settings.features.language != "none"
+            if settings.features.language
             else []
         )
         if settings.endpoint.include_graph:
@@ -126,12 +126,10 @@ class EndpointDistanceModel(nn.Module):
             nn.LayerNorm(settings.width),
         )
         # Both outputs use the contextualized representation of the same word pair.
-        self.distance_head = nn.Linear(
-            settings.width, settings.distance_categories or 1
-        )
+        self.cost_head = nn.Linear(settings.width, settings.cost_categories or 1)
         self.reachability_head = nn.Linear(settings.width, 1)
 
-    def forward(self, features: Tensor) -> CostPrediction:
+    def forward(self, features: Tensor) -> CostPredictionBatch:
         """Predict one ordered word pair per complete base-plus-graph input row.
 
         Attention compares source, target and context within each row. Examples
@@ -159,7 +157,7 @@ class EndpointDistanceModel(nn.Module):
             tokens = self.contextualize(tokens)
         state = self.trunk(tokens)
         return predictions_from_heads(
-            self.distance_head(state),
+            self.cost_head(state),
             self.reachability_head(state),
-            self.settings.distance_categories is not None,
+            self.settings.cost_categories is not None,
         )

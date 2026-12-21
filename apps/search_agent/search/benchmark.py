@@ -1,4 +1,4 @@
-"""Reproducible regular and collide benchmarks for constrained graph search."""
+"""Reproducible regular and collide benchmarks for constrained graph search_collide."""
 
 from __future__ import annotations
 
@@ -10,10 +10,11 @@ from collections import defaultdict
 from collections.abc import Collection, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
 import numpy as np
 import torch
+from pydantic import TypeAdapter
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from tqdm.auto import tqdm
@@ -27,8 +28,8 @@ from search_agent.search.contracts import (
     RegularSearchResult,
 )
 from search_agent.search.deep_learn.serving.predictor import (
-    SavedWordPredictor,
-    WordPairPredictor,
+    CostPredictor,
+    LearnedCostPredictor,
 )
 from search_agent.search.igraph_search import IgraphSearch
 from search_agent.search.profiles import (
@@ -40,11 +41,11 @@ from search_agent.search.profiles import (
 from search_agent.search.scoring import (
     AStarScorer,
     BreadthFirstScorer,
-    WordEmbeddingHeuristic,
     GreedyScorer,
-    LearnedCostHeuristic,
+    PredictedCostHeuristic,
+    WordEmbeddingSimilarityHeuristic,
 )
-from search_agent.search.search import GeneralizedShortestPathSearch
+from search_agent.search.search import CollideShortestPathSearch, RegularShortestPathSearch
 
 type SearchMode = Literal["regular", "collide"]
 type BenchmarkStatus = Literal["success", "no_route", "error"]
@@ -81,18 +82,18 @@ class BenchmarkProfile:
 
 @dataclass(frozen=True)
 class BenchmarkAlgorithm:
-    """Associate a result-table identifier with one configured database search.
+    """Associate a result-table identifier with one configured database search_collide.
 
     Attributes:
         name: Identifier used to select this configuration and group its results.
-        search: GeneralizedShortestPathSearch containing the scorer and queue/cost
+        search_collide: RegularShortestPathSearch containing the scorer and queue/cost
             limits; each benchmark call supplies its separate expansion budget.
         uses_learned_model: Whether to run untimed learned-model warm-up for this
             configuration before measuring a suite. It does not choose an architecture.
     """
 
     name: str
-    search: GeneralizedShortestPathSearch
+    search: RegularShortestPathSearch | CollideShortestPathSearch
     uses_learned_model: bool = False
 
 
@@ -117,7 +118,7 @@ class BenchmarkResult:
         start_word: First endpoint of this case.
         target_word: Destination in regular mode or second root in collide mode.
         status: success for a valid returned endpoint/meeting, no_route for no valid
-            result, or error when the candidate search raised an exception.
+            result, or error when the candidate search_collide raised an exception.
         start_path: Returned start-side words including root and endpoint, or None.
         target_path: Returned target-to-meeting words for collide mode, otherwise None.
         start_links: Moves in start_path, excluding its initial word, or None.
@@ -130,7 +131,7 @@ class BenchmarkResult:
             means a longer route. Zero-cost exact/returned routes use 1; unavailable
             comparisons use None.
         duration_ms: Wall-clock milliseconds for the candidate call and result
-            interpretation, excluding exact-reference search and prior warm-up.
+            interpretation, excluding exact-reference search_collide and prior warm-up.
         error: Exception type and message for error status, otherwise None.
     """
 
@@ -158,9 +159,13 @@ class BenchmarkResult:
     def to_csv_row(self) -> dict[str, object]:
         """Return a flat row with paths serialized as JSON arrays."""
         row = asdict(self)
-        row["start_path"] = json.dumps(self.start_path) if self.start_path is not None else ""
-        row["target_path"] = json.dumps(self.target_path) if self.target_path is not None else ""
+        row["start_path"] = json.dumps(self.start_path) if self.start_path is not None else None
+        row["target_path"] = json.dumps(self.target_path) if self.target_path is not None else None
         return row
+
+
+# Validate external CSV values against the same typed result stored in memory.
+_RESULT_ADAPTER = TypeAdapter(BenchmarkResult)
 
 
 @dataclass(frozen=True)
@@ -174,7 +179,7 @@ class ComparisonSummary:
         stage: Benchmark phase shared by this group.
         mode: regular or collide operation.
         profile: Identifier for shared legal-link rules.
-        algorithm: Identifier for the tested search configuration.
+        algorithm: Identifier for the tested search_collide configuration.
         max_cost: Shared exclusive path/per-lane cost cap.
         total_cases: Number of raw cases in the group, including errors and no-route
             calls.
@@ -248,7 +253,7 @@ def screening_profiles() -> tuple[BenchmarkProfile, ...]:
 
 
 def final_profiles(mode: SearchMode) -> tuple[BenchmarkProfile, ...]:
-    """Return game-realistic lemma and raw profiles for one search mode."""
+    """Return game-realistic lemma and raw profiles for one search_collide mode."""
     available_pos = ALL_POS if mode == "regular" else COLLIDE_AVAILABLE_POS
     return tuple(
         make_profile(
@@ -262,8 +267,9 @@ def final_profiles(mode: SearchMode) -> tuple[BenchmarkProfile, ...]:
 
 def _learned_astar(
     name: str,
-    predictor: WordPairPredictor,
+    predictor: CostPredictor,
     *,
+    search_type: type[RegularShortestPathSearch | CollideShortestPathSearch] = RegularShortestPathSearch,
     heuristic_weight: float = 1.0,
     unreachable_penalty: float = 0.0,
 ) -> BenchmarkAlgorithm:
@@ -272,6 +278,7 @@ def _learned_astar(
     Args:
         name: Identifier for benchmark tables and manual selection.
         predictor: Loaded prediction provider shared by the compared scoring policies.
+        search_type: Search objective to construct around the configured scorer.
         heuristic_weight: Multiplier of predicted remaining cost in AStarScorer.
         unreachable_penalty: Extra cost scaled by predicted unreachability probability.
 
@@ -280,9 +287,9 @@ def _learned_astar(
     """
     return BenchmarkAlgorithm(
         name=name,
-        search=GeneralizedShortestPathSearch.best_first_search(
+        search=search_type.best_first_search(
             scorer=AStarScorer(
-                LearnedCostHeuristic(
+                PredictedCostHeuristic(
                     predictor,
                     unreachable_penalty=unreachable_penalty,
                 ),
@@ -303,7 +310,7 @@ def _embedding_astar(
 
     Args:
         name: Identifier written into benchmark results.
-        heuristic_weight: Multiplier of the embedding heuristic in queue priorities.
+        heuristic_weight: Multiplier of the embedding heuristic in queue scores.
         batch_size: Maximum queued words expanded together in one iteration.
 
     Returns:
@@ -311,9 +318,9 @@ def _embedding_astar(
     """
     return BenchmarkAlgorithm(
         name=name,
-        search=GeneralizedShortestPathSearch(
+        search=RegularShortestPathSearch(
             scorer=AStarScorer(
-                WordEmbeddingHeuristic(),
+                WordEmbeddingSimilarityHeuristic(),
                 heuristic_weight=heuristic_weight,
             ),
             batch_size=batch_size,
@@ -322,20 +329,20 @@ def _embedding_astar(
 
 
 def regular_algorithms() -> tuple[BenchmarkAlgorithm, ...]:
-    """Return every regular-search configuration in broad screening."""
+    """Return every regular-search_collide configuration in broad screening."""
     # Load once so all learned policies compare the same prepared predictor.
-    predictor = SavedWordPredictor.load(ENV.search_model_path, torch.device("cpu"))
+    predictor = LearnedCostPredictor.load(ENV.search_model_path, torch.device("cpu"))
     return (
         BenchmarkAlgorithm(
             "breadth-first",
-            GeneralizedShortestPathSearch.best_first_search(
+            RegularShortestPathSearch.best_first_search(
                 scorer=BreadthFirstScorer(),
             ),
         ),
         BenchmarkAlgorithm(
             "embedding-global-greedy",
-            GeneralizedShortestPathSearch.best_first_search(
-                scorer=GreedyScorer(WordEmbeddingHeuristic()),
+            RegularShortestPathSearch.best_first_search(
+                scorer=GreedyScorer(WordEmbeddingSimilarityHeuristic()),
             ),
         ),
         _embedding_astar("embedding-a-star-w1"),
@@ -350,8 +357,8 @@ def regular_algorithms() -> tuple[BenchmarkAlgorithm, ...]:
         ),
         BenchmarkAlgorithm(
             "learned-global-greedy",
-            GeneralizedShortestPathSearch.best_first_search(
-                scorer=GreedyScorer(LearnedCostHeuristic(predictor)),
+            RegularShortestPathSearch.best_first_search(
+                scorer=GreedyScorer(PredictedCostHeuristic(predictor)),
             ),
             uses_learned_model=True,
         ),
@@ -376,34 +383,37 @@ def regular_algorithms() -> tuple[BenchmarkAlgorithm, ...]:
 
 def collide_algorithms() -> tuple[BenchmarkAlgorithm, ...]:
     """Return fixed-root collide screening configurations."""
-    predictor = SavedWordPredictor.load(ENV.search_model_path, torch.device("cpu"))
+    predictor = LearnedCostPredictor.load(ENV.search_model_path, torch.device("cpu"))
     return (
         BenchmarkAlgorithm(
             "breadth-first",
-            GeneralizedShortestPathSearch.best_first_search(
+            CollideShortestPathSearch.best_first_search(
                 scorer=BreadthFirstScorer(),
             ),
         ),
         BenchmarkAlgorithm(
             "embedding-a-star-w1",
-            GeneralizedShortestPathSearch.best_first_search(
-                scorer=AStarScorer(WordEmbeddingHeuristic()),
+            CollideShortestPathSearch.best_first_search(
+                scorer=AStarScorer(WordEmbeddingSimilarityHeuristic()),
             ),
         ),
-        _learned_astar("learned-a-star-w1-p0", predictor),
+        _learned_astar("learned-a-star-w1-p0", predictor, search_type=CollideShortestPathSearch),
         _learned_astar(
             "learned-a-star-w1-p1",
             predictor,
+            search_type=CollideShortestPathSearch,
             unreachable_penalty=1.0,
         ),
         _learned_astar(
             "learned-a-star-w1-p3",
             predictor,
+            search_type=CollideShortestPathSearch,
             unreachable_penalty=3.0,
         ),
         _learned_astar(
             "learned-a-star-w0.5-p0",
             predictor,
+            search_type=CollideShortestPathSearch,
             heuristic_weight=0.5,
         ),
     )
@@ -416,7 +426,7 @@ def select_algorithms(
     """Resolve requested algorithm names without changing their iteration order.
 
     Args:
-        algorithms: Available named search configurations.
+        algorithms: Available named search_collide configurations.
         selected_names: Identifiers to retain; repeated identifiers remain repeated.
 
     Returns:
@@ -616,11 +626,11 @@ async def exact_cost(
     """Obtain the minimum regular or combined collide move count for one case.
 
     Args:
-        mode: Which of the two graph-search operations to use.
+        mode: Which of the two graph-search_collide operations to use.
         exact_search: Reused IgraphSearch with its graph caches.
         start: Source word or first collide root.
         target: Regular destination or second collide root.
-        profile: Legal-link constraints applied by the reference search.
+        profile: Legal-link constraints applied by the reference search_collide.
 
     Returns:
         Minimum number of moves, excluding initial words, or None when no route
@@ -646,7 +656,7 @@ async def exact_cost(
 
 async def _run_search(
     mode: SearchMode,
-    algorithm: GeneralizedShortestPathSearch,
+    algorithm: RegularShortestPathSearch | CollideShortestPathSearch,
     start: str,
     target: str,
     profile: BenchmarkProfile,
@@ -656,7 +666,7 @@ async def _run_search(
 
     Args:
         mode: regular or collide method to call.
-        algorithm: Configured candidate database search, not its benchmark label.
+        algorithm: Configured candidate database search_collide, not its benchmark label.
         start: First endpoint word.
         target: Regular destination or second collide root.
         profile: Shared game rules applied to the candidate.
@@ -666,7 +676,7 @@ async def _run_search(
         The candidate's route/meeting result or None. Exceptions propagate for the
         timing wrapper to record rather than being converted to a no-route result.
     """
-    if mode == "regular":
+    if isinstance(algorithm, RegularShortestPathSearch):
         return await algorithm.search_regular(
             start,
             target,
@@ -702,10 +712,10 @@ def _paths_and_cost(
     Returns:
         Start path, target path, start moves, target moves, and validity flag.
         A valid collide result ends both paths at the same word. This helper checks
-        endpoints, not each edge; legal-edge traversal belongs to the search itself.
+        endpoints, not each edge; legal-edge traversal belongs to the search_collide itself.
 
     Raises:
-        TypeError: A collide request returned only a regular-search result.
+        TypeError: A collide request returned only a regular-search_collide result.
     """
     if result is None:
         return None, None, None, None, False
@@ -735,17 +745,17 @@ async def benchmark_case(
     shortest_cost: int | None,
     max_expansions: int,
 ) -> BenchmarkResult:
-    """Time one search and preserve failures as benchmark data.
+    """Time one search_collide and preserve failures as benchmark data.
 
     Args:
         stage: Benchmark stage written to the result row.
         mode: Regular or collide dispatch mode.
         profile: Graph constraints and their display name.
-        algorithm: Named search configuration under test.
+        algorithm: Named search_collide configuration under test.
         start: First endpoint word.
         target: Regular destination or second collide root.
         shortest_cost: Exact igraph link count, or ``None`` when unreachable.
-        max_expansions: Expansion budget passed to the search operation.
+        max_expansions: Expansion budget passed to the search_collide operation.
 
     Returns:
         Timed result row containing paths, exact-cost comparison, and any
@@ -874,11 +884,11 @@ async def run_benchmark(
 
     Args:
         stage: Benchmark stage written to every result.
-        mode: Regular or collide search mode.
+        mode: Regular or collide search_collide mode.
         profile: Graph constraints shared by exact and database searches.
-        algorithms: Named database search configurations to compare.
+        algorithms: Named database search_collide configurations to compare.
         test_cases: Endpoint pairs evaluated by every algorithm.
-        max_expansions: Expansion budget for each database search.
+        max_expansions: Expansion budget for each database search_collide.
         warmup_case: Endpoint pair used to initialize learned models.
 
     Returns:
@@ -1050,10 +1060,12 @@ def write_csv(
     else:
         serialized_rows = [asdict(row) for row in rows]
 
+    # Quote every non-null cell so the CSV reader can distinguish None from "".
     with path.open("w", encoding="utf-8", newline="") as csv_file:
         writer = csv.DictWriter(
             csv_file,
             fieldnames=list(serialized_rows[0]),
+            quoting=csv.QUOTE_NOTNULL,
         )
         writer.writeheader()
         writer.writerows(serialized_rows)
@@ -1071,35 +1083,16 @@ def read_benchmark_results(path: Path) -> list[BenchmarkResult]:
     if not path.exists():
         return []
 
-    results: list[BenchmarkResult] = []
+    results = []
     with path.open(encoding="utf-8", newline="") as csv_file:
-        for row in csv.DictReader(csv_file):
-            start_path = tuple(json.loads(row["start_path"])) if row["start_path"] else None
-            target_path = tuple(json.loads(row["target_path"])) if row["target_path"] else None
-            results.append(
-                BenchmarkResult(
-                    stage=row["stage"],
-                    mode=cast(SearchMode, row["mode"]),
-                    profile=row["profile"],
-                    algorithm=row["algorithm"],
-                    max_cost=float(row["max_cost"]),
-                    lemmatized=row["lemmatized"] == "True",
-                    lexical_fields=row["lexical_fields"],
-                    available_pos=row["available_pos"],
-                    start_word=row["start_word"],
-                    target_word=row["target_word"],
-                    status=cast(BenchmarkStatus, row["status"]),
-                    start_path=start_path,
-                    target_path=target_path,
-                    start_links=(int(row["start_links"]) if row["start_links"] else None),
-                    target_links=(int(row["target_links"]) if row["target_links"] else None),
-                    combined_links=(int(row["combined_links"]) if row["combined_links"] else None),
-                    exact_cost=int(row["exact_cost"]) if row["exact_cost"] else None,
-                    optimality=(float(row["optimality"]) if row["optimality"] else None),
-                    duration_ms=float(row["duration_ms"]),
-                    error=row["error"] or None,
-                )
-            )
+        for cells in csv.DictReader(csv_file, quoting=csv.QUOTE_NOTNULL):
+            # QUOTE_NOTNULL preserves nulls and empty strings. Decode the stored JSON paths.
+            row: dict[str, object] = dict(cells)
+            for name in ("start_path", "target_path"):
+                row[name] = json.loads(cells[name]) if cells[name] else None
+
+            # Pydantic converts numbers/booleans and checks Literal fields and tuple contents.
+            results.append(_RESULT_ADAPTER.validate_python(row))
     return results
 
 
@@ -1138,7 +1131,7 @@ async def run_screening(
         Complete raw screening rows available on disk and their summaries.
 
     Raises:
-        RuntimeError: Either search mode cannot supply 10 valid dynamic cases.
+        RuntimeError: Either search_collide mode cannot supply 10 valid dynamic cases.
     """
     regular_dynamic = await generate_regular_cases(
         session,

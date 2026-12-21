@@ -11,15 +11,16 @@ from pydantic import ValidationError
 
 from search_agent.search.deep_learn.data.loaders import split_indices
 from search_agent.search.deep_learn.data.sampled_pairs import MapCostDataset
-from search_agent.search.deep_learn.features.language import (
+from search_agent.search.deep_learn.features.schema import (
     COST_FEATURE_COUNT,
     COST_FEATURE_SLICES,
     GRAPH_SETTING_COLUMNS,
     TARGET_EMBEDDING_COLUMNS,
     FeatureGroup,
 )
-from search_agent.search.deep_learn.models.dense import DenseDistanceNetwork
-from search_agent.search.deep_learn.models.outputs import CostPrediction
+from search_agent.search.deep_learn.models.config import DenseMLPSettings
+from search_agent.search.deep_learn.models.dense import DenseCostModel
+from search_agent.search.deep_learn.models.outputs import CostPredictionBatch
 from search_agent.search.deep_learn.training.config import (
     DataSettings,
     ExperimentIdentity,
@@ -27,7 +28,7 @@ from search_agent.search.deep_learn.training.config import (
     TrainingSettings,
 )
 from search_agent.search.deep_learn.training.metrics import CostMetrics
-from search_agent.search.deep_learn.training.objectives import DISTANCE_BIN_MAX
+from search_agent.search.deep_learn.training.objectives import COST_BIN_MAX
 from search_agent.search.deep_learn.training.runner import run
 from search_agent.search.deep_learn.training.task import CostTask
 
@@ -66,6 +67,12 @@ def test_invalid_split_settings_fail_before_training() -> None:
     with pytest.raises(ValueError, match="three distinct groups"):
         split_indices(torch.zeros(5, COST_FEATURE_COUNT), DataSettings(), 42)
 
+    # Model/output mismatches fail while parsing settings, before the runner does any work.
+    with pytest.raises(ValidationError, match="enabled together"):
+        ExperimentSettings.model_validate(
+            {"objective": {"cost_classification_weight": 1}}
+        )
+
 
 def test_metrics_use_all_rows_instead_of_averaging_batch_metrics() -> None:
     """Unequal batches and an unreachable-only batch match direct calculations."""
@@ -75,7 +82,9 @@ def test_metrics_use_all_rows_instead_of_averaging_batch_metrics() -> None:
     logits = torch.tensor([1.0, -1.0, 1.0, 1.0, 1.0, -1.0, -1.0])
     metrics = CostMetrics()
     for indices in (slice(0, 2), slice(2, 5), slice(5, 7)):
-        metrics.update(CostPrediction(costs[indices], logits[indices]), labels[indices])
+        metrics.update(
+            CostPredictionBatch(costs[indices], logits[indices]), labels[indices]
+        )
     result = metrics.compute()
 
     # Compare against full-partition statistics, not third-party batch behavior.
@@ -97,7 +106,7 @@ def test_metrics_use_all_rows_instead_of_averaging_batch_metrics() -> None:
 
     # A pass with no reachable rows reports undefined regression explicitly.
     metrics.reset()
-    metrics.update(CostPrediction(costs[-2:], logits[-2:]), labels[-2:])
+    metrics.update(CostPredictionBatch(costs[-2:], logits[-2:]), labels[-2:])
     assert torch.isnan(metrics.compute()["reachable_cost_mae"])
     assert torch.isnan(metrics.compute()["reachable_cost_r2"])
 
@@ -178,7 +187,7 @@ def test_training_export_evaluation_and_epoch_boundary_resume(tmp_path: Path) ->
         ExperimentIdentity(dataset_sha256="different", data=settings.data),
         settings.model,
         settings.objective,
-        torch.ones(DISTANCE_BIN_MAX + 1),
+        torch.ones(COST_BIN_MAX + 1),
     )
     with pytest.raises(ValueError, match="differs"):
         task.on_load_checkpoint(state)
@@ -187,11 +196,11 @@ def test_training_export_evaluation_and_epoch_boundary_resume(tmp_path: Path) ->
 def test_ablation_counts_every_row_once_and_uses_shared_groups() -> None:
     """Unequal batches produce a complete summary with one value per group/head."""
     from search_agent.search.deep_learn.evaluation.ablation import feature_attributions
-    from search_agent.search.deep_learn.features.language import COST_FEATURE_SLICES
+    from search_agent.search.deep_learn.features.schema import COST_FEATURE_SLICES
 
     # Compare one group's summary to direct model output changes over every row.
     torch.manual_seed(9)
-    model = DenseDistanceNetwork().eval()
+    model = DenseCostModel(DenseMLPSettings()).eval()
     features = torch.randn(5, COST_FEATURE_COUNT)
     batches = [(features[:2], torch.zeros(2)), (features[2:], torch.zeros(3))]
     result = feature_attributions(model, batches, torch.device("cpu"))
@@ -210,3 +219,30 @@ def test_ablation_counts_every_row_once_and_uses_shared_groups() -> None:
     assert row["standard_deviation"] == pytest.approx(
         expected.std(correction=0).item(), abs=1e-7
     )
+
+
+def test_error_interval_resamples_whole_groups_and_preserves_row_weights() -> None:
+    """Unequal group sizes keep their row weights in a paired comparison."""
+    from search_agent.search.deep_learn.evaluation.predictions import (
+        grouped_error_interval,
+    )
+
+    # Enumerate the same seeded draws independently to detect accidental group averaging.
+    differences = np.array([-3.0, -3.0, 1.0, 1.0, 1.0, 8.0])
+    groups = np.array([10, 10, 20, 20, 20, 30])
+    sampled = np.random.default_rng(42).integers(3, size=(2000, 3))
+    expected = np.array([-6.0, 3.0, 8.0])[sampled].sum(axis=1) / np.array([2, 3, 1])[
+        sampled
+    ].sum(axis=1)
+    np.testing.assert_allclose(
+        grouped_error_interval(differences, groups),
+        np.quantile(expected, [0.025, 0.975]),
+    )
+
+    # With one group, all resamples contain the same observations. Empty input has no estimate.
+    assert grouped_error_interval(differences, np.zeros(6)) == (
+        differences.mean(),
+        differences.mean(),
+    )
+    with pytest.raises(ValueError, match="nonempty"):
+        grouped_error_interval(np.array([]), np.array([]))

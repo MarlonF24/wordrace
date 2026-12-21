@@ -5,43 +5,50 @@ from __future__ import annotations
 import math
 import unittest
 from collections.abc import Collection, Sequence
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import igraph as ig
+import numpy as np
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from search_agent.search.contracts import EdgeConstraints
-from search_agent.search.deep_learn.serving.predictor import WordPairPredictor
+from search_agent.search.deep_learn.serving.predictor import CostPredictor
+from search_agent.search.igraph_search import IgraphSearch
 from search_agent.search.scoring import (
     AStarScorer,
-    WordEmbeddingHeuristic,
-    LearnedCostHeuristic,
     NodeScores,
+    PredictedCostHeuristic,
     Scorer,
     SearchNode,
     TargetBoundScorer,
+    WordEmbeddingSimilarityHeuristic,
 )
 from search_agent.search.search import (
+    CollideShortestPathSearch,
+    ExpansionBudgetExhausted,
     Frontier,
-    GeneralizedShortestPathSearch,
     LinkReader,
     NodePair,
+    RegularShortestPathSearch,
     SearchEdge,
     get_links,
     make_budgeted_link_reader,
 )
 
 
-class StaticPriorityScorer(Scorer):
-    """Assign deterministic word priorities without database access."""
+class StaticQueueScorer(Scorer):
+    """Assign deterministic word queue scores without database access."""
 
     def __init__(
         self,
-        priorities: dict[str, float],
+        queue_scores: dict[str, float],
         *,
         is_lower_bound: bool = False,
     ) -> None:
-        """Store priorities and their regular-search bound declaration."""
-        self.priorities = priorities
+        """Store queue scores and their regular-search bound declaration."""
+        self.queue_scores = queue_scores
         self._is_lower_bound = is_lower_bound
 
     async def bind_target(
@@ -56,7 +63,7 @@ class StaticPriorityScorer(Scorer):
         async def score_nodes(
             nodes: Collection[SearchNode],
         ) -> NodeScores:
-            return {node: self.priorities.get(node.word, node.cost) for node in nodes}
+            return {node: self.queue_scores.get(node.word, node.cost) for node in nodes}
 
         return score_nodes
 
@@ -68,6 +75,60 @@ class StaticPriorityScorer(Scorer):
 
 class SearchInvariantTests(unittest.IsolatedAsyncioTestCase):
     """Verify frontier invariants on small deterministic weighted graphs."""
+
+    async def test_public_searches_normalize_words_before_lookup(self) -> None:
+        """Both modes pass lowercase keys to readers while preserving compound words."""
+        # A mixed-case request must resolve to the same vertices as stored links.
+        graph = {"ice cream": (SearchEdge("über"),), "über": ()}
+        for search_type in (RegularShortestPathSearch, CollideShortestPathSearch):
+            lookup = AsyncMock(return_value=graph)
+            search = search_type(StaticQueueScorer({}), link_lookup=lookup)
+            operation = (
+                search.search_collide
+                if isinstance(search, CollideShortestPathSearch)
+                else search.search_regular
+            )
+
+            # Inspect the injected reader rather than depending on a live database.
+            with patch("search_agent.search.search.ASYNC_SESSION_MAKER") as sessions:
+                result = await operation("Ice Cream", "ÜBER")
+                self.assertIsNotNone(result)
+                assert result is not None
+                self.assertEqual(result.start_path, ("ice cream", "über"))
+                for call in lookup.await_args_list:
+                    self.assertTrue(all(word in graph for word in call.args[0]))
+
+                # Reject empty endpoints before the identical-word shortcut or DB access.
+                sessions.reset_mock()
+                with self.assertRaises(ValidationError):
+                    await operation("", "")
+                sessions.assert_not_called()
+
+    async def test_exact_lookup_boundaries_normalize_words_and_matrix_axes(
+        self,
+    ) -> None:
+        """Exact search and its helpers use the same word identity as learned search."""
+        # Keep graph loading out of this check while exercising actual igraph operations.
+        graph = ig.Graph(n=2, edges=[(0, 1)], directed=True)
+        search = IgraphSearch()
+        words = {"ice cream": 0, "über": 1}
+        with (
+            patch.object(search, "_get_graph", return_value=graph),
+            patch.object(search, "_word_to_id", words),
+            patch.object(search, "_id_to_word", {0: "ice cream", 1: "über"}),
+        ):
+            for operation in (search.search_regular, search.search_collide):
+                result = await operation("Ice Cream", "ÜBER")
+                self.assertIsNotNone(result)
+                assert result is not None
+                self.assertEqual(result.start_path, ("ice cream", "über"))
+            self.assertEqual(search.out_neighbors("ICE CREAM"), ("über",))
+
+            # Normalization preserves axis order and duplicate words in each batch.
+            np.testing.assert_array_equal(
+                search.distance_matrix(["ÜBER", "Ice Cream", "ICE CREAM"], ("ÜBER",)),
+                [[0], [1], [1]],
+            )
 
     async def test_database_links_are_normalized_before_deduplication(self) -> None:
         """Raw surface variants resolve to the lowercase dictionary vertex."""
@@ -110,30 +171,19 @@ class SearchInvariantTests(unittest.IsolatedAsyncioTestCase):
     def make_reader(
         graph: dict[str, tuple[SearchEdge, ...]],
         calls: list[str] | None = None,
-        *,
-        max_expansions: int = 100,
     ) -> LinkReader:
-        """Build a budgeted in-memory batch link reader."""
-        remaining_expansions = max_expansions
+        """Build an unbudgeted in-memory reader so tests exercise the algorithm's limit."""
 
-        async def read_links(
-            words: Sequence[str],
-        ) -> tuple[dict[str, tuple[SearchEdge, ...]], bool]:
-            nonlocal remaining_expansions
-            word_batch = tuple(words)[:remaining_expansions]
-            remaining_expansions -= len(word_batch)
+        async def read_links(words: Sequence[str]) -> dict[str, tuple[SearchEdge, ...]]:
             if calls is not None:
-                calls.extend(word_batch)
-            return (
-                {word: graph.get(word, ()) for word in word_batch},
-                remaining_expansions == 0,
-            )
+                calls.extend(words)
+            return {word: graph.get(word, ()) for word in words}
 
         return read_links
 
     async def bind_static_target(
         self,
-        scorer: StaticPriorityScorer,
+        scorer: StaticQueueScorer,
         target: SearchNode,
     ):
         """Bind a static scorer through the production preparation API."""
@@ -146,8 +196,8 @@ class SearchInvariantTests(unittest.IsolatedAsyncioTestCase):
             "shared": (SearchEdge("target", 1.0),),
             "detour": (SearchEdge("shared", 1.0),),
         }
-        scorer = StaticPriorityScorer({"shared": 0.0, "detour": 10.0})
-        search = GeneralizedShortestPathSearch.best_first_search(
+        scorer = StaticQueueScorer({"shared": 0.0, "detour": 10.0})
+        search = RegularShortestPathSearch.best_first_search(
             scorer=scorer,
             max_cost=8.0,
         )
@@ -156,15 +206,18 @@ class SearchInvariantTests(unittest.IsolatedAsyncioTestCase):
 
         # The expensive shared node reaches the target first; the detour then
         # replaces and re-expands it to produce the final cheaper target path.
-        result = await search._search_regular(
-            SearchNode("start", 0.0, 0),
-            target.word,
-            self.make_reader(graph),
-            node_scorer,
-        )
+        solutions = [
+            solution
+            async for solution in search._regular_solutions(
+                SearchNode("start", 0.0, 0),
+                target.word,
+                make_budgeted_link_reader(self.make_reader(graph), 100),
+                node_scorer,
+            )
+        ]
 
-        self.assertIsNotNone(result)
-        assert result is not None
+        self.assertEqual([solution.cost for solution in solutions], [6.0, 3.0])
+        result = solutions[-1]
         self.assertEqual(result.path, ("start", "detour", "shared", "target"))
         self.assertEqual(result.cost, 3.0)
         self.assertEqual(result.depth, 3)
@@ -172,7 +225,7 @@ class SearchInvariantTests(unittest.IsolatedAsyncioTestCase):
     async def test_frontier_updates_a_queued_word_in_place(self) -> None:
         """OPEN contains only the cheapest queued version of each word."""
         # Infinite scores remain valid when they are ordering-only.
-        scorer = StaticPriorityScorer({"word": math.inf})
+        scorer = StaticQueueScorer({"word": math.inf})
         node_scorer = await self.bind_static_target(
             scorer,
             SearchNode("target", 0.0, 0),
@@ -212,18 +265,20 @@ class SearchInvariantTests(unittest.IsolatedAsyncioTestCase):
             ),
             "target": (SearchEdge("beyond"),),
         }
-        scorer = StaticPriorityScorer({})
-        search = GeneralizedShortestPathSearch.best_first_search(
+        scorer = StaticQueueScorer({})
+        search = RegularShortestPathSearch.best_first_search(
             scorer=scorer,
             max_cost=8.0,
         )
         target = SearchNode("target", 0.0, 0)
 
-        result = await search._search_regular(
-            SearchNode("start", 0.0, 0),
-            target.word,
-            self.make_reader(graph, calls),
-            await self.bind_static_target(scorer, target),
+        result = await search._run_search(
+            search._regular_solutions(
+                SearchNode("start", 0.0, 0),
+                target.word,
+                make_budgeted_link_reader(self.make_reader(graph, calls), 100),
+                await self.bind_static_target(scorer, target),
+            )
         )
 
         self.assertIsNotNone(result)
@@ -232,51 +287,161 @@ class SearchInvariantTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, ["start"])
 
         exact_calls: list[str] = []
-        exact_limit = await search._search_regular(
-            SearchNode("start", 0.0, 0),
-            "exact-limit",
-            self.make_reader(graph, exact_calls),
-            await self.bind_static_target(
-                scorer,
-                SearchNode("exact-limit", 0.0, 0),
-            ),
+        exact_limit = await search._run_search(
+            search._regular_solutions(
+                SearchNode("start", 0.0, 0),
+                "exact-limit",
+                make_budgeted_link_reader(self.make_reader(graph, exact_calls), 100),
+                await self.bind_static_target(
+                    scorer, SearchNode("exact-limit", 0.0, 0)
+                ),
+            )
         )
         self.assertIsNone(exact_limit)
         self.assertEqual(exact_calls, ["start"])
 
-    async def test_mid_batch_exhaustion_preserves_completed_children(self) -> None:
-        """Children from earlier batch expansions survive budget exhaustion."""
+    async def test_algorithms_own_shared_budgets_and_keep_last_batch_solutions(
+        self,
+    ) -> None:
+        """Plain readers never see excess words, including across both Collide lanes."""
         graph = {
-            "first": (SearchEdge("child"),),
-            "second": (SearchEdge("lost"),),
+            "start": (SearchEdge("a"), SearchEdge("b"), SearchEdge("c")),
+            "a": (SearchEdge("meeting"),),
+            "goal": (SearchEdge("meeting"),),
         }
-        batches: list[tuple[str, ...]] = []
-
-        async def read_links(
-            words: set[str],
-            session: AsyncSession,
-            edge_constraints: EdgeConstraints,
-        ) -> dict[str, tuple[SearchEdge, ...]]:
-            del session, edge_constraints
-            self.assertEqual(words, {"first"})
-            word_batch = tuple(words)
-            batches.append(word_batch)
-            return {word: graph.get(word, ()) for word in word_batch}
-
-        with patch("search_agent.search.search.get_links", read_links):
-            reader = make_budgeted_link_reader(
-                AsyncSession(),
-                max_expansions=1,
-                edge_constraints=EdgeConstraints(),
+        scorer = StaticQueueScorer({})
+        regular = RegularShortestPathSearch(scorer, batch_size=None)
+        collide = CollideShortestPathSearch(
+            scorer, batch_size=None, alternate_lanes=True
+        )
+        # A partial final batch can discover a solution and must still be admitted.
+        for budget in (0, 1, 2, 3):
+            regular_calls: list[str] = []
+            result = await regular._run_search(
+                regular._regular_solutions(
+                    SearchNode("start", 0, 0),
+                    "meeting",
+                    make_budgeted_link_reader(
+                        self.make_reader(graph, regular_calls), budget
+                    ),
+                    await self.bind_static_target(scorer, SearchNode("meeting", 0, 0)),
+                )
             )
-            children, exhausted = await GeneralizedShortestPathSearch._expand_batch(
-                (SearchNode("first", 0.0, 0), SearchNode("second", 0.0, 0)),
-                reader,
-            )
+            self.assertLessEqual(len(regular_calls), budget)
+            self.assertEqual(result is not None, budget >= 2)
 
-        self.assertTrue(exhausted)
-        self.assertEqual([child.word for child in children], ["child"])
-        self.assertEqual(batches, [("first",)])
+            # Both lanes debit the same local counter rather than receiving separate budgets.
+            collide_calls: list[str] = []
+            roots = NodePair(SearchNode("start", 0, 0), SearchNode("goal", 0, 0))
+            result = await collide._run_search(
+                collide._collide_solutions(
+                    roots,
+                    make_budgeted_link_reader(
+                        self.make_reader(graph, collide_calls), budget
+                    ),
+                    await self.bind_static_target(scorer, roots.target),
+                    await self.bind_static_target(scorer, roots.start),
+                )
+            )
+            self.assertLessEqual(len(collide_calls), budget)
+            self.assertEqual(result is not None, budget >= 3)
+
+        # Zero-budget public operations avoid both database sessions and model preparation.
+        with patch("search_agent.search.search.ASYNC_SESSION_MAKER") as sessions:
+            self.assertIsNone(
+                await regular.search_regular("start", "meeting", max_expansions=0)
+            )
+            self.assertIsNone(
+                await collide.search_collide("start", "goal", max_expansions=0)
+            )
+            self.assertIsNotNone(
+                await regular.search_regular("start", "start", max_expansions=0)
+            )
+            self.assertIsNotNone(
+                await collide.search_collide("start", "start", max_expansions=0)
+            )
+            self.assertIsNone(
+                await regular.search_regular("start", "meeting", timeout_seconds=0)
+            )
+            self.assertIsNone(
+                await collide.search_collide("start", "goal", timeout_seconds=0)
+            )
+            sessions.assert_not_called()
+
+    async def test_exhausted_reader_rejects_all_later_calls(self) -> None:
+        """The final partial batch is returned, then repeated calls raise without reading."""
+        lookup = AsyncMock(return_value={"first": (SearchEdge("child"),)})
+        reader = make_budgeted_link_reader(lookup, 1)
+        self.assertEqual(
+            await reader(("first", "second")), {"first": (SearchEdge("child"),)}
+        )
+        for words in (("third",), ("first",), ()):
+            with self.assertRaises(ExpansionBudgetExhausted):
+                await reader(words)
+        lookup.assert_awaited_once_with(("first",))
+
+    async def test_timeout_preserves_incumbent_and_external_cancellation_propagates(
+        self,
+    ) -> None:
+        """A blocked later read retains the known route; cancellation remains the caller's signal."""
+        import asyncio
+
+        scorer = StaticQueueScorer({})
+
+        async def lookup(words, *, session, edge_constraints):
+            """Find one route immediately, then wait while exploring a possible improvement."""
+            if "start" in words:
+                return {"start": (SearchEdge("goal", 5), SearchEdge("detour"))}
+            await asyncio.sleep(10)
+            return {}
+
+        # Reporting a retained route must notify the observer exactly once in either mode.
+        regular_observer, collide_observer = MagicMock(), MagicMock()
+        algorithm = RegularShortestPathSearch(
+            scorer, link_lookup=lookup, solution_found_callback=regular_observer
+        )
+        collide = CollideShortestPathSearch(
+            scorer, link_lookup=lookup, solution_observer=collide_observer
+        )
+        for operation, observer in (
+            (algorithm.search_regular, regular_observer),
+            (collide.search_collide, collide_observer),
+        ):
+            result = await operation("start", "goal", timeout_seconds=0.02)
+            self.assertIsNotNone(result)
+            assert result is not None
+            self.assertEqual(result.start_path, ("start", "goal"))
+            observer.assert_called_once_with()
+
+        # A solution must reach the runner before scoring other children can time out.
+        async def delayed_score(nodes: Collection[SearchNode]) -> NodeScores:
+            """Block when scoring a continuation admitted alongside the target route."""
+            if any(node.word == "detour" for node in nodes):
+                await asyncio.sleep(10)
+            return {node: node.cost for node in nodes}
+
+        with patch.object(scorer, "bind_target", return_value=delayed_score):
+            for operation in (algorithm.search_regular, collide.search_collide):
+                result = await operation("start", "goal", timeout_seconds=0.02)
+                self.assertIsNotNone(result)
+                assert result is not None
+                self.assertEqual(result.start_path, ("start", "goal"))
+
+        # An outer library timeout must not be mistaken for this operation's own limit.
+        with self.assertRaises(TimeoutError):
+            async with asyncio.timeout(0.02):
+                await algorithm.search_regular("start", "goal")
+
+        # Lookup failures must propagate even when they use the same exception as a timer.
+        async def failing_lookup(words, *, session, edge_constraints):
+            """Find a route, then fail while searching for an improvement."""
+            if "start" in words:
+                return {"start": (SearchEdge("goal", 5), SearchEdge("detour"))}
+            raise TimeoutError("lookup failed")
+
+        failing = RegularShortestPathSearch(scorer, link_lookup=failing_lookup)
+        with self.assertRaisesRegex(TimeoutError, "lookup failed"):
+            await failing.search_regular("start", "goal", timeout_seconds=1)
 
     async def test_expansion_reads_a_popped_batch_at_once(self) -> None:
         """One link-reader call serves every node in a popped batch."""
@@ -284,20 +449,16 @@ class SearchInvariantTests(unittest.IsolatedAsyncioTestCase):
 
         async def read_links(
             words: Sequence[str],
-        ) -> tuple[dict[str, tuple[SearchEdge, ...]], bool]:
+        ) -> dict[str, tuple[SearchEdge, ...]]:
             word_batch = tuple(words)
             batches.append(word_batch)
-            return (
-                {word: (SearchEdge(f"{word}-child"),) for word in word_batch},
-                False,
-            )
+            return {word: (SearchEdge(f"{word}-child"),) for word in word_batch}
 
-        children, exhausted = await GeneralizedShortestPathSearch._expand_batch(
+        children = await RegularShortestPathSearch._expand_batch(
             (SearchNode("first", 0.0, 0), SearchNode("second", 0.0, 0)),
             read_links,
         )
 
-        self.assertFalse(exhausted)
         self.assertEqual(batches, [("first", "second")])
         self.assertEqual(
             [child.word for child in children],
@@ -312,7 +473,7 @@ class SearchInvariantTests(unittest.IsolatedAsyncioTestCase):
             "left": (SearchEdge("meeting", 1.0),),
             "right": (SearchEdge("meeting", 1.0),),
         }
-        priorities = {
+        queue_scores = {
             "start": 0.0,
             "target": 0.0,
             "early": 0.0,
@@ -325,22 +486,25 @@ class SearchInvariantTests(unittest.IsolatedAsyncioTestCase):
             SearchNode("target", 0.0, 0),
         )
 
-        # Even a regular-search lower-bound declaration cannot turn priorities
+        # Even a regular-search lower-bound declaration cannot turn queue scores
         # toward the opposite root into common-descendant solution bounds.
-        scorer = StaticPriorityScorer(priorities, is_lower_bound=True)
-        search = GeneralizedShortestPathSearch.best_first_search(
+        scorer = StaticQueueScorer(queue_scores, is_lower_bound=True)
+        search = CollideShortestPathSearch.best_first_search(
             scorer=scorer,
             max_cost=10.0,
         )
-        solution = await search._search_collide(
-            roots,
-            self.make_reader(graph),
-            await self.bind_static_target(scorer, roots.target),
-            await self.bind_static_target(scorer, roots.start),
-        )
+        solutions = [
+            solution
+            async for solution in search._collide_solutions(
+                roots,
+                make_budgeted_link_reader(self.make_reader(graph), 100),
+                await self.bind_static_target(scorer, roots.target),
+                await self.bind_static_target(scorer, roots.start),
+            )
+        ]
 
-        self.assertIsNotNone(solution)
-        assert solution is not None
+        self.assertEqual([solution.cost for solution in solutions], [9.0, 4.0])
+        solution = solutions[-1]
         self.assertEqual(solution.cost, 4.0)
         self.assertEqual(solution.start.word, "meeting")
         self.assertEqual(solution.target.word, "meeting")
@@ -391,49 +555,53 @@ class SearchInvariantTests(unittest.IsolatedAsyncioTestCase):
             "start": (SearchEdge("boundary", 1.0),),
             "boundary": (SearchEdge("target", 7.0),),
         }
-        scorer = StaticPriorityScorer(
+        scorer = StaticQueueScorer(
             {"boundary": 8.0},
             is_lower_bound=True,
         )
-        search = GeneralizedShortestPathSearch.best_first_search(scorer, max_cost=8.0)
+        search = RegularShortestPathSearch.best_first_search(scorer, max_cost=8.0)
         target = SearchNode("target", 0.0, 0)
 
-        result = await search._search_regular(
-            SearchNode("start", 0.0, 0),
-            target.word,
-            self.make_reader(graph, calls),
-            await self.bind_static_target(scorer, target),
+        result = await search._run_search(
+            search._regular_solutions(
+                SearchNode("start", 0.0, 0),
+                target.word,
+                make_budgeted_link_reader(self.make_reader(graph, calls), 100),
+                await self.bind_static_target(scorer, target),
+            )
         )
 
         self.assertIsNone(result)
         self.assertEqual(calls, ["start"])
 
     async def test_only_declared_regular_bounds_gate_priorities(self) -> None:
-        """An incumbent priority cutoff requires an admissible scorer."""
+        """An incumbent queue score cutoff requires an admissible scorer."""
         graph = {
             "start": (SearchEdge("target", 5.0), SearchEdge("detour", 1.0)),
             "detour": (SearchEdge("tail", 1.0),),
         }
         expansion_calls: dict[bool, list[str]] = {}
 
-        # A declared lower bound may drop the priority-five detour after finding
+        # A declared lower bound may drop the queue score-five detour after finding
         # an equal-cost incumbent; an ordering-only scorer keeps exploring it.
         for is_lower_bound in (True, False):
-            scorer = StaticPriorityScorer(
+            scorer = StaticQueueScorer(
                 {"detour": 5.0, "tail": 5.0},
                 is_lower_bound=is_lower_bound,
             )
-            search = GeneralizedShortestPathSearch.best_first_search(
+            search = RegularShortestPathSearch.best_first_search(
                 scorer=scorer,
                 max_cost=8.0,
             )
             calls: list[str] = []
             target = SearchNode("target", 0.0, 0)
-            result = await search._search_regular(
-                SearchNode("start", 0.0, 0),
-                target.word,
-                self.make_reader(graph, calls),
-                await self.bind_static_target(scorer, target),
+            result = await search._run_search(
+                search._regular_solutions(
+                    SearchNode("start", 0.0, 0),
+                    target.word,
+                    make_budgeted_link_reader(self.make_reader(graph, calls), 100),
+                    await self.bind_static_target(scorer, target),
+                )
             )
             self.assertIsNotNone(result)
             expansion_calls[is_lower_bound] = calls
@@ -444,19 +612,90 @@ class SearchInvariantTests(unittest.IsolatedAsyncioTestCase):
         # Production learned and embedding heuristics remain conservative unless
         # a caller explicitly establishes admissibility.
         self.assertFalse(
-            AStarScorer(LearnedCostHeuristic(AsyncMock(spec=WordPairPredictor))).is_regular_lower_bound
+            AStarScorer(
+                PredictedCostHeuristic(AsyncMock(spec=CostPredictor))
+            ).is_regular_lower_bound
         )
-        self.assertFalse(AStarScorer(WordEmbeddingHeuristic()).is_regular_lower_bound)
-        self.assertTrue(AStarScorer(WordEmbeddingHeuristic(is_admissible=True)).is_regular_lower_bound)
+        self.assertFalse(
+            AStarScorer(WordEmbeddingSimilarityHeuristic()).is_regular_lower_bound
+        )
+        self.assertTrue(
+            AStarScorer(
+                WordEmbeddingSimilarityHeuristic(is_admissible=True)
+            ).is_regular_lower_bound
+        )
 
-    def test_negative_expansion_budget_is_rejected(self) -> None:
-        """The database-reader boundary rejects a negative word budget."""
+    async def test_negative_expansion_budget_is_rejected(self) -> None:
+        """The algorithm rejects invalid budgets before calling a reader."""
+        scorer = StaticQueueScorer({})
+        search = RegularShortestPathSearch(scorer)
+        reader = AsyncMock()
         with self.assertRaises(ValueError):
-            make_budgeted_link_reader(
-                AsyncSession(),
-                max_expansions=-1,
-                edge_constraints=EdgeConstraints(),
+            await search._run_search(
+                search._regular_solutions(
+                    SearchNode("start", 0, 0),
+                    "target",
+                    make_budgeted_link_reader(reader, -1),
+                    await self.bind_static_target(scorer, SearchNode("target", 0, 0)),
+                )
             )
+        reader.assert_not_awaited()
+        for timeout in (-1, math.nan):
+            with self.assertRaises(ValueError):
+                await search.search_regular("start", "start", timeout_seconds=timeout)
+
+
+def test_benchmark_csv_restores_typed_results_and_rejects_invalid_modes(
+    tmp_path: Path,
+) -> None:
+    """CSV preserves nullable values, JSON paths and literal strings without casts."""
+    from dataclasses import replace
+
+    import pytest
+    from pydantic import ValidationError
+
+    from search_agent.search.benchmark import (
+        BenchmarkResult,
+        read_benchmark_results,
+        write_csv,
+    )
+
+    # Include commas and Unicode in path words to exercise the owned CSV/JSON format.
+    result = BenchmarkResult(
+        stage="screening",
+        mode="regular",
+        profile="test",
+        algorithm="uniform",
+        max_cost=8,
+        lemmatized=True,
+        lexical_fields="",
+        available_pos="NOUN",
+        start_word="a,b",
+        target_word="café",
+        status="success",
+        start_path=("a,b", "café"),
+        target_path=None,
+        start_links=1,
+        target_links=None,
+        combined_links=1,
+        exact_cost=1,
+        optimality=1,
+        duration_ms=0.25,
+        error=None,
+    )
+    path = tmp_path / "results.csv"
+    write_csv(
+        [result, replace(result, status="error", start_path=None, error="failed")], path
+    )
+    assert read_benchmark_results(path) == [
+        result,
+        replace(result, status="error", start_path=None, error="failed"),
+    ]
+
+    # Malformed external values must fail validation rather than be hidden by casts.
+    path.write_text(path.read_text().replace('"regular"', '"invalid"'))
+    with pytest.raises(ValidationError):
+        read_benchmark_results(path)
 
 
 if __name__ == "__main__":

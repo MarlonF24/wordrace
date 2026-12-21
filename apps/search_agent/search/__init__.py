@@ -6,27 +6,27 @@ from search_agent.search.contracts import (
     CollideSearchResult,
     EdgeConstraints,
     RegularSearchResult,
-    SearchAlgorithm,
+    SearchAlgorithms,
 )
 from search_agent.search.igraph_search import IgraphSearch
 from search_agent.search.scoring import (
     AStarScorer,
     BreadthFirstScorer,
     DepthFirstScorer,
-    WordEmbeddingHeuristic,
     GreedyScorer,
     Heuristic,
     InformedScorer,
-    LearnedCostHeuristic,
+    PredictedCostHeuristic,
     RandomScorer,
     Scorer,
     SearchNode,
-    UninformedScorer,
     UniformCostScorer,
-    cosine_similarity,
+    UninformedScorer,
+    WordEmbeddingSimilarityHeuristic,
 )
 from search_agent.search.search import (
-    GeneralizedShortestPathSearch,
     MIN_EDGE_COST,
+    CollideShortestPathSearch,
+    RegularShortestPathSearch,
     SearchEdge,
 )

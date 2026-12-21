@@ -1,4 +1,4 @@
-"""Assign priorities to discovered word paths before graph search expands them.
+"""Assign queue scores to discovered word paths before graph search expands them.
 
 A scorer decides which queued path to try first; it does not supply graph edges.
 Smaller numeric scores are processed first. A heuristic estimates remaining
@@ -26,24 +26,18 @@ from search_agent.db import (
     Embeddings,
 )
 from search_agent.search.contracts import EdgeConstraints, SearchPolicy
-from search_agent.search.deep_learn.features.embeddings import (
-    get_semantic_embedding,
+from search_agent.search.deep_learn.features.language.lookup import (
     get_semantic_embeddings,
 )
+from search_agent.search.deep_learn.features.language.vectors import cosine_similarity
 
 if TYPE_CHECKING:
-    from search_agent.search.deep_learn.serving.predictor import WordPairPredictor
+    from search_agent.search.deep_learn.serving.predictor import CostPredictor
 
 
-type SimilarityFunc = Callable[
-    [Float[np.ndarray, "... dims"], Float[np.ndarray, "... dims"]],
-    Float[np.ndarray, " ..."],
-]
 type NodeScores = dict[SearchNode, float]
 type TargetBoundScorer = Callable[[Collection[SearchNode]], Awaitable[NodeScores]]
 
-
-COSINE_NORM_EPSILON = 1e-12
 
 _GLOBAL_MEAN_CACHE: dict[int, Float[np.ndarray, " dims"]] = {}
 
@@ -101,7 +95,7 @@ class SearchNode(NamedTuple):
 
 
 class Scorer(ABC):
-    """Assign priorities that determine which candidate paths are searched first.
+    """Assign queue scores that determine which candidate paths are searched first.
 
     Lower scores are searched first. Bind the target once per search, then use
     the returned callable to score groups of candidate nodes against that target.
@@ -133,12 +127,14 @@ class Scorer(ABC):
 
     @property
     def is_regular_lower_bound(self) -> bool:
-        """Return whether priorities lower-bound regular solution cost."""
+        """Return whether queue scores lower-bound regular solution cost."""
         return False
 
     def __repr__(self) -> str:
         """Return the scorer name and its configured options."""
-        options = f" ({', '.join(self.options_display)})" if self.options_display else ""
+        options = (
+            f" ({', '.join(self.options_display)})" if self.options_display else ""
+        )
         return f"{self.__class__.__name__}{options}"
 
 
@@ -147,7 +143,7 @@ class UninformedScorer(Scorer):
 
     @abstractmethod
     def score_node(self, node: SearchNode) -> float:
-        """Return the expansion priority for one node."""
+        """Return the expansion queue score for one node."""
 
     async def score_nodes(
         self,
@@ -160,7 +156,7 @@ class UninformedScorer(Scorer):
             nodes: Candidate SearchNode paths to pass through score_node.
 
         Returns:
-            One numeric priority per supplied node.
+            One numeric queue score per supplied node.
         """
         return {node: self.score_node(node) for node in nodes}
 
@@ -175,8 +171,8 @@ class UninformedScorer(Scorer):
 
         Args:
             target: Fixed endpoint required by Scorer's interface; unused here.
-            session: Search database session; unused by uninformed priorities.
-            edge_constraints: Game rules; unused because priority depends only on the
+            session: Search database session; unused by uninformed queue scores.
+            edge_constraints: Game rules; unused because queue score depends only on the
                 node.
 
         Returns:
@@ -200,32 +196,32 @@ class UniformCostScorer(UninformedScorer):
 
 
 class RandomScorer(UninformedScorer):
-    """Expand nodes according to independent random priorities."""
+    """Expand nodes according to independent random queue scores."""
 
     def score_node(self, node: SearchNode) -> float:
-        """Return a random priority, ignoring node content."""
+        """Return a random queue score, ignoring node content."""
         del node
         return float(np.random.rand())
 
 
 class DepthBasedScorer(UninformedScorer):
-    """Convert search-node path depth into an expansion priority."""
+    """Convert search-node path depth into an expansion queue score."""
 
     @final
     def score_node(self, node: SearchNode) -> float:
-        """Return the configured priority for the node's depth."""
+        """Return the configured queue score for the node's depth."""
         return self.score_depth(node.depth)
 
     @abstractmethod
     def score_depth(self, depth: int) -> float:
-        """Return the priority assigned to one path depth."""
+        """Return the queue score assigned to one path depth."""
 
 
 class BreadthFirstScorer(DepthBasedScorer):
     """Expand shallow nodes before deep nodes."""
 
     def score_depth(self, depth: int) -> float:
-        """Return increasing priority as depth increases."""
+        """Return increasing queue score as depth increases."""
         return float(depth)
 
 
@@ -233,7 +229,7 @@ class DepthFirstScorer(DepthBasedScorer):
     """Expand deep nodes before shallow nodes."""
 
     def score_depth(self, depth: int) -> float:
-        """Return decreasing priority as depth increases."""
+        """Return decreasing queue score as depth increases."""
         return -float(depth)
 
 
@@ -256,32 +252,10 @@ class Heuristic(Scorer):
         self.is_admissible = is_admissible
 
 
-def cosine_similarity(
-    candidate_embeddings: Float[np.ndarray, "... dims"],
-    target_embedding: Float[np.ndarray, " dims"],
-) -> Float[np.ndarray, " ..."]:
-    """Measure the alignment of each candidate meaning vector with the target.
-
-    Args:
-        candidate_embeddings: Two-dimensional array with one candidate embedding per row.
-        target_embedding: One target vector with the same number of columns.
-
-    Returns:
-        Similarity per row: aligned nonzero vectors approach 1, opposite directions
-        approach -1. A small denominator offset prevents division by zero.
-    """
-    # Compare vector direction rather than raw vector magnitude.
-    dot_products = np.dot(candidate_embeddings, target_embedding)
-    norms = np.linalg.norm(candidate_embeddings, axis=1) * np.linalg.norm(target_embedding)
-    return dot_products / (norms + COSINE_NORM_EPSILON)
-
-
-class WordEmbeddingHeuristic(Heuristic):
+class WordEmbeddingSimilarityHeuristic(Heuristic):
     """Order words by scoring on embeddings with the embedding of the target word.
 
     Attributes:
-        similarity_func: Vectorized function taking an array of candidate embeddings and one target embedding and returning a similarity .
-        Larger returned values must mean greater similarity.
         use_global_mean: Subtract a cached database-sample mean from both endpoint
             vectors before comparison, when true.
         not_found_value: Score for a candidate without a stored embedding, normally
@@ -291,7 +265,6 @@ class WordEmbeddingHeuristic(Heuristic):
 
     def __init__(
         self,
-        similarity_func: SimilarityFunc = cosine_similarity,
         use_global_mean: bool = False,
         not_found_value: float = float("inf"),
         is_admissible: bool = False,
@@ -306,7 +279,6 @@ class WordEmbeddingHeuristic(Heuristic):
             is_admissible: Whether scores lower-bound regular remaining cost.
         """
         super().__init__(is_admissible=is_admissible)
-        self.similarity_func = similarity_func
         self.use_global_mean = use_global_mean
         self.not_found_value = not_found_value
 
@@ -314,7 +286,6 @@ class WordEmbeddingHeuristic(Heuristic):
     def options_display(self) -> list[str]:
         """Return similarity options used in search displays."""
         return [
-            self.similarity_func.__name__,
             f"GlobalMean: {self.use_global_mean}",
         ]
 
@@ -335,10 +306,8 @@ class WordEmbeddingHeuristic(Heuristic):
             Float32 target vector prepared for repeated similarity comparisons.
         """
         # Prepare one float32 target vector for repeated candidate comparisons.
-        embedding = np.asarray(
-            await get_semantic_embedding(session, word),
-            dtype=np.float32,
-        )
+        embedding = (await get_semantic_embeddings(session, [word]))[0][1]
+
         return embedding - global_mean if global_mean is not None else embedding
 
     async def _score_nodes(
@@ -378,9 +347,12 @@ class WordEmbeddingHeuristic(Heuristic):
             if global_mean is not None:
                 embeddings = embeddings - global_mean
 
-            similarities = self.similarity_func(embeddings, target_embedding)
+            similarities = cosine_similarity(embeddings, target_embedding)
             word_scores.update(
-                {word: -float(similarity) for word, similarity in zip(found_words, similarities)}
+                {
+                    word: -float(similarity)
+                    for word, similarity in zip(found_words, similarities)
+                }
             )
 
         word_scores[target.word] = 0.0
@@ -401,7 +373,7 @@ class WordEmbeddingHeuristic(Heuristic):
                 heuristic compares word meaning without inspecting allowed graph edges.
 
         Returns:
-            Async scorer mapping each supplied SearchNode to a numeric priority.
+            Async scorer mapping each supplied SearchNode to a numeric queue score.
         """
         del edge_constraints
         global_mean = await get_global_mean(session) if self.use_global_mean else None
@@ -433,12 +405,11 @@ class WordEmbeddingHeuristic(Heuristic):
         return score_nodes
 
 
-class LearnedCostHeuristic(Heuristic):
-    """Convert word-pair predictions into priorities for discovered paths.
+class PredictedCostHeuristic(Heuristic):
+    """Convert word-pair predictions into queue scores for discovered paths.
 
     Attributes:
-        predictor: Prepared object that accepts words and game rules. Its caller
-            selects and loads the model before constructing this heuristic.
+        predictor: Prepared object that accepts words and game rules.
         not_found_value: Priority for words omitted by the predictor.
         unreachable_penalty: Cost added in proportion to predicted unreachability.
         is_admissible: Caller promise that scores lower-bound true remaining cost.
@@ -447,7 +418,7 @@ class LearnedCostHeuristic(Heuristic):
 
     def __init__(
         self,
-        predictor: WordPairPredictor,
+        predictor: CostPredictor,
         not_found_value: float = float("inf"),
         unreachable_penalty: float = 0.0,
         is_admissible: bool = False,
@@ -455,14 +426,14 @@ class LearnedCostHeuristic(Heuristic):
         """Set the prediction provider and the rule for converting its outputs to costs.
 
         Args:
-            predictor: Object returning distances and reachability for word pairs.
+            predictor: Object returning remaining costs and reachability for word pairs.
                 Use SavedWordPredictor.load at the application's construction point
                 when the model is stored in a weight file or serving manifest.
             not_found_value: Priority when required prediction inputs are unavailable.
             unreachable_penalty: Multiplier of one minus the reachability probability.
-                Zero uses the distance estimate alone.
+                Zero uses the cost estimate alone.
             is_admissible: Whether the caller heuristic guarantees that the complete score
-                never exceeds the true remaining distance. Defaults to False.
+                never exceeds the true remaining cost. Defaults to False.
         """
         super().__init__(is_admissible=is_admissible)
         self.predictor = predictor
@@ -489,17 +460,19 @@ class LearnedCostHeuristic(Heuristic):
         zero even when its prediction inputs are unavailable.
         """
         # Prepare the prediction provider once for all batches in this search.
-        predict = await self.predictor.bind_target(target.word, session, edge_constraints)
+        target_bound_predictor = await self.predictor.bind_target(
+            target.word, session, edge_constraints
+        )
 
         async def score_nodes(nodes: Collection[SearchNode]) -> NodeScores:
-            """Convert remaining distances and reachability into path priorities."""
+            """Convert remaining costs and reachability into path queue scores."""
             if not nodes:
                 return {}
 
-            # Clip distances because the estimated number of moves cannot be negative.
-            predictions = await predict({node.word for node in nodes})
+            # Clip estimated remaining costs to zero before adding the reachability penalty.
+            predictions = await target_bound_predictor({node.word for node in nodes})
             scores = {
-                word: max(0.0, result.distance)
+                word: max(0.0, result.cost)
                 + self.unreachable_penalty * (1.0 - result.reachable_probability)
                 for word, result in predictions.items()
             }
@@ -518,7 +491,7 @@ class InformedScorer(Scorer):
     """
 
     def __init__(self, heuristic: Heuristic):
-        """Store the estimate provider used by this priority formula.
+        """Store the estimate provider used by this queue score formula.
 
         Args:
             heuristic: Target-dependent scorer to prepare and call for each candidate
@@ -533,7 +506,7 @@ class InformedScorer(Scorer):
         target: SearchNode,
         heuristic_score: float,
     ) -> float:
-        """Calculate the subclass's final queue priority for one path.
+        """Calculate the subclass's final queue score for one path.
 
         Args:
             node: Candidate path, including its accumulated cost and depth.
@@ -541,7 +514,7 @@ class InformedScorer(Scorer):
             heuristic_score: Prepared heuristic's estimate for node relative to target.
 
         Returns:
-            Numeric priority; smaller values are expanded first.
+            Numeric queue score; smaller values are expanded first.
         """
 
     def _combine_scores(
@@ -550,7 +523,7 @@ class InformedScorer(Scorer):
         target: SearchNode,
         heuristic_scores: NodeScores,
     ) -> NodeScores:
-        """Apply this scorer's priority formula to each prepared heuristic result.
+        """Apply this scorer's queue score formula to each prepared heuristic result.
 
         Args:
             nodes: Candidate path versions to include in the result.
@@ -558,7 +531,7 @@ class InformedScorer(Scorer):
             heuristic_scores: Mapping containing an estimate for every supplied node.
 
         Returns:
-            NodeScores with final queue priorities, preserving each path version as a
+            NodeScores with final queue scores, preserving each path version as a
             key.
         """
         return {
@@ -576,7 +549,7 @@ class InformedScorer(Scorer):
         session: AsyncSession,
         edge_constraints: EdgeConstraints,
     ) -> TargetBoundScorer:
-        """Prepare the heuristic once and wrap its outputs in the priority formula.
+        """Prepare the heuristic once and wrap its outputs in the queue score formula.
 
         Args:
             target: Fixed endpoint to which candidate words are compared.
@@ -585,7 +558,7 @@ class InformedScorer(Scorer):
             edge_constraints: Rules supplied to heuristics that encode graph settings.
 
         Returns:
-            Async batch scorer producing final queue priorities rather than raw
+            Async batch scorer producing final queue scores rather than raw
             estimates.
         """
         heuristic_scorer = await self.heuristic.bind_target(
@@ -603,7 +576,7 @@ class InformedScorer(Scorer):
                 nodes: Candidate path versions ordered for one scoring batch.
 
             Returns:
-                One final expansion priority per node.
+                One final expansion queue score per node.
             """
             heuristic_scores = await heuristic_scorer(nodes)
             return self._combine_scores(
@@ -634,7 +607,7 @@ class GreedyScorer(InformedScorer):
         Args:
             node: Candidate path; its accumulated cost is intentionally unused.
             target: Fixed comparison endpoint; unused in this formula.
-            heuristic_score: Estimate returned unchanged as the expansion priority.
+            heuristic_score: Estimate returned unchanged as the expansion queue score.
         """
         del node, target
         return heuristic_score
@@ -680,6 +653,8 @@ class AStarScorer(InformedScorer):
         Args:
             node: Candidate path whose already-spent cost is included.
             target: Scoring endpoint whose accumulated cost is also included.
+                For the regular search target.cost is zero.
+                In the collide mode, target.cost will be the cost of the second root node to the target node.
             heuristic_score: Remaining-cost estimate before heuristic_weight is applied.
 
         Returns:
@@ -689,7 +664,7 @@ class AStarScorer(InformedScorer):
 
     @property
     def is_regular_lower_bound(self) -> bool:
-        """Return whether priorities lower-bound regular solution cost."""
+        """Return whether queue scores lower-bound regular solution cost."""
         return self.heuristic.is_admissible and self.heuristic_weight <= 1.0
 
     @property
@@ -703,7 +678,7 @@ class AStarScorer(InformedScorer):
 
 
 def make_policy_scorer(heuristic: Heuristic, policy: SearchPolicy) -> Scorer:
-    """Construct the declared priority rule, avoiding unused model work at zero weight."""
+    """Construct the declared queue score rule, avoiding unused model work at zero weight."""
     if policy.heuristic_weight == 0:
         return UniformCostScorer()
     match policy.ordering:

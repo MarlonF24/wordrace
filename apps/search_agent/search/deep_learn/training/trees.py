@@ -1,4 +1,4 @@
-"""Fit boosted-tree distance/reachability estimators using fixed data partitions."""
+"""Fit boosted-tree cost/reachability estimators using fixed data partitions."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from sklearn.linear_model import Ridge
 
 from search_agent.search.deep_learn.artifacts import metrics_json, sha256_file
 from search_agent.search.deep_learn.data.loaders import CostDataModule
-from search_agent.search.deep_learn.features.language import (
+from search_agent.search.deep_learn.features.schema import (
     COST_FEATURE_COUNT,
     COST_FEATURE_SLICES,
     FeatureGroup,
@@ -42,8 +42,8 @@ class TreeSettings(BaseSettings):
             More leaves allow the tree to distinguish more combinations of inputs.
         iterations: Maximum boosting rounds, with validation-based early stopping.
         seed: Random seed supplied to both estimators.
-        family: Distance regressor. All families use the same reachability classifier.
-        loss: Distance objective used by boosting.
+        family: Cost regressor. All families use the same reachability classifier.
+        loss: Cost objective used by boosting.
         language: Include the three scalar language similarities alongside rules/graph.
         ridge_alpha: Strength of L2 regularization for the ridge comparison.
     """
@@ -87,20 +87,20 @@ def fit_trees(settings: TreeSettings) -> None:
     # Explicit goal-held-out validation prevents internal random stopping splits from leaking targets.
     match settings.family:
         case "boosting":
-            distance = HistGradientBoostingRegressor(
+            cost_regressor = HistGradientBoostingRegressor(
                 loss=settings.loss,
                 max_iter=settings.iterations,
                 max_leaf_nodes=settings.leaves,
                 random_state=settings.seed,
             )
-            distance.fit(
+            cost_regressor.fit(
                 selected[reachable_train],
                 labels[reachable_train],
                 X_val=selected[reachable_validation],
                 y_val=labels[reachable_validation],
             )
         case "extra_trees":
-            distance = ExtraTreesRegressor(
+            cost_regressor = ExtraTreesRegressor(
                 n_estimators=64,
                 max_depth=16,
                 min_samples_leaf=16,
@@ -108,10 +108,10 @@ def fit_trees(settings: TreeSettings) -> None:
                 n_jobs=1,
                 random_state=settings.seed,
             )
-            distance.fit(selected[reachable_train], labels[reachable_train])
+            cost_regressor.fit(selected[reachable_train], labels[reachable_train])
         case "ridge":
-            distance = Ridge(alpha=settings.ridge_alpha)
-            distance.fit(selected[reachable_train], labels[reachable_train])
+            cost_regressor = Ridge(alpha=settings.ridge_alpha)
+            cost_regressor.fit(selected[reachable_train], labels[reachable_train])
     classifier = HistGradientBoostingClassifier(
         max_iter=settings.iterations,
         max_leaf_nodes=settings.leaves,
@@ -124,7 +124,7 @@ def fit_trees(settings: TreeSettings) -> None:
         y_val=labels[validation] >= 0,
     )
     bundle = TreeBundle(
-        distance=distance,
+        cost_regressor=cost_regressor,
         reachability=classifier,
         columns=columns,
         structural_width=features.shape[1] - COST_FEATURE_COUNT,
@@ -155,7 +155,7 @@ def fit_trees(settings: TreeSettings) -> None:
                 if settings.data.structural_path
                 else None,
                 "structural_schema": data.structural_schema,
-                "regression_rounds": getattr(distance, "n_iter_", None),
+                "regression_rounds": getattr(cost_regressor, "n_iter_", None),
                 "classification_rounds": classifier.n_iter_,
             },
             indent=2,

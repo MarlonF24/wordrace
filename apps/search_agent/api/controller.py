@@ -14,29 +14,37 @@ from search_agent.search import (
     EdgeConstraints,
     IgraphSearch,
     RegularSearchResult,
-    SearchAlgorithm,
+    SearchAlgorithms,
 )
+from search_agent.search.contracts import LookupWord
 
 
-def _build_search_algorithm() -> SearchAlgorithm:
+def _build_search_algorithm() -> SearchAlgorithms:
     """Construct the configured route search implementation."""
     # Construct only the selected algorithm and pass prepared objects to its scorer.
     match ENV.search_algorithm:
         case "igraph":
-            return IgraphSearch()
+            algorithm = IgraphSearch()
+            return SearchAlgorithms(algorithm, algorithm)
         case "learned":
             import torch
 
             from search_agent.search.deep_learn.serving.predictor import (
-                SavedWordPredictor,
+                LearnedCostPredictor,
             )
 
-            predictor = SavedWordPredictor.load(
+            predictor = LearnedCostPredictor.load(
                 ENV.search_model_path, torch.device("cpu")
             )
-            from search_agent.search.learned_search import LearnedSearch
+            from search_agent.search.deep_learn.serving.config import ServingManifest
+            from search_agent.search.learned_search import build_learned_search
 
-            return LearnedSearch(predictor, predictor.policies)
+            return build_learned_search(
+                predictor,
+                ServingManifest.model_validate_json(
+                    ENV.search_model_path.read_text()
+                ).search,
+            )
         case _:
             assert_never(ENV.search_algorithm)
 
@@ -61,16 +69,17 @@ class SearchRequest(BaseModel):
     """Request a route using persisted game endpoints and legal-link rules.
 
     Attributes:
-        start: Initial word for the first lane. Search implementations lowercase it
-            but do not derive its lemma; the game resolves that before requesting.
+        start: Initial word for the first lane. LookupWord converts it to lowercase.
+            The game resolves its base form before requesting when needed.
         target: Destination in regular mode, or initial word of the second lane in
-            collide mode. It is not necessarily the meeting word in collide mode.
+            collide mode. LookupWord converts it to lowercase. It is not necessarily
+            the meeting word in collide mode.
         constraints: Which displayed/base-form links, dictionary sections, and token
             parts of speech may be followed. See `EdgeConstraints` for their meaning.
     """
 
-    start: str
-    target: str
+    start: LookupWord
+    target: LookupWord
     constraints: EdgeConstraints
 
 
@@ -99,7 +108,7 @@ async def search(request: SearchRequest) -> RegularSearchResult:
     Raises:
         HTTPException: Status 404 when the configured search finds no route.
     """
-    result = await search_algorithm.search_regular(
+    result = await search_algorithm.regular.search_regular(
         request.start,
         request.target,
         edge_constraints=request.constraints,
@@ -139,7 +148,7 @@ async def collide_search(request: SearchRequest) -> CollideSearchResult:
     Raises:
         HTTPException: Status 404 when the configured search finds no meeting paths.
     """
-    result = await search_algorithm.search_collide(
+    result = await search_algorithm.collide.search_collide(
         request.start,
         request.target,
         edge_constraints=request.constraints,

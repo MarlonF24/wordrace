@@ -1,10 +1,10 @@
-"""Define how distance and reachability errors train a word-pair model.
+"""Define how cost and reachability errors train a word-pair model.
 
-A reachable pair has a nonnegative distance label. -1 means unreachable. Only
-reachable pairs contribute to distance regression. All pairs contribute to the
-binary reachability loss. Training can give rare distances more weight, while
-`DistanceMacroMAE` separately measures how well each observed distance group
-is predicted. Distance weights must be fitted on training labels only.
+A reachable pair has a nonnegative cost label. -1 means unreachable. Only
+reachable pairs contribute to cost regression. All pairs contribute to the
+binary reachability loss. Training can give rare costs more weight, while
+`CostGroupMAE` separately measures how well each observed cost group
+is predicted. Cost weights must be fitted on training labels only.
 """
 
 from __future__ import annotations
@@ -16,99 +16,100 @@ from pydantic import BaseModel, Field, NonNegativeFloat
 from torch import Tensor, nn
 from torchmetrics import Metric
 
-from search_agent.search.deep_learn.models.outputs import CostPrediction
+from search_agent.search.deep_learn.models.outputs import (
+    CategoricalCostPredictionBatch,
+    CostPredictionBatch,
+)
 
-# Group distances of 16 or more when counting rare distances. The distance
+# Group costs of 16 or more when counting rare costs. The cost
 # regression still compares predictions with their original, uncapped labels.
-DISTANCE_BIN_MAX = 16
+COST_BIN_MAX = 16
 
 
 class ObjectiveSettings(BaseModel, extra="forbid", frozen=True):
     """Choose which prediction mistakes contribute to training and how much they matter.
 
-    A loss is a numeric penalty that training tries to reduce. Distance prediction,
+    A loss is a numeric penalty that training tries to reduce. Cost prediction,
     reachability prediction and comparisons between next moves contribute separate
     penalties. Their weight settings multiply each penalty before adding them.
 
     Attributes:
         regression: "smooth_l1" uses a quadratic error near zero and linear growth
-            for errors of at least one move. "mse" squares every distance error and
+            for errors of at least one cost unit. "mse" squares every cost error and
             therefore penalizes large mistakes more strongly.
-        balance_distances: Give rare training-distance bins more weight. False gives
+        balance_costs: Give rare training-cost bins more weight. False gives
             each reachable training row equal weight.
-        max_distance_weight: Upper limit for the rare-distance multiplier, at least
+        max_cost_weight: Upper limit for the rare-cost multiplier, at least
             one. The uncapped multiplier is sqrt(largest_bin_count / this_bin_count).
         reachability_weight: Multiplier for binary reachability loss before adding
-            it to distance loss. Zero leaves the classifier untrained, so its outputs
+            it to cost loss. Zero leaves the classifier untrained, so its outputs
             should not be interpreted as learned reachability estimates.
         balance_reachability: Upweight reachable rows when they are the minority
             within a batch. Uses max(unreachable_count / reachable_count, 1). It
             does not downweight reachable rows when they are the majority.
         regression_weight: Multiplier of the error between predicted and actual
-            move counts for reachable pairs. Lower values reduce this penalty
+            route costs for reachable pairs. Lower values reduce this penalty
             relative to the other training penalties.
-        distance_classification_weight: Multiplier of the penalty for assigning
-            low probability to the correct distance group. For example, a route of
+        cost_classification_weight: Multiplier of the penalty for assigning
+            low probability to the correct cost group. For example, a route of
             four moves should receive high probability in group 4. Requires
-            CostPrediction.distance_logits and ModelSettings.distance_categories.
+            CategoricalCostPredictionBatch.cost_logits and ModelSettings.cost_categories.
         ranking_weight: Multiplier of the penalty for predicting the wrong order
             between two legal next words from the same parent word. A next word
-            with a shorter true route should receive a smaller predicted distance.
+            with a shorter true route should receive a smaller predicted cost.
             Zero skips the extra predictions needed for these comparisons.
-        ranking_margin: Minimum desired difference between predicted distances
-            for two choices with unequal true distances. A value of 1 requires
-            the worse choice to have a predicted distance at least one move larger.
-            Equal true distances and unreachable choices contribute no ranking penalty.
+        ranking_margin: Minimum desired difference between predicted costs
+            for two choices with unequal true costs. A value of 1 requires
+            the worse choice to have a predicted cost at least one cost unit larger.
+            Equal true costs and unreachable choices contribute no ranking penalty.
     """
 
     regression: Literal["smooth_l1", "mse"] = "smooth_l1"
-    balance_distances: bool = False
-    max_distance_weight: Annotated[float, Field(ge=1)] = 4.0
+    balance_costs: bool = False
+    max_cost_weight: Annotated[float, Field(ge=1)] = 4.0
     reachability_weight: NonNegativeFloat = 0.5
     balance_reachability: bool = True
     regression_weight: NonNegativeFloat = 1.0
-    distance_classification_weight: NonNegativeFloat = 0.0
+    cost_classification_weight: NonNegativeFloat = 0.0
     ranking_weight: NonNegativeFloat = 0.0
     ranking_margin: NonNegativeFloat = 1.0
 
 
-def distance_weights(labels: Tensor, settings: ObjectiveSettings) -> Tensor:
-    """Calculate the fixed weight for each distance bin from training labels.
+def cost_group_weights(labels: Tensor, settings: ObjectiveSettings) -> Tensor:
+    """Calculate the fixed weight for each cost bin from training labels.
 
     Args:
         labels: Training label vector. Negative labels are excluded from counts.
-        settings: Whether to balance distances and how large weights may become.
+        settings: Whether to balance costs and how large weights may become.
 
     Returns:
-        A float tensor indexed by integer distances 0 through 15, with the last
-        index pooling 16 or more moves. Disabled balancing returns ones. Empty bins
+        A float tensor indexed by integer costs 0 through 15, with the last
+        index pooling costs of 16 or more. Disabled balancing returns ones. Empty bins
         use a count of one when calculating their bounded weight.
 
     Example:
-        If distance 4 appears 400 times and distance 7 appears 100 times, their
+        If cost 4 appears 400 times and cost 7 appears 100 times, their
         uncapped weights are 1 and 2. Validation/test frequencies must not enter
         this calculation.
     """
-    # Count only actual distances. Pool long routes without changing their labels.
-    reachable = labels[labels >= 0].long().clamp_max(DISTANCE_BIN_MAX)
-    counts = torch.bincount(reachable, minlength=DISTANCE_BIN_MAX + 1).float()
-    # Equal row influence is the control. Rare-distance emphasis is optional.
-    if not settings.balance_distances:
+    # Count only actual costs. Pool long routes without changing their labels.
+    reachable = labels[labels >= 0].long().clamp_max(COST_BIN_MAX)
+    counts = torch.bincount(reachable, minlength=COST_BIN_MAX + 1).float()
+    # Equal row influence is the control. Rare-cost emphasis is optional.
+    if not settings.balance_costs:
         return torch.ones_like(counts)
     # Increase weights for rarer bins, limiting the influence of tiny groups.
     return (
-        (counts.max() / counts.clamp_min(1))
-        .sqrt()
-        .clamp_max(settings.max_distance_weight)
+        (counts.max() / counts.clamp_min(1)).sqrt().clamp_max(settings.max_cost_weight)
     )
 
 
-class DistanceObjective(nn.Module):
-    """Combine reachable-distance errors with binary reachability errors.
+class CostObjective(nn.Module):
+    """Combine reachable-cost errors with binary reachability errors.
 
     Attributes:
         settings: Loss choices and weighting rules from `ObjectiveSettings`.
-        weights: Fixed vector returned by `distance_weights`, stored as a model
+        weights: Fixed vector returned by `cost_group_weights`, stored as a model
             buffer so it follows device moves and is retained in full checkpoints.
     """
 
@@ -119,19 +120,19 @@ class DistanceObjective(nn.Module):
 
         Args:
             settings: Selects regression form and the reachability-loss multiplier.
-            weights: One multiplier for each distance bin, in `distance_weights` order.
+            weights: One multiplier for each cost bin, in `cost_group_weights` order.
                 These values are fixed during optimization, not learned parameters.
         """
         super().__init__()
         self.settings = settings
         self.register_buffer("weights", weights)
 
-    def forward(self, prediction: CostPrediction, labels: Tensor) -> Tensor:
+    def forward(self, prediction: CostPredictionBatch, labels: Tensor) -> Tensor:
         """Calculate one differentiable combined loss for a batch.
 
         Args:
-            prediction: Aligned distance estimates and raw reachability logits.
-            labels: Exact distance labels. -1 denotes an unreachable pair.
+            prediction: Aligned cost estimates and raw reachability logits.
+            labels: Exact cost labels. -1 denotes an unreachable pair.
 
         Returns:
             Weighted mean regression error plus `settings.reachability_weight` times
@@ -139,10 +140,10 @@ class DistanceObjective(nn.Module):
             An all-unreachable batch contributes zero regression loss without dividing
             by zero. Classification still uses all rows.
         """
-        # Use the fixed bin weights only on reachable rows. -1 is not a distance target.
+        # Use the fixed bin weights only on reachable rows. -1 is not a cost target.
         reachable = labels >= 0
-        weights = self.weights[labels.clamp(0, DISTANCE_BIN_MAX).long()] * reachable
-        # Choose how distance errors grow before averaging them with those weights.
+        weights = self.weights[labels.clamp(0, COST_BIN_MAX).long()] * reachable
+        # Choose how cost errors grow before averaging them with those weights.
         if self.settings.regression == "mse":
             errors = nn.functional.mse_loss(prediction.cost, labels, reduction="none")
         else:
@@ -160,21 +161,21 @@ class DistanceObjective(nn.Module):
         classification = nn.functional.binary_cross_entropy_with_logits(
             prediction.reachable_logit, reachable.float(), pos_weight=positive_weight
         )
-        # Train distance groups on reachable rows. Assign every distance at or above
+        # Train cost groups on reachable rows. Assign every cost at or above
         # the configured maximum to the final group.
         categorical = prediction.cost.sum() * 0
-        if self.settings.distance_classification_weight:
-            if prediction.distance_logits is None:
-                raise ValueError("Distance classification requires category logits.")
-            targets = labels.clamp(0, prediction.distance_logits.shape[-1] - 1).long()
+        if self.settings.cost_classification_weight:
+            if not isinstance(prediction, CategoricalCostPredictionBatch):
+                raise ValueError("Cost classification requires category logits.")
+            targets = labels.clamp(0, prediction.cost_logits.shape[-1] - 1).long()
             errors = nn.functional.cross_entropy(
-                prediction.distance_logits, targets, reduction="none"
+                prediction.cost_logits, targets, reduction="none"
             )
             categorical = (errors * weights).sum() / weights.sum().clamp_min(1)
         return (
             self.settings.regression_weight * regression
             + self.settings.reachability_weight * classification
-            + self.settings.distance_classification_weight * categorical
+            + self.settings.cost_classification_weight * categorical
         )
 
 
@@ -188,32 +189,32 @@ def legal_move_ranking_loss(
     """Penalize reversed ordering between two legal next words from one parent.
 
     Both rows must share the parent, goal and game rules. Generation records that
-    relationship. Only reachable comparisons with unequal distances contribute.
-    A gap of at least margin moves has zero loss. Regression still calibrates
+    relationship. Only reachable comparisons with unequal costs contribute.
+    A gap of at least margin cost units has zero loss. Regression still calibrates
     costs across different goals and search-frontier branches.
     """
-    # Ties carry no preferred ordering. Unreachable labels are not numeric distances.
+    # Ties carry no preferred ordering. Unreachable labels are not numeric costs.
     valid = (labels >= 0) & (partner_labels >= 0) & (labels != partner_labels)
     direction = (labels - partner_labels).sign()
     errors = nn.functional.relu(margin - direction * (cost - partner_cost))
     return (errors * valid).sum() / valid.sum().clamp_min(1)
 
 
-class DistanceMacroMAE(Metric):
-    """Give each observed distance group equal influence on the reported MAE.
+class CostGroupMAE(Metric):
+    """Give each observed cost group equal influence on the reported MAE.
 
-    MAE is mean absolute error in moves. Ordinary MAE weights each example equally.
-    This metric instead averages the MAE of the nonempty distance bins. Bins are
+    MAE is mean absolute error in cost units. Ordinary MAE weights each example equally.
+    This metric instead averages the MAE of the nonempty cost bins. Bins are
     0 through 15 and 16-or-more. Unreachable labels and empty bins are excluded.
 
     Attributes:
-        errors: Sum of absolute prediction errors for each distance bin.
+        errors: Sum of absolute prediction errors for each cost bin.
         counts: Number of reachable examples observed in each bin. Both states use
             float64 accumulation and are combined across workers by TorchMetrics.
 
     Example:
-        If distance-3 examples have MAE 1 and distance-7 examples have MAE 5, this
-        metric is 3 even when distance 3 occurs much more frequently.
+        If cost-3 examples have MAE 1 and cost-7 examples have MAE 5, this
+        metric is 3 even when cost 3 occurs much more frequently.
     """
 
     def __init__(self) -> None:
@@ -221,12 +222,12 @@ class DistanceMacroMAE(Metric):
         super().__init__()
         self.add_state(
             "errors",
-            default=torch.zeros(DISTANCE_BIN_MAX + 1, dtype=torch.float64),
+            default=torch.zeros(COST_BIN_MAX + 1, dtype=torch.float64),
             dist_reduce_fx="sum",
         )
         self.add_state(
             "counts",
-            default=torch.zeros(DISTANCE_BIN_MAX + 1, dtype=torch.float64),
+            default=torch.zeros(COST_BIN_MAX + 1, dtype=torch.float64),
             dist_reduce_fx="sum",
         )
 
@@ -234,8 +235,8 @@ class DistanceMacroMAE(Metric):
         """Accumulate errors and counts for reachable examples in one batch.
 
         Args:
-            predictions: Predicted distances, one per example, before rounding.
-            labels: Aligned exact distances, with negative values excluded. Values of
+            predictions: Predicted costs, one per example, before rounding.
+            labels: Aligned exact costs, with negative values excluded. Values of
                 16 or more share the final bin. Their original values still determine
                 the prediction error.
         """
@@ -243,7 +244,7 @@ class DistanceMacroMAE(Metric):
         reachable = labels >= 0
         membership = (
             nn.functional.one_hot(
-                labels.clamp(0, DISTANCE_BIN_MAX).long(), DISTANCE_BIN_MAX + 1
+                labels.clamp(0, COST_BIN_MAX).long(), COST_BIN_MAX + 1
             ).double()
             * reachable[:, None]
         )
@@ -253,6 +254,6 @@ class DistanceMacroMAE(Metric):
 
     def compute(self) -> Tensor:
         """Return equal-bin MAE, or NaN if no reachable rows were observed."""
-        # Average only observed bins so empty distances cannot artificially lower MAE.
+        # Average only observed bins so empty costs cannot artificially lower MAE.
         present = self.counts > 0
         return (self.errors[present] / self.counts[present]).mean().float()

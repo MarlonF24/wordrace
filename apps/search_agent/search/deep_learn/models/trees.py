@@ -16,7 +16,12 @@ from sklearn.ensemble import (
 )
 from sklearn.linear_model import Ridge
 
-from search_agent.search.deep_learn.models.outputs import CostPrediction
+from search_agent.search.deep_learn.features.schema import (
+    COST_FEATURE_SLICES,
+    FeatureGroup,
+)
+from search_agent.search.deep_learn.models.config import FeatureInputs
+from search_agent.search.deep_learn.models.outputs import CostPredictionBatch
 
 
 class TreeBundle(BaseModel):
@@ -24,7 +29,7 @@ class TreeBundle(BaseModel):
 
     Attributes:
         format_version: Version of the saved estimator fields.
-        distance: Regressor trained on reachable rows, in directed move units.
+        cost_regressor: Estimator of the minimum route cost for reachable pairs.
         reachability: Classifier trained on all training rows. It never prunes search.
         columns: Original base/structure column indices accepted by __call__.
         structural_width: Number of additional graph columns expected after base inputs.
@@ -33,12 +38,32 @@ class TreeBundle(BaseModel):
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
-    format_version: Literal[1] = 1
-    distance: HistGradientBoostingRegressor | ExtraTreesRegressor | Ridge
+    format_version: Literal[3] = 3
+    cost_regressor: HistGradientBoostingRegressor | ExtraTreesRegressor | Ridge
     reachability: HistGradientBoostingClassifier
     columns: np.ndarray
     structural_width: int
     graph_columns: tuple[str, ...] = ()
+
+    @property
+    def features(self) -> FeatureInputs:
+        """Derive required inputs from the fitted estimator's recorded column selection."""
+        language = bool(
+            (self.columns < COST_FEATURE_SLICES[FeatureGroup.LEMMATIZED].start).any()
+        )
+        return FeatureInputs(
+            language=language, graph_feature_count=self.structural_width
+        )
+
+    @property
+    def device(self) -> torch.device:
+        """Classical estimators execute on the CPU."""
+        return torch.device("cpu")
+
+    @property
+    def parameter_count(self) -> None:
+        """Neural parameter counts do not apply to these fitted estimators."""
+        return None
 
     @classmethod
     def load(cls, path: Path) -> TreeBundle:
@@ -53,7 +78,7 @@ class TreeBundle(BaseModel):
         """
         joblib.dump(self.model_dump(), path)
 
-    def __call__(self, features: torch.Tensor) -> CostPrediction:
+    def __call__(self, features: torch.Tensor) -> CostPredictionBatch:
         """Predict complete base-plus-graph tensor rows through the shared model interface.
 
         The fitted estimators run on the CPU. Input tensors are detached and moved
@@ -61,8 +86,8 @@ class TreeBundle(BaseModel):
         """
         # Keep conversion to scikit-learn's array format inside the tree implementation.
         selected = features.detach().cpu().numpy()[:, self.columns]
-        return CostPrediction(
-            torch.from_numpy(self.distance.predict(selected).astype(np.float32)),
+        return CostPredictionBatch(
+            torch.from_numpy(self.cost_regressor.predict(selected).astype(np.float32)),
             torch.from_numpy(
                 self.reachability.decision_function(selected).astype(np.float32)
             ),

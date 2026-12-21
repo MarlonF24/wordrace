@@ -5,10 +5,16 @@ These utilities are independent of model, data-loader and training libraries."""
 from __future__ import annotations
 
 import json
-import math
 from collections.abc import Mapping
 from hashlib import file_digest
 from pathlib import Path
+
+from pydantic import ConfigDict, TypeAdapter
+
+# Pydantic's JSON serializer represents undefined metrics using valid JSON nulls.
+_METRICS_JSON = TypeAdapter(
+    list[Mapping[str, float]], config=ConfigDict(ser_json_inf_nan="null")
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -34,14 +40,7 @@ def metrics_json(results: list[Mapping[str, float]]) -> str:
     Returns:
         Indented JSON string suitable for saving in validation/test report files.
     """
-    report = [
-        {
-            name: value if math.isfinite(value) else None
-            for name, value in metrics.items()
-        }
-        for metrics in results
-    ]
-    return json.dumps(report, indent=2, allow_nan=False)
+    return _METRICS_JSON.dump_json(results, indent=2).decode()
 
 
 def freeze_json(path: Path, value: str) -> None:

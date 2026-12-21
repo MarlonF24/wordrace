@@ -17,7 +17,11 @@ import numpy as np
 
 from search_agent.db import SelectableLexicalKey, WinkPosTag
 from search_agent.search.contracts import EdgeConstraints
-from search_agent.search.deep_learn.features.graph import GraphFeatureIndex
+from search_agent.search.deep_learn.features.graph.index import GraphFeatureIndex
+from search_agent.search.deep_learn.features.rules import (
+    RELATION_TAG_SHAPE,
+    allowed_tags,
+)
 from search_agent.search.network_analysis import load_network
 from search_agent.search.profiles import (
     ALL_LEXICAL_FIELDS,
@@ -82,14 +86,22 @@ class PathWitnesses:
         )
 
     @staticmethod
-    def names(count: int) -> tuple[str, ...]:
-        """Declare independent endpoint values followed by a joint route upper bound."""
+    def endpoint_names(count: int) -> tuple[str, ...]:
+        """Name one word's distances and availability flags for each reference."""
         return tuple(
-            f"{side}_witness_{direction}_{reference}_{value}"
-            for side in ("source", "target")
+            f"witness_{direction}_{reference}_{value}"
             for direction in ("from_reference", "to_reference")
             for value in ("log_length", "available")
             for reference in range(count)
+        )
+
+    @staticmethod
+    def names(count: int) -> tuple[str, ...]:
+        """Name both endpoints followed by the shared legal-route bound and its flag."""
+        return tuple(
+            f"{side}_{name}"
+            for side in ("source", "target")
+            for name in PathWitnesses.endpoint_names(count)
         ) + ("witness_log_route_bound", "witness_route_available")
 
     def values(
@@ -145,8 +157,6 @@ def prepare_path_witnesses(graph_dir: Path, tables: Path, count: int) -> None:
     Building never enumerates request masks. Files become visible together after
     completion, and the complete marker prevents reusing an interrupted table.
     """
-    from search_agent.search.deep_learn.features.lookup import allowed_tags
-
     output = tables / "paths"
     output.mkdir(exist_ok=True)
     if (output / "complete.json").exists():
@@ -173,7 +183,7 @@ def prepare_path_witnesses(graph_dir: Path, tables: Path, count: int) -> None:
         [
             (1 << ((tag // len(WinkPosTag)) % len(SelectableLexicalKey)))
             | (1 << (len(SelectableLexicalKey) + tag % len(WinkPosTag)))
-            for tag in range(2 * len(SelectableLexicalKey) * len(WinkPosTag))
+            for tag in range(int(np.prod(RELATION_TAG_SHAPE)))
         ],
         dtype=np.uint32,
     )

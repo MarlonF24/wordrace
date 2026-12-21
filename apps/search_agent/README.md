@@ -108,6 +108,17 @@ A valid request with no legal path returns HTTP 404. Operational failures remain
 service errors. Link counts are derived from the returned paths rather than
 duplicated in the response.
 
+`LookupWord` in `search/contracts.py` defines word normalization for requests and
+public search methods. Pydantic converts nonempty strings to lowercase. For
+example, `"Ice Cream"` becomes `"ice cream"`. Spaces and punctuation remain
+unchanged. This conversion neither derives a base form nor checks dictionary
+membership. Empty or non-string endpoints are rejected before search begins.
+
+Validation settings belong to each boundary rather than a global switch. Word
+conversion applies specifically to `LookupWord` fields, so case-sensitive values
+such as the `"NOUN"` POS tag retain their spelling. Internal readers and scorers
+receive normalized keys and avoid repeated call validation during traversal.
+
 Both endpoints use the configured `SEARCH_ALGORITHM`. Set it to `igraph` for exact
 unweighted shortest paths, or to `learned` for learned A-star ordering with weight
 `1.0` and unreachable penalty `0`.
@@ -291,7 +302,7 @@ uv run --directory apps --project search_agent python -m search_agent.search.gra
 
 ## Cost Approximation
 
-`DenseDistanceNetwork` predicts reachability and remaining graph cost under the
+`DenseCostNetwork` predicts reachability and remaining graph cost under the
 same settings used by search. Each 1,570-column row contains current and target
 embeddings, pair interactions, the lemmatization flag, the lexical-field mask,
 and the 18-value Wink POS mask. Dataset generation and
@@ -359,7 +370,7 @@ rows. These splits answer different questions and should use separate runs.
 
 TorchMetrics accumulates statistics over the entire validation/test partition.
 Distance MAE, residual population standard deviation, and R² include reachable
-rows only. `distance_macro_mae` averages each observed distance bin's MAE with
+rows only. `cost_group_mae` averages each observed distance bin's MAE with
 equal weight; bins are 0–15 and 16-or-more. This reveals errors hidden by common
 short distances. Precision, recall, and specificity include both classes at a zero
 logit cutoff. Regression is undefined when there are no reachable rows; R² is

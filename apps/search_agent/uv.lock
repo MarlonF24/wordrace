@@ -2923,6 +2923,7 @@ dev = [
     { name = "pyarrow" },
     { name = "pyright", extra = ["nodejs"] },
     { name = "pytest" },
+    { name = "scipy" },
     { name = "sqlacodegen", extra = ["pgvector"] },
     { name = "torchmetrics" },
 ]
@@ -2964,6 +2965,7 @@ dev = [
     { name = "pyarrow", specifier = ">=24.0.0" },
     { name = "pyright", extras = ["nodejs"] },
     { name = "pytest", specifier = ">=8.4.2" },
+    { name = "scipy", specifier = ">=1.18.1" },
     { name = "sqlacodegen", extras = ["pgvector"], specifier = ">=4.0.3" },
     { name = "torchmetrics", specifier = ">=1.9.0" },
 ]

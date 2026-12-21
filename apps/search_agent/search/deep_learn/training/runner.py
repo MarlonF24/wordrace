@@ -16,14 +16,14 @@ from pydantic_settings import CliApp
 from search_agent.search.deep_learn.artifacts import metrics_json, sha256_file
 from search_agent.search.deep_learn.data.loaders import CostDataModule
 from search_agent.search.deep_learn.data.sampled_pairs import MapCostDataset
-from search_agent.search.deep_learn.features.language import COST_FEATURE_COUNT
+from search_agent.search.deep_learn.features.schema import COST_FEATURE_COUNT
 from search_agent.search.deep_learn.models.bundles import export_model
 from search_agent.search.deep_learn.training.config import (
     ExperimentIdentity,
     ExperimentSettings,
 )
 from search_agent.search.deep_learn.training.metrics import VALIDATION_COST_MAE
-from search_agent.search.deep_learn.training.objectives import distance_weights
+from search_agent.search.deep_learn.training.objectives import cost_group_weights
 from search_agent.search.deep_learn.training.task import CostTask
 
 
@@ -52,13 +52,6 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
     """
     # Seed model/training randomness. Dataset partition randomness has its own setting.
     seed_everything(settings.training.seed, workers=True)
-    # Category supervision and model outputs must describe the same training task.
-    if bool(settings.model.distance_categories) != bool(
-        settings.objective.distance_classification_weight
-    ):
-        raise ValueError(
-            "Distance categories and their classification objective must be enabled together."
-        )
     if settings.mode == "generate":
         if settings.data.path.exists():
             raise FileExistsError(settings.data.path)
@@ -103,13 +96,13 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
     # schema.
     if settings.model.features.graph_feature_count != len(data.structural_schema):
         raise ValueError("Model structural width does not match the sidecar schema.")
-    # Fit optional distance weights using training labels only, then construct the task.
+    # Fit optional cost weights using training labels only, then construct the task.
     task = CostTask(
         settings.training,
         identity,
         settings.model,
         settings.objective,
-        distance_weights(data.training_labels(), settings.objective),
+        cost_group_weights(data.training_labels(), settings.objective),
     )
     settings.output_dir.mkdir(parents=True, exist_ok=True)
     # Record the recipe and original row memberships before a new fit starts.

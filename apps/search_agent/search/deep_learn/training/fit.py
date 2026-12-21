@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict
 from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
 
 from search_agent.search.deep_learn.evaluation.search import Candidate
-from search_agent.search.deep_learn.features.lookup import GraphFeatureSettings
+from search_agent.search.deep_learn.features.graph.lookup import GraphFeatureSettings
 from search_agent.search.deep_learn.training.config import ExperimentSettings
 from search_agent.search.deep_learn.training.runner import run
 from search_agent.search.deep_learn.training.trees import TreeSettings, fit_trees
@@ -61,7 +61,7 @@ def fit(recipe: FitRecipe) -> None:
             if checkpoint.exists():
                 settings = settings.model_copy(update={"checkpoint": checkpoint})
             run(settings)
-            language = settings.model.features.language != "none"
+            language = settings.model.features.language
             weights = Path("candidate_model.pt")
         case TreeSettings():
             fit_trees(settings)

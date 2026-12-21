@@ -1,6 +1,6 @@
 """Construct supported neural families and serialize portable prediction bundles.
 
-All families return CostPrediction and record ModelSettings with their tensors.
+All families return CostPredictionBatch and record ModelSettings with their tensors.
 Adding an architecture requires one model implementation and one constructor entry.
 Training, metrics and search evaluation consume the same prediction result.
 """
@@ -8,12 +8,13 @@ Training, metrics and search evaluation consume the same prediction result.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Literal, assert_never
+from typing import Literal, assert_never
 
 import torch
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict
 
 from search_agent.search.deep_learn.features.schema import InputSchema
+from search_agent.search.deep_learn.models.common import CostModel
 from search_agent.search.deep_learn.models.config import (
     DenseMLPSettings,
     EndpointAttentionSettings,
@@ -22,19 +23,12 @@ from search_agent.search.deep_learn.models.config import (
     ModelSettings,
     ResidualMLPSettings,
 )
-from search_agent.search.deep_learn.models.dense import DenseDistanceModel
-from search_agent.search.deep_learn.models.endpoint import EndpointDistanceModel
-from search_agent.search.deep_learn.models.legacy import LegacyModelSettings
-from search_agent.search.deep_learn.models.outputs import InferenceModel
-from search_agent.search.deep_learn.models.quasimetric import IQEDistanceModel
-from search_agent.search.deep_learn.models.residual import ResidualDistanceModel
+from search_agent.search.deep_learn.models.dense import DenseCostModel
+from search_agent.search.deep_learn.models.endpoint import EndpointCostModel
+from search_agent.search.deep_learn.models.quasimetric import IQECostModel
+from search_agent.search.deep_learn.models.residual import ResidualCostModel
 
-type NeuralModel = (
-    DenseDistanceModel
-    | ResidualDistanceModel
-    | EndpointDistanceModel
-    | IQEDistanceModel
-)
+type NeuralModel = DenseCostModel | ResidualCostModel | EndpointCostModel | IQECostModel
 
 
 def build_model(settings: ModelSettings) -> NeuralModel:
@@ -42,13 +36,13 @@ def build_model(settings: ModelSettings) -> NeuralModel:
     # Match the checked settings type so adding a family is visible to the type checker.
     match settings:
         case DenseMLPSettings():
-            return DenseDistanceModel(settings)
+            return DenseCostModel(settings)
         case ResidualMLPSettings():
-            return ResidualDistanceModel(settings)
+            return ResidualCostModel(settings)
         case EndpointMLPSettings() | EndpointAttentionSettings():
-            return EndpointDistanceModel(settings)
+            return EndpointCostModel(settings)
         case IQESettings():
-            return IQEDistanceModel(settings)
+            return IQECostModel(settings)
         case _:
             assert_never(settings)
 
@@ -64,32 +58,10 @@ class NeuralArtifact(BaseModel):
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
-    format_version: Literal[2] = 2
+    format_version: Literal[4] = 4
     model_settings: ModelSettings
     input_schema: InputSchema
     state_dict: dict[str, torch.Tensor]
-
-
-class LegacyNeuralArtifact(BaseModel):
-    """Read version-1 weights whose input schema remains in the run's identity.json.
-
-    Attributes:
-        format_version: Identifies the archived metadata schema.
-        model_settings: Flat settings validated by LegacyModelSettings.
-        state_dict: Parameter names and trained tensors in the original network layout.
-    """
-
-    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
-    format_version: Literal[1]
-    model_settings: LegacyModelSettings
-    state_dict: dict[str, torch.Tensor]
-
-
-_ARTIFACTS = TypeAdapter(
-    Annotated[
-        NeuralArtifact | LegacyNeuralArtifact, Field(discriminator="format_version")
-    ]
-)
 
 
 def export_model(
@@ -132,12 +104,11 @@ def load_model(
     """Reconstruct an exported experimental network and prepare it for prediction.
 
     Args:
-        path: Bundle produced by `export_model`, or the original dense network's
-            plain state dictionary. Full Lightning checkpoints belong to training.
+        path: Current bundle produced by `export_model`. Full Lightning
+            checkpoints belong to training. Earlier layouts require their frozen source.
         device: PyTorch device onto which the reconstructed weights are moved.
         expected_graph_columns: When supplied, require the same ordered names as
-            the serving inputs. Version-1 artifacts require independent provenance
-            checks because they predate embedded input schemas.
+            the serving inputs. Matching widths alone cannot establish input meaning.
 
     Returns:
         The restored neural model in evaluation mode, with dropout disabled.
@@ -148,39 +119,17 @@ def load_model(
     """
     # Read settings first so tensor shapes are reconstructed before weights load.
     artifact = torch.load(path, map_location="cpu", weights_only=True)
-    # Original serving weights contain tensors alone. Their established dense
-    # architecture and base input layout are fixed by that artifact format.
-    if "format_version" not in artifact:
-        if expected_graph_columns:
-            raise ValueError("The original dense weights do not consume graph inputs.")
-        model = DenseDistanceModel(DenseMLPSettings())
-        model.baseline.load_state_dict(artifact)
-        return model.to(device).eval()
-
-    # Pydantic dispatches file versions and rejects missing or misspelled metadata.
-    saved = _ARTIFACTS.validate_python(artifact)
-    match saved:
-        case NeuralArtifact():
-            settings = saved.model_settings
-            saved.input_schema.require_layout(settings.features.graph_feature_count)
-            if (
-                expected_graph_columns is not None
-                and saved.input_schema.graph_columns != expected_graph_columns
-            ):
-                raise ValueError(
-                    "The model and serving manifest specify different graph columns."
-                )
-        case LegacyNeuralArtifact():
-            settings = saved.model_settings.to_current()
-            if (
-                expected_graph_columns is not None
-                and len(expected_graph_columns) != settings.features.graph_feature_count
-            ):
-                raise ValueError(
-                    "The serving manifest does not describe the model's graph inputs."
-                )
-        case _:
-            assert_never(saved)
+    # Pydantic validates the declared format version and all required model metadata.
+    saved = NeuralArtifact.model_validate(artifact)
+    settings = saved.model_settings
+    saved.input_schema.require_layout(settings.features.graph_feature_count)
+    if (
+        expected_graph_columns is not None
+        and saved.input_schema.graph_columns != expected_graph_columns
+    ):
+        raise ValueError(
+            "The model and serving manifest specify different graph columns."
+        )
     model = build_model(settings)
 
     # Require matching parameter names/shapes, then disable training-only dropout.
@@ -190,16 +139,13 @@ def load_model(
 
 def load_inference(
     path: Path, device: torch.device, *, expected_graph_columns: tuple[str, ...] = ()
-) -> InferenceModel:
+) -> CostModel:
     """Load one neural or classical artifact and check its graph-column meanings.
 
     Classical estimators execute on the CPU. Their saved feature selection tells
     serving whether language vectors must be gathered. No alternate model is tried
     when a file fails validation.
     """
-    from search_agent.search.deep_learn.models.config import FeatureInputs
-    from search_agent.search.deep_learn.models.outputs import InferenceModel
-
     # Classical artifacts retain their own input columns and semantic graph schema.
     if path.suffix == ".joblib":
         from search_agent.search.deep_learn.models.trees import TreeBundle
@@ -211,29 +157,7 @@ def load_inference(
             raise ValueError(
                 "Classical model graph columns differ from prepared inputs."
             )
-        from search_agent.search.deep_learn.features.language import (
-            COST_FEATURE_SLICES,
-            FeatureGroup,
-        )
-
-        language = bool(
-            (model.columns < COST_FEATURE_SLICES[FeatureGroup.LEMMATIZED].start).any()
-        )
-        return InferenceModel(
-            model,
-            FeatureInputs(
-                language="all" if language else "none",
-                graph_feature_count=model.structural_width,
-            ),
-            device,
-            None,
-        )
+        return model
 
     # Neural reconstruction remains owned by the versioned tensor artifact loader.
-    neural = load_model(path, device, expected_graph_columns=expected_graph_columns)
-    return InferenceModel(
-        neural,
-        neural.settings.features,
-        device,
-        sum(parameter.numel() for parameter in neural.parameters()),
-    )
+    return load_model(path, device, expected_graph_columns=expected_graph_columns)

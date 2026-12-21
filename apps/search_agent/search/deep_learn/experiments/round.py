@@ -20,11 +20,16 @@ from typing import Literal
 
 import polars as pl
 import torch
-from pydantic import Field
+from pydantic import Field, NonNegativeInt, PositiveInt
 from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from search_agent.search.contracts import EdgeConstraints, SearchPolicies, SearchPolicy
+from search_agent.search.contracts import (
+    CollideSearchPolicy,
+    EdgeConstraints,
+    SearchPolicies,
+    SearchPolicy,
+)
 from search_agent.search.deep_learn.artifacts import freeze_json, sha256_file
 from search_agent.search.deep_learn.data.route_examples import (
     RouteDataSettings,
@@ -37,7 +42,7 @@ from search_agent.search.deep_learn.evaluation.search import (
     prediction_report,
     route_report,
 )
-from search_agent.search.deep_learn.features.lookup import (
+from search_agent.search.deep_learn.features.graph.lookup import (
     GraphFeatureSettings,
 )
 from search_agent.search.deep_learn.models.config import (
@@ -52,7 +57,7 @@ from search_agent.search.deep_learn.models.config import (
 )
 from search_agent.search.deep_learn.serving.config import SavedFile
 from search_agent.search.deep_learn.serving.predictor import (
-    SavedWordPredictor,
+    LearnedCostPredictor,
     ServingManifest,
 )
 from search_agent.search.deep_learn.training.config import (
@@ -98,13 +103,13 @@ class RoundSettings(BaseSettings):
     goals: int = Field(default=512, ge=3)
     rows_per_goal: int = Field(default=32, ge=8, multiple_of=8)
     landmarks: int = Field(default=32, ge=1)
-    screening_epochs: int = 24
-    confirmation_epochs: int = 64
+    screening_epochs: PositiveInt = 24
+    confirmation_epochs: PositiveInt = 64
     accelerator: Literal["cpu", "gpu"] = "gpu"
     seed: int = 4139
-    mixed_rule_families: int = 256
-    heldout_rule_families: int = 16
-    traced_targets_per_rule: int = 16
+    mixed_rule_families: NonNegativeInt = 256
+    heldout_rule_families: PositiveInt = 16
+    traced_targets_per_rule: NonNegativeInt = 16
 
 
 def recipes(settings: RoundSettings) -> list[FitRecipe]:
@@ -139,7 +144,7 @@ def recipes(settings: RoundSettings) -> list[FitRecipe]:
         relation_histograms=True,
         witness_references=min(8, settings.landmarks),
     )
-    none = FeatureInputs(language="none")
+    none = FeatureInputs(language=False)
     small = ResidualMLPSettings(features=none, width=128, blocks=1)
     wide = ResidualMLPSettings(features=none, width=256, blocks=2)
     configurations: list[
@@ -211,9 +216,9 @@ def recipes(settings: RoundSettings) -> list[FitRecipe]:
                 "iqe-paths",
                 combined,
                 IQESettings(
-                    graph=combined,
+                    graph_feature_setting=combined,
                     features=FeatureInputs(
-                        language="none", graph_feature_count=combined.column_count
+                        language=False, graph_feature_count=combined.column_count
                     ),
                 ),
                 "Structured endpoint distances with rule-sensitive reference paths.",
@@ -231,16 +236,16 @@ def recipes(settings: RoundSettings) -> list[FitRecipe]:
         ("iqe32-relations-sum", hist32, "sum", 128, False),
         ("iqe-language", hist32, "maxmean", 128, True),
     ]
-    for name, spec, reduction, latent, language in iqe_configurations:
+    for name, feature_settings, reduction, latent, language in iqe_configurations:
         configurations.append(
             (
                 name,
-                spec,
+                feature_settings,
                 IQESettings(
-                    graph=spec,
+                    graph_feature_setting=feature_settings,
                     features=FeatureInputs(
-                        language="all" if language else "none",
-                        graph_feature_count=spec.column_count,
+                        language=language,
+                        graph_feature_count=feature_settings.column_count,
                     ),
                     latent_width=latent,
                     reduction=reduction,
@@ -259,7 +264,7 @@ def recipes(settings: RoundSettings) -> list[FitRecipe]:
                 architecture(
                     graph_feature_setting=hist32,
                     features=FeatureInputs(
-                        language="none", graph_feature_count=hist32.column_count
+                        language=False, graph_feature_count=hist32.column_count
                     ),
                     endpoint=EndpointProjection(width=64, include_graph=True),
                     width=128,
@@ -276,12 +281,12 @@ def recipes(settings: RoundSettings) -> list[FitRecipe]:
         settings.inputs / "resources/vertex_embeddings.npy"
     )
     result = []
-    for name, spec, model, hypothesis in configurations:
+    for name, feature_settings, model, hypothesis in configurations:
         data = DataSettings(
             path=root / "data/training/dataset.pt",
             examples_path=root / "data/training/examples.pt",
-            structural_path=root / "data/training" / spec.dataset_filename
-            if spec
+            structural_path=root / "data/training" / feature_settings.dataset_filename
+            if feature_settings
             else None,
             graph_revision=graph_revision,
             embeddings_revision=embedding_revision,
@@ -293,14 +298,18 @@ def recipes(settings: RoundSettings) -> list[FitRecipe]:
         model = model.model_copy(
             update={
                 "features": model.features.model_copy(
-                    update={"graph_feature_count": spec.column_count if spec else 0}
+                    update={
+                        "graph_feature_count": feature_settings.column_count
+                        if feature_settings
+                        else 0
+                    }
                 )
             }
         )
         result.append(
             FitRecipe(
                 hypothesis=hypothesis,
-                features=spec,
+                features=feature_settings,
                 settings=ExperimentSettings(
                     data=data,
                     model=model,
@@ -361,8 +370,8 @@ def recipes(settings: RoundSettings) -> list[FitRecipe]:
                 "hypothesis": "Emphasize rare long distances.",
                 "settings": neural.model_copy(
                     update={
-                        "output_dir": root / "screening/distance-balanced",
-                        "objective": ObjectiveSettings(balance_distances=True),
+                        "output_dir": root / "screening/cost-balanced",
+                        "objective": ObjectiveSettings(balance_costs=True),
                     }
                 ),
             }
@@ -405,14 +414,26 @@ def recipes(settings: RoundSettings) -> list[FitRecipe]:
             ),
         ]
     )
-    for name, spec, family, loss, leaves, language, alpha in classical_configurations:
+    for (
+        name,
+        feature_settings,
+        family,
+        loss,
+        leaves,
+        language,
+        alpha,
+    ) in classical_configurations:
         data = neural.data.model_copy(
-            update={"structural_path": root / "data/training" / spec.dataset_filename}
+            update={
+                "structural_path": root
+                / "data/training"
+                / feature_settings.dataset_filename
+            }
         )
         result.append(
             FitRecipe(
                 hypothesis="Classical baseline on the same general data.",
-                features=spec,
+                features=feature_settings,
                 settings=TreeSettings(
                     data=data,
                     output_dir=root / "screening" / name,
@@ -551,13 +572,13 @@ async def check_serving(settings: RoundSettings) -> None:
     still require separate database-inclusive measurements on the production host.
     """
     started = time.perf_counter()
-    predictor = SavedWordPredictor.load(
+    predictor = LearnedCostPredictor.load(
         settings.root / "serving-candidate/serving.json", torch.device("cpu")
     )
     report = {
         "load_seconds": time.perf_counter() - started,
         "parameters": predictor.model.parameter_count,
-        "language": predictor.model.features.language != "none",
+        "language": predictor.model.features.language,
     }
 
     # Exercise named and unseen masks through the public word interface without a database.
@@ -576,7 +597,7 @@ async def check_serving(settings: RoundSettings) -> None:
                 EdgeConstraints(available_pos=frozenset()),
             ]
         )
-        words = list(predictor.word_ids)[:512]
+        words = list(predictor.feature_lookup.word_ids)[:512]
         async with AsyncSession() as session:
             for constraints in rules:
                 bound = await predictor.bind_target(words[-1], session, constraints)
@@ -585,7 +606,7 @@ async def check_serving(settings: RoundSettings) -> None:
                     result = await bound(words)
                     timings.append((time.perf_counter() - started) * 1000)
                     if len(result) != len(words) or any(
-                        not math.isfinite(value.distance) for value in result.values()
+                        not math.isfinite(value.cost) for value in result.values()
                     ):
                         raise ValueError(
                             "Packaged predictor returned missing or nonfinite distances."
@@ -646,7 +667,7 @@ def write_report(root: Path) -> None:
             "[Policy comparisons](policy-comparison.csv) retain validation results for all search settings. [Frozen choices](validation-selection.json) specify the regular and Collide policies confirmed with two fitting seeds. [Production queries](production-cases.json) are selected from validation labels, independently of solved or failed outcomes. The three seed-42 bundles are in production-candidates/.",
             "## Interpretation",
             "Validation selected feature/model families and search settings. Final rules and held-out targets were used only after freezing that list. Latency uses the university CPU and memory edges. It excludes PostgreSQL and HTTP. Production ARM checks remain required before deployment.",
-            "The route engine is the production GeneralizedShortestPathSearch, with a path-cost ceiling above its expansion budget. Actual Collide queries are labelled by exact minimum combined distance to any common outgoing descendant. Failed bounded searches do not prove unreachability.",
+            "The route engine is the production RegularSearch and CollideSearch implementations, with a path-cost ceiling above its expansion budget. Actual Collide queries are labelled by exact minimum combined distance to any common outgoing descendant. Failed bounded searches do not prove unreachability.",
         ]
     )
     (root / "REPORT.md").write_text("\n\n".join(lines) + "\n")
@@ -672,7 +693,7 @@ def controls(
             "zero",
         ),
     )
-    for name, source, spec, language, missing in declarations:
+    for name, source, feature_settings, language, missing in declarations:
         directory = settings.root / "controls" / stage / name
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / "candidate_model.pt"
@@ -682,7 +703,7 @@ def controls(
         )
         candidate = Candidate(
             directory=directory,
-            features=spec,
+            features=feature_settings,
             language=language,
             control=True,
             missing_language_vectors=missing,
@@ -705,18 +726,18 @@ def assess(
     output: str,
     budget: int,
     mode: str,
-    policy: SearchPolicy,
+    search_policies: SearchPolicies,
     case_limit: int | None = None,
     fresh: Path | None = None,
 ) -> pl.DataFrame:
     """Run one fixed policy comparison and save its checked settings beside query evidence."""
     directory = settings.root / output
     directory.mkdir(parents=True, exist_ok=True)
-    freeze_json(directory / "policy.json", policy.model_dump_json(indent=2))
+    freeze_json(
+        directory / "search-policies.json", search_policies.model_dump_json(indent=2)
+    )
     configured = [
-        candidate.model_copy(
-            update={"search": SearchPolicies(regular=policy, collide=policy)}
-        )
+        candidate.model_copy(update={"search": search_policies})
         for candidate in candidates
     ]
     return route_report(
@@ -743,7 +764,7 @@ def launch(settings: RoundSettings) -> None:
         return
     freeze_json(
         root / "round-settings.json",
-        json.dumps(settings.model_dump(mode="json", exclude={"mode"}), indent=2),
+        settings.model_dump_json(exclude={"mode"}, indent=2),
     )
 
     # The oracle and exact deployed weights use the same old validation cases before expensive work.
@@ -761,7 +782,7 @@ def launch(settings: RoundSettings) -> None:
         case_limit=8,
         include_oracle=True,
     )
-    oracle = audit.filter(pl.col("model") == "exact-distance-oracle")[
+    oracle = audit.filter(pl.col("model") == "exact-cost-oracle")[
         "success_rate"
     ].to_numpy()
     if not len(oracle) or oracle.mean() < 0.95:
@@ -832,7 +853,7 @@ def launch(settings: RoundSettings) -> None:
         "screen-routes",
         128,
         "regular",
-        SearchPolicy(),
+        SearchPolicies(),
         12,
     )
     ranked = rank_routes(screen, [candidate.directory.name for candidate in fitted])
@@ -865,28 +886,31 @@ def launch(settings: RoundSettings) -> None:
     regular_policies.append(SearchPolicy(heuristic_weight=3, unreachable_penalty=3))
     regular_policies.append(SearchPolicy(ordering="greedy"))
     collide_policies = [
-        SearchPolicy(heuristic_weight=weight, balance_collide_lanes=balance)
+        CollideSearchPolicy(heuristic_weight=weight, alternate_lanes=balance)
         for weight in (0, 0.25, 1)
         for balance in (False, True)
     ]
     policy_results = []
-    for mode, policies in (
-        ("regular", regular_policies),
-        ("collide", collide_policies),
-    ):
-        for index, policy in enumerate(policies):
-            frame = assess(
-                selected + baseline,
-                settings,
-                1,
-                f"policy-{mode}-{index}",
-                500,
-                mode,
-                policy,
-                16,
-            )
-            frame = frame.with_columns(pl.lit(index).alias("policy"))
-            policy_results.append(frame)
+    # Construct each objective's checked settings at declaration, with no field-name conversion.
+    policy_trials = [
+        ("regular", index, SearchPolicies(regular=policy))
+        for index, policy in enumerate(regular_policies)
+    ] + [
+        ("collide", index, SearchPolicies(collide=policy))
+        for index, policy in enumerate(collide_policies)
+    ]
+    for mode, index, search_policies in policy_trials:
+        frame = assess(
+            selected + baseline,
+            settings,
+            1,
+            f"policy-{mode}-{index}",
+            500,
+            mode,
+            search_policies,
+            16,
+        )
+        policy_results.append(frame.with_columns(pl.lit(index).alias("policy")))
     combined = pl.concat(policy_results, how="diagonal_relaxed")
     combined.write_csv(root / "policy-comparison.csv")
     choices: dict[str, SearchPolicies] = {}

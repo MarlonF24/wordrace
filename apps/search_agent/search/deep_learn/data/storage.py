@@ -61,7 +61,7 @@ class LabelDescription(NamedTuple):
     """Report label values and optionally separate a special class marker.
 
     A sentinel is a label value with a special meaning rather than an ordinary
-    numeric target. For distance datasets, -1 means unreachable.
+    numeric target. For cost datasets, -1 means unreachable.
 
     Attributes:
         stats: Numeric summary of all labels, including any sentinel value.
@@ -154,14 +154,17 @@ def describe_numeric_tensor(values: t.Tensor) -> NumericStats:
     quantiles = t.quantile(
         finite_values, t.tensor(quantile_points, dtype=finite_values.dtype)
     )
+    # Torch computes each pair of reductions together while retaining sample deviation.
+    minimum, maximum = t.aminmax(finite_values)
+    deviation, mean = t.std_mean(finite_values, correction=int(finite_count > 1))
     return NumericStats(
         value_count=value_count,
         finite_count=finite_count,
         nonfinite_count=nonfinite_count,
-        min=float(finite_values.min()),
-        max=float(finite_values.max()),
-        mean=float(finite_values.mean()),
-        std=float(finite_values.std()) if finite_count > 1 else 0.0,
+        min=float(minimum),
+        max=float(maximum),
+        mean=float(mean),
+        std=float(deviation),
         quantiles={
             point: float(value)
             for point, value in zip(quantile_points, quantiles, strict=True)

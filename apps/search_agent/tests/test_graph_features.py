@@ -22,8 +22,8 @@ from search_agent.search.deep_learn.data.route_examples import (
     generate,
     rule_cases,
 )
-from search_agent.search.deep_learn.features.graph import GraphFeatureIndex
-from search_agent.search.deep_learn.features.lookup import (
+from search_agent.search.deep_learn.features.graph.index import GraphFeatureIndex
+from search_agent.search.deep_learn.features.graph.lookup import (
     GraphFeatureLookup,
     GraphFeatureSettings,
     RelationHistograms,
@@ -36,7 +36,7 @@ from search_agent.search.deep_learn.models.config import (
     ResidualMLPSettings,
 )
 from search_agent.search.deep_learn.serving.config import SavedFile, ServingManifest
-from search_agent.search.deep_learn.serving.predictor import SavedWordPredictor
+from search_agent.search.deep_learn.serving.predictor import LearnedCostPredictor
 from search_agent.search.network_analysis import load_network
 
 
@@ -153,7 +153,7 @@ def test_graph_features_cover_arbitrary_masks_and_match_graph_degrees(
     model = build_model(
         ResidualMLPSettings(
             features=FeatureInputs(
-                language="none", graph_feature_count=len(provider.schema())
+                language=False, graph_feature_count=len(provider.schema())
             ),
             width=16,
             blocks=1,
@@ -175,12 +175,12 @@ def test_graph_features_cover_arbitrary_masks_and_match_graph_degrees(
     )
     manifest_path = tmp_path / "serving.json"
     manifest_path.write_text(manifest.model_dump_json())
-    predictor = SavedWordPredictor.load(manifest_path, torch.device("cpu"))
+    predictor = LearnedCostPredictor.load(manifest_path, torch.device("cpu"))
 
     async def predict() -> None:
         """Exercise empty and unusual selections through the public word interface."""
         with patch(
-            "search_agent.search.deep_learn.serving.predictor.get_semantic_embeddings",
+            "search_agent.search.deep_learn.features.language.lookup.get_semantic_embeddings",
             new_callable=AsyncMock,
         ) as fetch:
             for rules in (
@@ -192,7 +192,7 @@ def test_graph_features_cover_arbitrary_masks_and_match_graph_degrees(
                 )
                 result = await bound(["word0", "unknown"])
                 assert set(result) == {"word0", "unknown"}
-                assert all(np.isfinite(value.distance) for value in result.values())
+                assert all(np.isfinite(value.cost) for value in result.values())
             fetch.assert_not_awaited()
 
     asyncio.run(predict())
@@ -234,7 +234,7 @@ def test_route_data_keeps_unseen_rule_families_out_of_training(
     teacher = build_model(
         ResidualMLPSettings(
             features=FeatureInputs(
-                language="none", graph_feature_count=teacher_spec.column_count
+                language=False, graph_feature_count=teacher_spec.column_count
             ),
             width=16,
             blocks=1,
@@ -285,6 +285,28 @@ def test_route_data_keeps_unseen_rule_families_out_of_training(
         )
         assert metadata["dataset_sha256"] == extra["dataset_sha256"]
 
+    # Model endpoint encoders must stay independent of the other endpoint for every feature selection.
+    pairs = np.array([[0, 3], [0, 4], [1, 3]])
+    for local, relations, paths in itertools.product((False, True), repeat=3):
+        feature_settings = GraphFeatureSettings(
+            landmarks=2,
+            filtered_local=local,
+            relation_histograms=relations,
+            witness_references=2 if paths else 0,
+        )
+        lookup = GraphFeatureLookup.load(
+            settings.output_dir / "tables", feature_settings
+        )
+        values = lookup.pairs(pairs, EdgeConstraints())
+        source_columns, target_columns = feature_settings.endpoint_columns()
+        assert values.shape[1] == feature_settings.column_count == len(lookup.schema())
+        np.testing.assert_array_equal(
+            values[0, source_columns], values[1, source_columns]
+        )
+        np.testing.assert_array_equal(
+            values[0, target_columns], values[2, target_columns]
+        )
+
 
 def test_actual_searches_allow_long_paths_and_two_outgoing_lanes(
     tmp_path: Path,
@@ -311,7 +333,7 @@ def test_actual_searches_allow_long_paths_and_two_outgoing_lanes(
     regular = asyncio.run(
         search_case(graph, words, word_ids, 0, 9, estimate, 30, "regular", 5)
     )
-    from search_agent.search.contracts import SearchPolicy
+    from search_agent.search.contracts import CollideSearchPolicy
 
     collide = asyncio.run(
         search_case(
@@ -324,7 +346,7 @@ def test_actual_searches_allow_long_paths_and_two_outgoing_lanes(
             30,
             "collide",
             5,
-            SearchPolicy(heuristic_weight=0, balance_collide_lanes=True),
+            CollideSearchPolicy(heuristic_weight=0, alternate_lanes=True),
         )
     )
     assert collide["scored_words"] == 0

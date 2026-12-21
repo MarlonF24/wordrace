@@ -21,13 +21,13 @@ from search_agent.search.deep_learn.data.sampling import (
     SamplingStrategy,
 )
 from search_agent.search.deep_learn.data.storage import MapTensorDataset
-from search_agent.search.deep_learn.features.language import (
+from search_agent.search.deep_learn.features.assembly import build_cost_features
+from search_agent.search.deep_learn.features.schema import (
     COST_FEATURE_COUNT,
     REACHABLE_COST_LABEL_MIN,
     UNREACHABLE_COST_LABEL,
     CostFeatureBatch,
     CostLabelBatch,
-    build_cost_features,
 )
 from search_agent.search.igraph_search import IgraphSearch
 
@@ -42,7 +42,7 @@ class IterCostDataset(GeneratedIterTensorDataset[CostFeatureBatch, CostLabelBatc
     preserving the same cost-approximation labels and model interface.
 
     Attributes:
-        source_batch_size: Number of source endpoints per generated distance matrix.
+        source_batch_size: Number of source endpoints per generated cost matrix.
         target_batch_size: Number of targets compared with each source endpoint.
         source_sampling: "random" samples endpoints directly. "neighbors" replaces
             source anchors with eligible cached outgoing neighbors where possible.
@@ -54,9 +54,9 @@ class IterCostDataset(GeneratedIterTensorDataset[CostFeatureBatch, CostLabelBatc
         """Keep sampled source and target words aligned with their embedding rows.
 
         Attributes:
-            start_words: Source dictionary keys, one per distance-matrix row.
+            start_words: Source dictionary keys, one per cost-matrix row.
             start_embeddings: Float32 matrix with one word vector per start_words item.
-            target_words: Target dictionary keys, one per distance-matrix column.
+            target_words: Target dictionary keys, one per cost-matrix column.
             target_embeddings: Float32 matrix with one word vector per target_words
                 item.
 
@@ -80,12 +80,12 @@ class IterCostDataset(GeneratedIterTensorDataset[CostFeatureBatch, CostLabelBatc
         pos_prob_yes: float = 0.8,
         source_sampling: SamplingStrategy = "random",
     ):
-        """Configure generated source-target distance matrices.
+        """Configure generated source-target cost matrices.
 
         Args:
             rng_seed: Optional base seed for reproducible worker-local sampling.
-            source_batch_size: Number of start words in each distance matrix.
-            target_batch_size: Number of target words in each distance matrix.
+            source_batch_size: Number of start words in each cost matrix.
+            target_batch_size: Number of target words in each cost matrix.
             batches_per_shuffle: Optional number of generated matrices to
                 concatenate and row-shuffle before yielding.
             batches_in_embedding_cache: Number of generated matrices whose
@@ -144,7 +144,7 @@ class IterCostDataset(GeneratedIterTensorDataset[CostFeatureBatch, CostLabelBatc
             EmbeddingBatch with sources and targets. Random sampling uses disjoint pool
             rows. Neighbor replacement can produce repeated or overlapping words.
         """
-        # Keep strategy selection separate from how exact pair distances are labeled.
+        # Keep strategy selection separate from how exact pair costs are labeled.
         if self.source_sampling == "neighbors":
             return self.sample_out_neighbor_embeddings(
                 embedding_cache, search, rng, search_settings
@@ -154,7 +154,7 @@ class IterCostDataset(GeneratedIterTensorDataset[CostFeatureBatch, CostLabelBatc
     def sample_random_embeddings(
         self, embedding_cache: EmbeddingCache, rng: np.random.Generator
     ) -> EmbeddingBatch:
-        """Sample disjoint source and target rows for one distance matrix.
+        """Sample disjoint source and target rows for one cost matrix.
 
         Args:
             embedding_cache: Worker-local pool of words and embeddings.
@@ -165,7 +165,7 @@ class IterCostDataset(GeneratedIterTensorDataset[CostFeatureBatch, CostLabelBatc
         """
         sample_count = self.source_batch_size + self.target_batch_size
         # Sampling without replacement prevents a row from being both source
-        # and target inside the same distance matrix.
+        # and target inside the same cost matrix.
         indices = rng.choice(
             len(embedding_cache.words), size=sample_count, replace=False
         )
@@ -197,8 +197,8 @@ class IterCostDataset(GeneratedIterTensorDataset[CostFeatureBatch, CostLabelBatc
         Returns:
             EmbeddingBatch of final sources and targets. Each random anchor is replaced
             by one of its cached legal neighbors if available, otherwise retained. Only
-            final-source-to-target distances become labels. The anchor adds no move to
-            that distance. Replacements can repeat words or overlap target words.
+            final-source-to-target costs become labels. The anchor adds no move to
+            that cost. Replacements can repeat words or overlap target words.
         """
         # Choose random anchors and targets before replacing anchors with legal
         # neighbors.
@@ -296,7 +296,7 @@ class IterCostDataset(GeneratedIterTensorDataset[CostFeatureBatch, CostLabelBatc
             search_settings: Graph options used to label and featurize rows.
 
         Returns:
-            Feature rows and labels. Infinite graph distances are replaced with
+            Feature rows and labels. Infinite graph costs are replaced with
             ``UNREACHABLE_COST_LABEL``.
         """
         embedding_batch = self.sample_embeddings(
@@ -304,7 +304,7 @@ class IterCostDataset(GeneratedIterTensorDataset[CostFeatureBatch, CostLabelBatc
         )
 
         # One search call labels the full source-target matrix under fixed settings.
-        distances: Float[np.ndarray, "source_batch_size target_batch_size"] = (
+        pair_costs: Float[np.ndarray, "source_batch_size target_batch_size"] = (
             search.distance_matrix(
                 start_words=embedding_batch.start_words,
                 target_words=embedding_batch.target_words,
@@ -315,7 +315,7 @@ class IterCostDataset(GeneratedIterTensorDataset[CostFeatureBatch, CostLabelBatc
                 ),
             )
         )
-        # Expand the distance matrix axes into one row per source-target pair.
+        # Expand the cost matrix axes into one row per source-target pair.
         current_embedding: Float[np.ndarray, f"batch_size {EMBEDDING_DIMENSION}"] = (
             np.repeat(
                 embedding_batch.start_embeddings,
@@ -336,17 +336,19 @@ class IterCostDataset(GeneratedIterTensorDataset[CostFeatureBatch, CostLabelBatc
             lexical_field_mask=search_settings.lexical_field_mask,
             pos_mask=search_settings.pos_mask,
         )
-        labels: Float[np.ndarray, " batch_size"] = distances.ravel()
-        # Infinite graph distances become the finite sentinel used by the loss.
+        labels: Float[np.ndarray, " batch_size"] = pair_costs.ravel()
+        # Infinite graph costs become the finite sentinel used by the loss.
         labels[~np.isfinite(labels)] = UNREACHABLE_COST_LABEL
         return features, t.from_numpy(labels)
 
 
 class MapCostDataset(MapTensorDataset[CostFeatureBatch, CostLabelBatch]):
-    """Store word-pair feature rows and exact directed move-count labels.
+    """Store word-pair feature rows and exact minimum-route-cost labels.
 
     The feature order is defined by `features.language.COST_FEATURE_SLICES`. A label >= 0
-    is an exact distance. SENTINEL_LABEL (-1) means no allowed route exists. Tensor
+    is an exact minimum path cost. Current generators assign cost 1 to every
+    legal move and use unweighted graph algorithms. They do not read edge weights.
+    SENTINEL_LABEL (-1) means no allowed route exists. Tensor
     files do not retain endpoint word IDs, so embedding collisions cannot later be
     resolved without additional source information.
 
@@ -354,7 +356,7 @@ class MapCostDataset(MapTensorDataset[CostFeatureBatch, CostLabelBatch]):
         KIND: The saved dataset identifier, cost_approximation.
         SENTINEL_LABEL: -1, excluded from regression but used for reachability labels.
         features: Base float32 feature matrix inherited from MapTensorDataset.
-        labels: Aligned move-count or unreachable labels.
+        labels: Aligned minimum-route costs, or the unreachable marker.
     """
 
     KIND = "cost_approximation"
@@ -529,14 +531,14 @@ class MapCostDataset(MapTensorDataset[CostFeatureBatch, CostLabelBatch]):
         reachable_share: float | None = None,
         source_sampling: SamplingStrategy = "random",
     ) -> Self:
-        """Generate a finite set of exact distance examples and optionally save it.
+        """Generate a finite set of exact cost examples and optionally save it.
 
         Args:
             n_examples: Positive number of word pairs to retain.
             path: Optional tensor-file destination passed to MapTensorDataset.save.
             rng_seed: Seed for in-memory sampling and class-balanced row shuffling.
                 Does not seed PostgreSQL's initial random embedding-pool query.
-            source_batch_size: Number of source words in each distance matrix.
+            source_batch_size: Number of source words in each cost matrix.
             target_batch_size: Number of targets compared with every source in that
                 matrix. Their product is the generated batch's example count.
             batches_in_embedding_cache: Multiplier of the sources-plus-targets count

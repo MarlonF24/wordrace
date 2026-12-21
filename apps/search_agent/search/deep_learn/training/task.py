@@ -17,16 +17,15 @@ from torch import Tensor
 from search_agent.search.deep_learn.models.bundles import (
     build_model,
 )
-from search_agent.search.deep_learn.models.config import ModelSettings
-from search_agent.search.deep_learn.models.legacy import read_model_settings
-from search_agent.search.deep_learn.models.outputs import CostPrediction
+from search_agent.search.deep_learn.models.config import MODEL_SETTINGS, ModelSettings
+from search_agent.search.deep_learn.models.outputs import CostPredictionBatch
 from search_agent.search.deep_learn.training.config import (
     ExperimentIdentity,
     TrainingSettings,
 )
 from search_agent.search.deep_learn.training.metrics import CostMetrics
 from search_agent.search.deep_learn.training.objectives import (
-    DistanceObjective,
+    CostObjective,
     ObjectiveSettings,
     legal_move_ranking_loss,
 )
@@ -40,24 +39,22 @@ class CheckpointSettings(BaseModel):
     Attributes:
         recipe: Optimization and execution settings used for the saved training run.
         identity: Dataset hashes, column names and partition settings.
-        model_settings: Current family settings, including settings read from older
-            checkpoints and normalized by the Pydantic field validator.
-        model_settings_version: Supported historical version marker. Architecture
-            labels let Pydantic select the actual saved field schema.
-        objective: Rules combining distance and reachability errors during training.
+        model_settings: Current family settings validated by the architecture discriminator.
+        model_settings_version: Version of the model settings saved in this checkpoint.
+        objective: Rules combining cost and reachability errors during training.
     """
 
     recipe: TrainingSettings
     identity: ExperimentIdentity
     model_settings: ModelSettings
-    model_settings_version: Literal[1, 2] = 2
+    model_settings_version: Literal[4] = 4
     objective: ObjectiveSettings
 
     @field_validator("model_settings", mode="before")
     @classmethod
     def parse_model_settings(cls, value: object) -> ModelSettings:
-        """Normalize archived model fields while parsing checkpoint metadata."""
-        return read_model_settings(value)
+        """Validate the model settings saved in current checkpoint metadata."""
+        return MODEL_SETTINGS.validate_python(value)
 
 
 class CostTask(LightningModule):
@@ -69,8 +66,8 @@ class CostTask(LightningModule):
             when a full checkpoint is loaded.
         model_settings: Settings used to build `model`.
         objective_settings: Settings used to build `loss`.
-        model: `models.bundles.NeuralModel` producing distance and reachability outputs.
-        loss: `objectives.DistanceObjective` combining the two training errors.
+        model: `models.bundles.NeuralModel` producing cost and reachability outputs.
+        loss: `objectives.CostObjective` combining the two training errors.
         validation_metrics: Accumulated statistics for choosing a checkpoint.
         test_metrics: Separate statistics for final assessment. These do not select
             the checkpoint.
@@ -91,8 +88,8 @@ class CostTask(LightningModule):
             identity: Exact inputs and partitions that the checkpoint must match.
             model_settings: Validated settings for the selected neural family.
             objective: Validated rules for combining the training errors.
-            weights: Fixed weight for each distance group, computed by
-                objectives.distance_weights using training labels only.
+            weights: Fixed weight for each cost group, computed by
+                objectives.cost_group_weights using training labels only.
         """
         super().__init__()
         self.model_settings, self.objective_settings = model_settings, objective
@@ -106,11 +103,11 @@ class CostTask(LightningModule):
         )
         self.recipe, self.identity = recipe, identity
         self.model = build_model(model_settings)
-        self.loss = DistanceObjective(objective, weights)
+        self.loss = CostObjective(objective, weights)
         self.validation_metrics, self.test_metrics = CostMetrics(), CostMetrics()
 
-    def forward(self, features: Tensor) -> CostPrediction:
-        """Predict one distance and reachability logit for each input row.
+    def forward(self, features: Tensor) -> CostPredictionBatch:
+        """Predict one cost and reachability logit for each input row.
 
         Args:
             features: Base columns in `COST_FEATURE_SLICES` order, followed by any graph
@@ -118,7 +115,7 @@ class CostTask(LightningModule):
                 settings are applied inside the model, not by the caller.
 
         Returns:
-            `CostPrediction`, with both vectors aligned to the input rows.
+            `CostPredictionBatch`, with both vectors aligned to the input rows.
         """
         return self.model(features)
 
@@ -126,11 +123,11 @@ class CostTask(LightningModule):
         """Calculate a differentiable training loss for Lightning to optimize.
 
         Args:
-            batch: Feature matrix and aligned distance labels for training rows.
+            batch: Feature matrix and aligned cost labels for training rows.
             batch_idx: Zero-based batch number supplied by Lightning. Unused here.
 
         Returns:
-            The combined scalar distance/reachability loss. Lightning performs the
+            The combined scalar cost/reachability loss. Lightning performs the
             backward pass and optimizer update after this method returns.
 
         Raises:
@@ -139,7 +136,7 @@ class CostTask(LightningModule):
         features, labels = batch[:2]
         prediction = self(features)
         loss = self.loss(prediction, labels)
-        # Compare actual neighbouring states without replacing globally calibrated distances.
+        # Compare actual neighbouring states without replacing globally calibrated costs.
         if self.objective_settings.ranking_weight:
             if len(batch) != 4:
                 raise ValueError(

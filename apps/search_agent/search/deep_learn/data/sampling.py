@@ -58,7 +58,7 @@ class EmbeddingCache(NamedTuple):
 class CostSearchSettings(NamedTuple):
     """Represent one set of game rules both for exact search and as model inputs.
 
-    Each generated distance matrix uses one instance of these settings, so its labels
+    Each generated cost matrix uses one instance of these settings, so its labels
     and feature flags refer to the same legal dictionary moves.
 
     Attributes:
