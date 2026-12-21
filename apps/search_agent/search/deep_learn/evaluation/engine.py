@@ -54,6 +54,8 @@ class VertexHeuristic:
     ) -> None:
         """Bind prepared model/tables without reopening artifacts for each query."""
         self.graph_features, self.model = graph_features, model
+        self.feature_seconds = 0.0
+        self.inference_seconds = 0.0
         self.unreachable_penalty = unreachable_penalty
         self.unavailable_language = unavailable_language
         self.gatherers: dict[int, Callable[[np.ndarray], np.ndarray]] = {}
@@ -79,6 +81,7 @@ class VertexHeuristic:
         """Estimate remaining costs without pruning a legal move on model confidence."""
         if not len(sources):
             return np.empty(0, dtype=np.float32)
+        preparation_started = time.perf_counter()
         source = torch.empty((len(sources), 0))
         target_tensor = source
         if self.language:
@@ -94,11 +97,13 @@ class VertexHeuristic:
             gather = self.graph_features.bind_target(target, self.rules)
             self.gatherers[target] = gather
         graph = torch.from_numpy(gather(sources))
-        result = self.model(
-            self.encoder(
-                source, target_tensor, self.flags.expand(len(sources), -1), graph
-            )
+        encoded = self.encoder(
+            source, target_tensor, self.flags.expand(len(sources), -1), graph
         )
+        self.feature_seconds += time.perf_counter() - preparation_started
+        prediction_started = time.perf_counter()
+        result = self.model(encoded)
+        self.inference_seconds += time.perf_counter() - prediction_started
         values = result.cost.numpy().clip(0) + self.unreachable_penalty * (
             1 - result.reachable_logit.sigmoid().numpy()
         )

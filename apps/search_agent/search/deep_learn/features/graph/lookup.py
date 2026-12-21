@@ -25,6 +25,9 @@ from search_agent.search.deep_learn.features.graph.index import (
     GraphFeatureIndex,
     endpoint_feature_columns,
 )
+from search_agent.search.deep_learn.features.graph.neighbourhood import (
+    TargetNeighbourhood,
+)
 from search_agent.search.deep_learn.features.graph.paths import PathWitnesses
 from search_agent.search.deep_learn.features.rules import (
     RELATION_TAG_SHAPE,
@@ -49,6 +52,9 @@ class GraphFeatureSettings(BaseModel, frozen=True):
             Zero omits these features. See `PathWitnesses`.
         relation_histograms: Add counts of allowed labeled relations grouped by
             field and POS. See `RelationHistograms` for clipping and duplicates.
+        target_neighbourhood: Add bounded observations of legal routes of up to
+            three moves near the requested target. Truncation flags distinguish
+            incomplete scans from complete scans. See TargetNeighbourhood.
         filtered_local: Include the number of distinct legal predecessors and
             successors of each word, plus indicators that either count is zero.
             Predecessors link to a word. Successors can be reached from that word.
@@ -59,6 +65,7 @@ class GraphFeatureSettings(BaseModel, frozen=True):
     filtered_local: bool = True
     relation_histograms: bool = False
     witness_references: int = Field(default=0, ge=0)
+    target_neighbourhood: bool = False
 
     @model_validator(mode="after")
     def require_reference_prefix(self) -> Self:
@@ -75,6 +82,8 @@ class GraphFeatureSettings(BaseModel, frozen=True):
         suffix = "-relations" if self.relation_histograms else ""
         if self.witness_references:
             suffix += f"-paths{self.witness_references}"
+        if self.target_neighbourhood:
+            suffix += "-target"
         return f"features-{self.landmarks}-{int(self.filtered_local)}{suffix}.pt"
 
     @property
@@ -105,6 +114,8 @@ class GraphFeatureSettings(BaseModel, frozen=True):
         # Stored paths add endpoint measurements and a shared legal-route bound.
         if self.witness_references:
             columns.extend(PathWitnesses.names(self.witness_references))
+        if self.target_neighbourhood:
+            columns.extend(TargetNeighbourhood.NAMES)
         return tuple(columns)
 
     def endpoint_columns(self) -> tuple[list[int], list[int]]:
@@ -267,6 +278,7 @@ class GraphFeatureLookup:
         self.incoming, self.outgoing, self.settings = incoming, outgoing, settings
         self.relations: RelationHistograms | None = None
         self.paths: PathWitnesses | None = None
+        self.neighbourhood = TargetNeighbourhood(incoming, outgoing)
 
     @classmethod
     def load(
@@ -341,6 +353,8 @@ class GraphFeatureLookup:
             blocks.append(
                 self.paths.values(pairs, rules, self.settings.witness_references)
             )
+        if self.settings.target_neighbourhood:
+            blocks.append(self.neighbourhood.pairs(pairs, rules))
         return np.column_stack(blocks).astype(np.float32)
 
     def local_values(self, vertices: np.ndarray, allowed: np.ndarray) -> np.ndarray:
@@ -361,6 +375,11 @@ class GraphFeatureLookup:
         """
         index = self.lemma if rules.lemmatized else self.raw
         allowed = allowed_tags(rules)
+        neighbourhood = (
+            self.neighbourhood.bind_target(target, rules)
+            if self.settings.target_neighbourhood
+            else None
+        )
         local_cache: dict[int, np.ndarray] = {}
 
         def gather(vertices: np.ndarray) -> np.ndarray:
@@ -398,6 +417,8 @@ class GraphFeatureLookup:
                 blocks.append(
                     self.paths.values(pairs, rules, self.settings.witness_references)
                 )
+            if neighbourhood is not None:
+                blocks.append(neighbourhood(sources))
             return np.column_stack(blocks).astype(np.float32)
 
         return predict

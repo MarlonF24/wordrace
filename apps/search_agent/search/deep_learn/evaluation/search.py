@@ -242,6 +242,7 @@ def route_report(
     case_limit: int | None = None,
     include_oracle: bool = False,
     query_counts: tuple[int, int, int] = (8, 8, 4),
+    case_shard: tuple[int, int] | None = None,
 ) -> pl.DataFrame:
     """Compare fixed cases through the production engine with each candidate's policies.
 
@@ -281,20 +282,43 @@ def route_report(
         selected_cases = (
             known[: case_limit // 2] + unknown[: case_limit - case_limit // 2]
         )
+    if case_shard is not None:
+        worker, workers = case_shard
+        selected_cases = [
+            case
+            for index, case in enumerate(selected_cases)
+            if index % workers == worker
+        ]
     nodes = pl.read_parquet(graph_dir / "wiktionary_nodes.parquet").sort("node_id")
     words = nodes["word"].to_list()
     word_ids = dict(zip(words, range(len(words))))
     embeddings = np.load(embeddings_path, mmap_mode="r")
 
     # Share immutable model/table objects. Query-local feature caches are created separately.
-    providers = {
-        spec: GraphFeatureLookup.load(root / "data/tables", spec)
-        for spec in {
-            candidate.features
-            for candidate in candidates
-            if candidate.features is not None
-        }
+    specifications = {
+        candidate.features for candidate in candidates if candidate.features is not None
     }
+    providers: dict[GraphFeatureSettings, GraphFeatureLookup] = {}
+    if specifications:
+        combined = GraphFeatureSettings(
+            landmarks=max(spec.landmarks for spec in specifications),
+            filtered_local=any(spec.filtered_local for spec in specifications),
+            relation_histograms=any(
+                spec.relation_histograms for spec in specifications
+            ),
+            witness_references=max(spec.witness_references for spec in specifications),
+            target_neighbourhood=any(
+                spec.target_neighbourhood for spec in specifications
+            ),
+        )
+        shared = GraphFeatureLookup.load(root / "data/tables", combined)
+        for spec in specifications:
+            provider = GraphFeatureLookup(
+                shared.raw, shared.lemma, shared.incoming, shared.outgoing, spec
+            )
+            provider.relations = shared.relations if spec.relation_histograms else None
+            provider.paths = shared.paths if spec.witness_references else None
+            providers[spec] = provider
     prepared = [
         (
             candidate,
@@ -310,7 +334,9 @@ def route_report(
     ]
     frames = []
     for case in selected_cases:
-        path = output / f"case-{case.identifier}.parquet"
+        case_directory = output.parent / "cases" if case_shard else output
+        case_directory.mkdir(parents=True, exist_ok=True)
+        path = case_directory / f"case-{case.identifier}.parquet"
         if path.exists():
             frames.append(pl.read_parquet(path))
             continue
@@ -419,6 +445,11 @@ def route_report(
                             policy,
                         )
                     )
+                    if isinstance(scorer, VertexHeuristic):
+                        result.update(
+                            feature_seconds=scorer.feature_seconds,
+                            inference_seconds=scorer.inference_seconds,
+                        )
                     exact = oracles[(source, target)][mode]
                     result.update(
                         model=name,
@@ -446,6 +477,11 @@ def route_report(
         frames.append(frame)
         print(f"Route case {case.identifier} complete at budget {budget}.", flush=True)
     results = pl.concat(frames, how="diagonal_relaxed")
+    return write_route_report(results, output)
+
+
+def write_route_report(results: pl.DataFrame, output: Path) -> pl.DataFrame:
+    """Write equal-rule summaries and plots from checked per-query results."""
     results.write_parquet(output / "queries.parquet")
     grouped = (
         results.filter(pl.col("reachable"))
@@ -487,8 +523,15 @@ def plot_searches(cases: pl.DataFrame, path: Path) -> None:
 
     groups = cases.select("scope", "mode").unique(maintain_order=True).rows()
     figure, axes = plt.subplots(
-        len(groups), 2, figsize=(13, 4 * len(groups)), squeeze=False
+        max(1, len(groups)), 2, figsize=(13, 4 * max(1, len(groups))), squeeze=False
     )
+    # Sparse-rule shards can contain no reachable pairs. Keep that outcome explicit.
+    if not groups:
+        axes[0, 0].text(
+            0.5, 0.5, "No reachable query pairs in this assessment", ha="center"
+        )
+        axes[0, 0].set_axis_off()
+        axes[0, 1].set_axis_off()
     for row, (scope, mode) in enumerate(groups):
         selected = cases.filter((pl.col("scope") == scope) & (pl.col("mode") == mode))
         for model in selected["model"].unique(maintain_order=True):
