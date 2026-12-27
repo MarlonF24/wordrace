@@ -1,4 +1,1 @@
-from __future__ import annotations
-
-from .ENV import ENV
-from .db import *
+"""WordRace search service; importing the package performs no service construction."""

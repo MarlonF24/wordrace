@@ -10,7 +10,7 @@ from sqlalchemy.schema import CreateSchema
 
 from alembic import context
 
-from search_agent.ENV import ENV
+from search_agent.environment import ENV
 from search_agent.db.ML.schema import ML_SCHEMA_NAME, MLBase
 
 # this is the Alembic Config object, which provides

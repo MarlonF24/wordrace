@@ -7,6 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "db:dictionary": "bun src/lib/db/dictionary/seed.ts",
     "db:migrate": "bun src/lib/db/migrate.ts",
     "db:push": "drizzle-kit push",
     "mlapi": "bunx openapi-ts"

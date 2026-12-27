@@ -8,6 +8,8 @@
 .ruff_cache/
 **/*.dump
 search/benchmark_results/
-search/deep_learn/artifacts/datasets/
+search/generalised_search/scoring/heuristic/learned/artifacts/datasets/
 tests/
-search/deep_learn/runs/
+search/generalised_search/scoring/heuristic/learned/runs/
+search/graph/data/
+search/igraph_search/graph_parquet_dump/

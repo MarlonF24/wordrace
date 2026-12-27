@@ -1,8 +1,8 @@
 """Generate word vectors on CPU or GPU and COPY them into an empty embedding table.
 
-Sentence Transformers owns tokenization, pooling, batching and normalization.
-Only nonempty, single-token dictionary keys are eligible because ml.embeddings
-currently rejects whitespace. The entire load, index rebuild and provenance
+Sentence Transformers performs tokenization, pooling, batching and normalization.
+Every nonempty dictionary vocabulary key is eligible, including multiword terms.
+The entire load, index rebuild and provenance
 comment commit together. Database generation failures roll back the load. Existing vectors are never
 overwritten or mixed with a different generation configuration.
 """
@@ -29,10 +29,10 @@ from sqlalchemy import Table, select
 from search_agent.db import (
     EMBEDDING_DIMENSION,
     EMBEDDINGS_INDEX_NAME,
-    SYNC_ENGINE,
     Embeddings,
     Words,
 )
+from search_agent.db.db import SYNC_ENGINE
 
 
 class EmbeddingSeedSettings(BaseSettings):
@@ -154,7 +154,7 @@ def seed_embeddings(settings: EmbeddingSeedSettings) -> None:
             while words := list(
                 connection.scalars(
                     select(Words.word)
-                    .where(Words.word > last_word, Words.word.op("!~")(r"\s"))
+                    .where(Words.word > last_word)
                     .order_by(Words.word)
                     .limit(settings.chunk_size)
                 )
@@ -182,7 +182,7 @@ def seed_embeddings(settings: EmbeddingSeedSettings) -> None:
                 buffer = io.StringIO()
                 csv.writer(buffer).writerows(
                     (word, Vector(vector).to_text())
-                    for word, vector in zip(words, vectors)
+                    for word, vector in zip(words, vectors, strict=True)
                 )
                 buffer.seek(0)
                 cursor.copy_expert(

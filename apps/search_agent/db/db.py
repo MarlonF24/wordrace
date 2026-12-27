@@ -6,14 +6,17 @@ pgvector conversions needed to exchange numeric vectors with PostgreSQL.
 """
 
 from __future__ import annotations
-from sqlalchemy import create_engine, event
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+
 from pgvector.psycopg2 import register_vector as register_sync_vector
+from psycopg2.extensions import connection as PsycopgConnection
+from sqlalchemy import create_engine, event
+from sqlalchemy.engine import AdaptedConnection
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import ConnectionPoolEntry
 
-from search_agent.ENV import ENV
 from search_agent.db.ML import driver_setup as ml_driver_setup
-
+from search_agent.environment import ENV
 
 ASYNC_ENGINE = create_async_engine(ENV.database_url(), echo=False, pool_pre_ping=True)
 SYNC_ENGINE = create_engine(
@@ -22,7 +25,9 @@ SYNC_ENGINE = create_engine(
 
 
 @event.listens_for(ASYNC_ENGINE.sync_engine, "connect")
-def async_driver_setup(dbapi_connection, connection_record):
+def async_driver_setup(
+    dbapi_connection: AdaptedConnection, connection_record: ConnectionPoolEntry
+) -> None:
     """Register vector decoding whenever the asynchronous engine opens a connection.
 
     Args:
@@ -30,17 +35,21 @@ def async_driver_setup(dbapi_connection, connection_record):
             ml.driver_setup registration helper.
         connection_record: Pool bookkeeping supplied by SQLAlchemy; unused here.
     """
+    del connection_record
     ml_driver_setup(dbapi_connection)
 
 
 @event.listens_for(SYNC_ENGINE, "connect")
-def sync_driver_setup(dbapi_connection, connection_record):
+def sync_driver_setup(
+    dbapi_connection: PsycopgConnection, connection_record: ConnectionPoolEntry
+) -> None:
     """Register vector decoding for each new psycopg2 connection.
 
     Args:
         dbapi_connection: Newly opened synchronous DBAPI connection.
         connection_record: SQLAlchemy pool bookkeeping; unused here.
     """
+    del connection_record
     register_sync_vector(dbapi_connection)
 
 

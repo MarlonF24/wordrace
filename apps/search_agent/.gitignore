@@ -214,12 +214,8 @@ __marimo__/
 *.pt
 *.dump
 
-# Experiment configurations, metrics, and checkpoints are generated artifacts.
-search/deep_learn/runs/
+# Graph generations contain database-derived node maps, identities, and arrays.
+/search/graph/data/
+/search/graph/compact/*
+!/search/graph/compact/README.md
 
-# Prepared datasets, vertex caches, and row-aligned structural sidecars.
-search/deep_learn/artifacts/datasets/
-
-# Downloaded model releases and their graph-feature lookup tables.
-search/deep_learn/artifacts/models/*
-!search/deep_learn/artifacts/models/.gitkeep

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import shutil
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -15,29 +16,49 @@ import torch
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from search_agent.db import EMBEDDING_DIMENSION, SelectableLexicalKey, WinkPosTag
-from search_agent.search.adjacency import prepare_tagged_edges
-from search_agent.search.contracts import EdgeConstraints
-from search_agent.search.deep_learn.artifacts import sha256_file
-from search_agent.search.deep_learn.data.route_examples import (
+from search_agent.search.contracts import (
+    EdgeConstraints,
+    EdgeDirection,
+    LinkLookupConstraints,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.artifacts import (
+    sha256_file,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.data.route_examples import (
     RouteDataSettings,
     generate,
     rule_cases,
 )
-from search_agent.search.deep_learn.features.graph.index import GraphFeatureIndex
-from search_agent.search.deep_learn.features.graph.lookup import (
+from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.index import (
+    GraphFeatureIndex,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.lookup import (
     GraphFeatureLookup,
     GraphFeatureSettings,
     RelationHistograms,
     prepare_relation_histograms,
 )
-from search_agent.search.deep_learn.models.bundles import build_model, export_model
-from search_agent.search.deep_learn.models.config import (
+from search_agent.search.generalised_search.scoring.heuristic.learned.models.bundles import (
+    build_model,
+    export_model,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
     FeatureInputs,
     ResidualMLPSettings,
 )
-from search_agent.search.deep_learn.serving.config import SavedFile, ServingManifest
-from search_agent.search.deep_learn.serving.predictor import LearnedCostPredictor
-from search_agent.search.network_analysis import load_network
+from search_agent.search.generalised_search.scoring.heuristic.learned.serving.config import (
+    SavedFile,
+    ServingManifest,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.serving.predictor import (
+    LearnedCostPredictor,
+)
+from search_agent.search.graph.adjacency import (
+    TAGGED_LAYOUT_FILENAME,
+    prepare_tagged_edges,
+)
+from search_agent.search.graph.artifacts import GraphIdentity
+from search_agent.search.network_analysis.network_analysis import load_network
 
 
 def fixture_graph(root: Path) -> Path:
@@ -45,7 +66,7 @@ def fixture_graph(root: Path) -> Path:
     root.mkdir()
     pl.DataFrame(
         {"node_id": range(12), "word": [f"word{index}" for index in range(12)]}
-    ).write_parquet(root / "wiktionary_nodes.parquet")
+    ).write_parquet(root / "nodes.parquet")
     rows = []
     fields = list(SelectableLexicalKey)
     for form in (0, 1):
@@ -84,7 +105,8 @@ def fixture_graph(root: Path) -> Path:
             ("target_pos", pl.String),
         ],
         orient="row",
-    ).write_parquet(root / "wiktionary_edges.parquet")
+    ).write_parquet(root / "edges.parquet")
+    GraphIdentity.from_files(root / "nodes.parquet", root / "edges.parquet").write(root)
     return root
 
 
@@ -98,7 +120,9 @@ def test_graph_features_cover_arbitrary_masks_and_match_graph_degrees(
     for form, name in ((False, "raw"), (True, "lemma")):
         graph = load_network(EdgeConstraints(lemmatized=form), graph_dir)
         GraphFeatureIndex.build(graph, 2, 42).save(tables / f"{name}.npz")
-    prepare_tagged_edges(graph_dir / "wiktionary_edges.parquet", tables / "tagged", 12)
+    prepare_tagged_edges(
+        graph_dir / "edges.parquet", tables / "tagged", GraphIdentity.read(graph_dir)
+    )
     provider = GraphFeatureLookup.load(tables, GraphFeatureSettings(landmarks=2))
     pairs = np.column_stack((np.arange(12), np.full(12, 3)))
     fields = [SelectableLexicalKey.GLOSSES, SelectableLexicalKey.SYNONYMS]
@@ -107,7 +131,8 @@ def test_graph_features_cover_arbitrary_masks_and_match_graph_degrees(
     for form, field_bits, pos_bits in itertools.product(
         (False, True), range(4), range(4)
     ):
-        rules = EdgeConstraints(
+        rules = LinkLookupConstraints(
+            edge_direction=EdgeDirection.OUTGOING,
             lemmatized=form,
             available_lexical_fields=frozenset(
                 field for i, field in enumerate(fields) if field_bits & (1 << i)
@@ -162,7 +187,7 @@ def test_graph_features_cover_arbitrary_masks_and_match_graph_degrees(
     # Reload the complete serving package, including semantic columns and asset hashes.
     weights = tmp_path / "model.pt"
     export_model(model, weights, graph_columns=provider.schema())
-    node_path = graph_dir / "wiktionary_nodes.parquet"
+    node_path = graph_dir / "nodes.parquet"
     manifest = ServingManifest(
         model=SavedFile(path=weights, sha256=sha256_file(weights)),
         nodes=SavedFile(path=node_path, sha256=sha256_file(node_path)),
@@ -173,6 +198,7 @@ def test_graph_features_cover_arbitrary_masks_and_match_graph_degrees(
         ),
         features=GraphFeatureSettings(landmarks=2),
     )
+    shutil.copyfile(graph_dir / "graph.json", tmp_path / "graph.json")
     manifest_path = tmp_path / "serving.json"
     manifest_path.write_text(manifest.model_dump_json())
     predictor = LearnedCostPredictor.load(manifest_path, torch.device("cpu"))
@@ -180,12 +206,18 @@ def test_graph_features_cover_arbitrary_masks_and_match_graph_degrees(
     async def predict() -> None:
         """Exercise empty and unusual selections through the public word interface."""
         with patch(
-            "search_agent.search.deep_learn.features.language.lookup.get_semantic_embeddings",
+            "search_agent.search.generalised_search.scoring.heuristic.learned.features.language.lookup.get_semantic_embeddings",
             new_callable=AsyncMock,
         ) as fetch:
             for rules in (
-                EdgeConstraints(available_lexical_fields=frozenset()),
-                EdgeConstraints(available_pos=frozenset({WinkPosTag.NOUN})),
+                LinkLookupConstraints(
+                    edge_direction=EdgeDirection.OUTGOING,
+                    available_lexical_fields=frozenset(),
+                ),
+                LinkLookupConstraints(
+                    edge_direction=EdgeDirection.OUTGOING,
+                    available_pos=frozenset({WinkPosTag.NOUN}),
+                ),
             ):
                 bound = await predictor.bind_target(
                     "word3", AsyncMock(spec=AsyncSession), rules
@@ -267,6 +299,12 @@ def test_route_data_keeps_unseen_rule_families_out_of_training(
     assert masks["training"].isdisjoint(masks["validation"] | masks["test"])
     assert masks["validation"].isdisjoint(masks["test"])
     generate(settings)
+
+    # The shared layout is sufficient to resume; no second completion marker is written.
+    assert (
+        settings.output_dir / "tables" / "tagged" / TAGGED_LAYOUT_FILENAME
+    ).is_file()
+    assert not (settings.output_dir / "tables" / "tagged" / "complete.json").exists()
     # A new Python process may serialize the same rule sets in another order.
     manifest_path = settings.output_dir / "inputs.json"
     manifest = json.loads(manifest_path.read_text())
@@ -297,7 +335,10 @@ def test_route_data_keeps_unseen_rule_families_out_of_training(
         lookup = GraphFeatureLookup.load(
             settings.output_dir / "tables", feature_settings
         )
-        values = lookup.pairs(pairs, EdgeConstraints())
+        values = lookup.pairs(
+            pairs,
+            LinkLookupConstraints.from_rules(EdgeConstraints(), EdgeDirection.OUTGOING),
+        )
         source_columns, target_columns = feature_settings.endpoint_columns()
         assert values.shape[1] == feature_settings.column_count == len(lookup.schema())
         np.testing.assert_array_equal(
@@ -312,7 +353,9 @@ def test_actual_searches_allow_long_paths_and_two_outgoing_lanes(
     tmp_path: Path,
 ) -> None:
     """Regular search can exceed seven moves, while Collide finds a common descendant."""
-    from search_agent.search.deep_learn.evaluation.engine import search_case
+    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.engine import (
+        search_case,
+    )
 
     graph_dir = fixture_graph(tmp_path / "graph")
     graph = load_network(
@@ -346,7 +389,7 @@ def test_actual_searches_allow_long_paths_and_two_outgoing_lanes(
             30,
             "collide",
             5,
-            CollideSearchPolicy(heuristic_weight=0, alternate_lanes=True),
+            CollideSearchPolicy(ordering="uniform_cost", alternate_lanes=True),
         )
     )
     assert collide["scored_words"] == 0
@@ -359,20 +402,25 @@ def test_target_evidence_and_compact_search_respect_joint_rule_labels(
     tmp_path: Path,
 ) -> None:
     """Positive local witnesses and exact routes obey the selected field/POS pairs."""
-    from search_agent.search.adjacency import TaggedNeighbours
-    from search_agent.search.array_graph import ArrayGraph
-    from search_agent.search.deep_learn.features.graph.neighbourhood import (
+    from search_agent.search.generalised_search.algorithm import (
+        GeneralisedShortestPathSearch,
+    )
+    from search_agent.search.generalised_search.link_lookup.array_lookup import (
+        ArrayGraph,
+    )
+    from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.neighbourhood import (
         TargetNeighbourhood,
     )
-    from search_agent.search.search import GeneralisedShortestPathSearch
+    from search_agent.search.graph.adjacency import TaggedNeighbours
 
     graph_dir = fixture_graph(tmp_path / "graph")
     bundle = tmp_path / "bundle"
     tables = bundle / "tables" / "tagged"
-    prepare_tagged_edges(graph_dir / "wiktionary_edges.parquet", tables, 12)
-    pl.read_parquet(graph_dir / "wiktionary_nodes.parquet").write_parquet(
-        bundle / "nodes.parquet"
+    prepare_tagged_edges(
+        graph_dir / "edges.parquet", tables, GraphIdentity.read(graph_dir)
     )
+    shutil.copyfile(graph_dir / "nodes.parquet", bundle / "nodes.parquet")
+    shutil.copyfile(graph_dir / "graph.json", bundle / "graph.json")
     snapshot = ArrayGraph.load(bundle / "nodes.parquet", tables)
     search = GeneralisedShortestPathSearch.bidirectional_uniform_cost(
         snapshot.outgoing,
@@ -401,15 +449,16 @@ def test_target_evidence_and_compact_search_respect_joint_rule_labels(
         ),
         (frozenset({WinkPosTag.NOUN}), frozenset(WinkPosTag)),
     ):
-        rules = EdgeConstraints(
-            lemmatized=form, available_lexical_fields=fields, available_pos=positions
+        rules = LinkLookupConstraints(
+            edge_direction=EdgeDirection.OUTGOING,
+            lemmatized=form,
+            available_lexical_fields=fields,
+            available_pos=positions,
         )
         graph = load_network(rules, graph_dir)
         saved = asyncio.run(
-            snapshot.outgoing(
-                ["word0", "word3", "word8", "absent"],
-                session=AsyncMock(spec=AsyncSession),
-                edge_constraints=rules,
+            snapshot.outgoing.bind_constraints(rules)(
+                ["word0", "word3", "word8", "absent"]
             )
         )
         # The shared array reader must match the graph oracle for every selected label combination.
@@ -441,7 +490,9 @@ def test_target_evidence_and_compact_search_respect_joint_rule_labels(
 
 def test_search_plot_reports_no_reachable_queries(tmp_path: Path) -> None:
     """Sparse-rule evaluator shards produce a diagnostic instead of failing plotting."""
-    from search_agent.search.deep_learn.evaluation.search import plot_searches
+    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.search import (
+        plot_searches,
+    )
 
     output = tmp_path / "empty-search.png"
     plot_searches(pl.DataFrame(schema={"scope": pl.String, "mode": pl.String}), output)

@@ -24,34 +24,51 @@ from search_agent.db import (
 from search_agent.search.contracts import (
     CollideSearchPolicy,
     EdgeConstraints,
+    EdgeDirection,
+    LinkLookupConstraints,
     SearchPolicy,
 )
-from search_agent.search.deep_learn.features.assembly import (
+from search_agent.search.generalised_search.scoring.heuristic.learned.features.assembly import (
     PairFeatureAssembler,
     build_cost_features,
 )
-from search_agent.search.deep_learn.features.graph.lookup import EmptyGraphFeatures
-from search_agent.search.deep_learn.features.language.lookup import (
+from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.lookup import (
+    EmptyGraphFeatures,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.features.language.lookup import (
     DatabaseEmbeddingLookup,
     WordEmbeddingLookup,
 )
-from search_agent.search.deep_learn.features.language.vectors import cosine_similarity
-from search_agent.search.deep_learn.features.lookup import PairFeatureLookup
-from search_agent.search.deep_learn.features.rules import encode_rule_flags
-from search_agent.search.deep_learn.features.schema import COST_FEATURE_COUNT
-from search_agent.search.deep_learn.models.bundles import (
+from search_agent.search.generalised_search.scoring.heuristic.learned.features.language.vectors import (
+    cosine_similarity,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.features.lookup import (
+    PairFeatureLookup,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.features.rules import (
+    encode_rule_flags,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+    COST_FEATURE_COUNT,
+    InputSchema,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.models.bundles import (
     build_model,
     export_model,
     load_inference,
     load_model,
 )
-from search_agent.search.deep_learn.models.config import (
+from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
     MODEL_SETTINGS,
     FeatureInputs,
     ResidualMLPSettings,
 )
-from search_agent.search.deep_learn.models.trees import TreeBundle
-from search_agent.search.deep_learn.serving.predictor import LearnedCostPredictor
+from search_agent.search.generalised_search.scoring.heuristic.learned.models.trees import (
+    TreeBundle,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.serving.predictor import (
+    LearnedCostPredictor,
+)
 
 
 def test_model_families_reject_irrelevant_and_inconsistent_options() -> None:
@@ -111,7 +128,11 @@ def test_predictor_uses_injected_providers_and_fetches_target_once() -> None:
     async def predict() -> None:
         """Reuse a bound target while checking empty and repeated source batches."""
         session = AsyncMock(spec=AsyncSession)
-        bound = await predictor.bind_target("target", session, EdgeConstraints())
+        bound = await predictor.bind_target(
+            "target",
+            session,
+            LinkLookupConstraints.from_rules(EdgeConstraints(), EdgeDirection.OUTGOING),
+        )
         result = await bound(["source", "unknown", "source"])
         assert set(result) == {"source", "unknown"}
         assert all(np.isfinite(value.cost) for value in result.values())
@@ -143,7 +164,7 @@ def test_classical_artifact_exposes_the_same_numerical_interface(
         ),
         columns=np.array([COST_FEATURE_COUNT]),
         structural_width=1,
-        graph_columns=("source_allowed_log_out_degree",),
+        input_schema=InputSchema(graph_columns=("source_allowed_log_out_degree",)),
     )
     path = tmp_path / "model.joblib"
     bundle.save(path)
@@ -182,10 +203,11 @@ def test_feature_assembly_matches_training_inputs_and_saved_weights(
     fields = (np.arange(NUM_SELECTABLE_LEXICAL_KEYS) % 2).astype(np.float32)
     pos = (np.arange(NUM_WINK_POS_TAGS) % 3 == 0).astype(np.float32)
     rules = torch.from_numpy(
-        np.concatenate(([1], fields, pos)).astype(np.float32)
+        np.concatenate(([1], fields, pos, [1, 0, 0])).astype(np.float32)
     ).expand(3, -1)
     # Serving encodes the same selected rules as independently prepared training inputs.
-    constraints = EdgeConstraints(
+    constraints = LinkLookupConstraints(
+        edge_direction=EdgeDirection.OUTGOING,
         lemmatized=True,
         available_lexical_fields=frozenset(
             field for index, field in enumerate(SelectableLexicalKey) if fields[index]
@@ -195,7 +217,7 @@ def test_feature_assembly_matches_training_inputs_and_saved_weights(
         ),
     )
     np.testing.assert_array_equal(encode_rule_flags(constraints), rules[0].numpy())
-    expected = build_cost_features(source, target, True, fields, pos)
+    expected = build_cost_features(source, target, constraints)
     actual = PairFeatureAssembler(True)(
         torch.from_numpy(source), torch.from_numpy(target), rules, torch.empty(3, 0)
     )
@@ -225,7 +247,7 @@ def test_feature_assembly_matches_training_inputs_and_saved_weights(
             ("first", np.full(EMBEDDING_DIMENSION, np.nan)),
         ]
         with patch(
-            "search_agent.search.deep_learn.features.language.lookup.get_semantic_embeddings",
+            "search_agent.search.generalised_search.scoring.heuristic.learned.features.language.lookup.get_semantic_embeddings",
             new_callable=AsyncMock,
             return_value=rows,
         ):

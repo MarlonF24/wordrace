@@ -68,15 +68,27 @@ explicit = true
 entrypoint = "search_agent.api:app"
 
 [tool.pyright]
-exclude = ["search/deep_learn/runs", "search/deep_learn/artifacts", "**/__pycache__"]
+typeCheckingMode = "strict"
+exclude = [
+    "search/generalised_search/scoring/heuristic/learned/runs",
+    "search/generalised_search/scoring/heuristic/learned/artifacts",
+    "alembic/**",
+    "db/generated/**",
+    ".venv/**",
+    "**/__pycache__",
+]
 venvPath = "."
 venv = ".venv"
 extraPaths = [".."]
 pythonVersion = "3.14"
 
+[tool.ruff]
+# Apply Ruff's available fixes on save, including fixes it marks unsafe.
+unsafe-fixes = true
+force-exclude = true
+extend-exclude = ["alembic/**", "db/generated/**"]
+
 [tool.ruff.lint]
 logger-objects = ["search_agent.logger.logger"]
-
-[tool.ruff.lint.per-file-ignores]
-# The service exposes its environment settings through the established ENV module.
-"ENV.py" = ["N999"]
+# Strict Pyright reports undefined names; Ruff cannot infer a safe automatic fix.
+ignore = ["F821"]

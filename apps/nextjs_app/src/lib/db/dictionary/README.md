@@ -8,7 +8,8 @@ This module owns the processed lexical database used by the game UI and by graph
 - `types.ts`: raw Kaikki entry shapes, selectable lexical-field unions, processed `WordRecord` shapes, and `RichText`/`RichToken`.
 - `seed.ts`: bulk loader and processor from JSONL into processed dictionary JSONB.
 - `service.ts`: query-time filtering of processed records by selected lexical fields.
-- `custom_migrations.sql`: source SQL for `flatten_lexical_blob_mapped`, which extracts link targets from processed JSONB.
+- `migrations/*_dictionary_functions/migration.sql` at the app root: canonical SQL for
+  `dictionary.flatten_lexical_blob_mapped`, which extracts token links from processed JSONB.
 
 ## Data Shape
 
@@ -24,7 +25,7 @@ Raw Kaikki entries are grouped by lowercased word, then converted into `WordReco
 ## Processing Flow
 
 1. `loadRawData` streams the JSONL source into `dictionary_raw`.
-2. `hydrateWithProcessing` groups raw rows by lowercased word.
+2. `rebuildProcessedDictionary` groups raw rows by lowercased word.
 3. `processRawEntry` extracts entry-level fields and delegates senses to `processSenses`.
 4. `processSenses` builds a gloss tree and avoids repeating parent gloss text on every child.
 5. `processObjectLexicalField` tokenizes printable object fields, such as synonym words or example text, into `RichText`.
@@ -53,4 +54,24 @@ words or the source entry's Wiktionary POS.
 
 `drizzle push` can sometimes make dictionary performance worse by reinserting rows or changing JSON handling. If performance drops after a push, reseed the dictionary data, especially when Drizzle creates a temporary `__new_dictionary` table and renames it back to `dictionary`.
 
-After changing `RichToken`, POS parsing, or `flatten_lexical_blob_mapped`, reseed processed dictionary rows and regenerate `apps/search_agent/search/graph/*.parquet`.
+After changing `RichToken`, POS parsing, or `flatten_lexical_blob_mapped`, reseed processed dictionary rows and regenerate `apps/search_agent/search/graph/data/*.parquet`.
+
+## Explicit maintenance commands
+
+`bun run db:dictionary rebuild-processed` rebuilds processed rows from existing raw
+entries while preserving `Words` and embeddings. The production image bundles the
+same command as `bun /app/dist/dictionary.mjs rebuild-processed`. It rejects an empty
+raw-entry table before changing processed rows. Ordinary deployments never run this
+command.
+
+Whitespace tokens are stored as literal strings by the tokenizer and are excluded
+from clickable word tokens. Fresh imports and processed dictionary rebuilds produce
+this representation directly.
+
+`sync-vocabulary` adds processed keys that are absent from `Words`; it never truncates
+vocabulary or dependent stores. `import-raw` explicitly invokes the raw import using
+the configured source path. Re-export and rebuild graph assets after processing
+changes. Regenerating existing semantic vectors is optional.
+
+The processed rebuild holds a database transaction and table lock until COPY completes.
+Run it as a maintenance operation; failures roll back the database replacement.

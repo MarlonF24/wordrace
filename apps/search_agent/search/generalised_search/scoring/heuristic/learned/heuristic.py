@@ -1,0 +1,69 @@
+"""Adapt one learned word-pair predictor to the fixed-target heuristic interface."""
+
+import math
+from collections.abc import Collection
+
+from pydantic import NonNegativeFloat, validate_call
+from search_agent.environment import CALL_VALIDATION
+from search_agent.search.contracts import (
+    Finite,
+    LinkLookupConstraints,
+    LookupWord,
+)
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..heuristic import BoundHeuristic, CallableHeuristic, Heuristic, WordScores
+from .contracts import CostPredictor
+
+
+class PredictedCostHeuristic(Heuristic):
+    """Convert one prepared model's path costs and reachability into ordering scores.
+
+    Missing predictions use not_found_value. Predictions are clipped at zero and
+    adjusted by unreachable_penalty * (1 - reachable_probability). Neither this
+    adjustment nor learned predictions establish a bound. Session lifetime belongs
+    to assembly; the model and immutable feature assets can be shared.
+    """
+
+    @validate_call(config=CALL_VALIDATION)
+    def __init__(
+        self,
+        predictor: CostPredictor,
+        session: AsyncSession,
+        not_found_value: float = math.inf,
+        unreachable_penalty: Finite[NonNegativeFloat] = 0.0,
+    ) -> None:
+        """Retain the predictor and request session without loading target features.
+
+        not_found_value orders words for which the predictor returns no estimate.
+        unreachable_penalty adds cost units in proportion to predicted unreachability;
+        it must be finite and nonnegative. NaN missing-value priorities are rejected."""
+        if math.isnan(not_found_value):
+            raise ValueError("Missing-prediction priority cannot be NaN.")
+        self.predictor = predictor
+        self.session, self.not_found_value, self.unreachable_penalty = (
+            session,
+            not_found_value,
+            unreachable_penalty,
+        )
+
+    async def bind_target(
+        self, target: LookupWord, constraints: LinkLookupConstraints
+    ) -> BoundHeuristic:
+        """Prepare one target with the frontier's authoritative traversal constraints."""
+        predict = await self.predictor.bind_target(target, self.session, constraints)
+
+        async def score_words(words: Collection[LookupWord]) -> WordScores:
+            """Score distinct requested words without pruning on model confidence."""
+            predictions = await predict(set(words)) if words else {}
+            scores = {
+                word: max(0.0, result.cost)
+                + self.unreachable_penalty * (1.0 - result.reachable_probability)
+                for word, result in predictions.items()
+            }
+            return {
+                word: 0.0 if word == target else scores.get(word, self.not_found_value)
+                for word in words
+            }
+
+        return CallableHeuristic(score_words)

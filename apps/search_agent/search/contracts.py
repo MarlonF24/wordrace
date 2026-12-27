@@ -14,16 +14,29 @@ receive these normalized keys without repeating validation for each visited word
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
-from typing import Annotated, Literal
+from enum import StrEnum
+from typing import Annotated, Literal, NamedTuple
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import (
+    AllowInfNan,
+    BaseModel,
+    ConfigDict,
+    Field,
+    NonNegativeFloat,
+    PositiveFloat,
+    StringConstraints,
+)
 
 from search_agent.db import SelectableLexicalKey, WinkPosTag
 
 type LookupWord = Annotated[
     str, StringConstraints(strict=True, min_length=1, to_lower=True)
 ]
+
+
+# Cost coefficients must remain finite; resource-limit fields separately permit infinity.
+type Finite[T: float] = Annotated[T, AllowInfNan(False)]
+"""Require a floating-point type to reject NaN and both infinities."""
 
 
 class EdgeConstraints(BaseModel):
@@ -54,6 +67,36 @@ class EdgeConstraints(BaseModel):
 
 # Reuse the immutable default when callers leave legal-link rules unspecified.
 DEFAULT_EDGE_CONSTRAINTS = EdgeConstraints()
+
+
+class EdgeDirection(StrEnum):
+    """Select traversal of original edges, reversed edges, or their union.
+
+    Declaration order also defines the direction columns in learned inputs.
+    This describes one frontier independently of the number of active frontiers.
+    """
+
+    OUTGOING = "outgoing"
+    INCOMING = "incoming"
+    BIDIRECTIONAL = "bidirectional"
+
+
+class LinkLookupConstraints(EdgeConstraints):
+    """Combine legal edge labels with the direction followed by one frontier."""
+
+    edge_direction: EdgeDirection
+
+    @classmethod
+    def from_rules(
+        cls, rules: EdgeConstraints, direction: EdgeDirection
+    ) -> LinkLookupConstraints:
+        """Retain the game rules and select the provider's configured direction."""
+        return cls(
+            lemmatized=rules.lemmatized,
+            available_lexical_fields=rules.available_lexical_fields,
+            available_pos=rules.available_pos,
+            edge_direction=direction,
+        )
 
 
 class RegularSearchResult(BaseModel):
@@ -126,17 +169,17 @@ class SearchPolicy(BaseModel):
 
     Attributes:
         ordering: A-star includes moves already spent. Greedy ordering uses the
-            remaining-cost estimate alone.
+            remaining-cost estimate alone. Uniform-cost ordering uses accumulated cost.
         heuristic_weight: Multiplier of predicted remaining cost in A-star ordering.
-            Zero uses uniform-cost search and avoids unnecessary model calls.
+            Uniform-cost ordering uses accumulated cost without calling the model.
         unreachable_penalty: Additional cost units times predicted unreachability.
             It changes ordering and never removes a legal candidate.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
-    ordering: Literal["astar", "greedy"] = "astar"
-    heuristic_weight: float = Field(default=1, ge=0)
-    unreachable_penalty: float = Field(default=0, ge=0)
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    ordering: Literal["astar", "greedy", "uniform_cost"] = "astar"
+    heuristic_weight: PositiveFloat = 1.0
+    unreachable_penalty: NonNegativeFloat = 0.0
 
 
 class CollideSearchPolicy(SearchPolicy):
@@ -163,8 +206,7 @@ class SearchPolicies(BaseModel):
     collide: CollideSearchPolicy = Field(default_factory=CollideSearchPolicy)
 
 
-@dataclass(frozen=True)
-class SearchAlgorithms:
+class SearchAlgorithms(NamedTuple):
     """Keep typed search callables for each game objective.
 
     Attributes:

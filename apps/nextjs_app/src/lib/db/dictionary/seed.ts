@@ -1,8 +1,8 @@
 /**
  * Import source dictionary entries and rebuild the records used by the game.
  *
- * This file executes database imports at module load; it is a script rather
- * than a library module. The calls at the bottom select which tables to rebuild.
+ * Importing this module exposes transformation helpers without database writes.
+ * Explicit maintenance commands at the bottom select the operation to run.
  */
 import pg from 'pg';
 import { from as copyFrom, to as copyTo } from 'pg-copy-streams';
@@ -99,43 +99,27 @@ async function loadRawData(
  * Convert source text into clickable tokens and nested meanings, then stream
  * the records into PostgreSQL. Log and skip any word that fails conversion.
  *
- * @param reseedWords - Also rebuild the word-key table. Clearing it uses CASCADE,
- * which clears dependent tables such as embeddings.
- * @param minRowsForAbort - Skip the rebuild at this row count or above.
- * Otherwise, erase the processed dictionary before rebuilding it.
+ * Existing Words keys and embeddings are preserved. Run sync-vocabulary separately
+ * after importing new raw words.
  */
-async function hydrateWithProcessing(
-    reseedWords: boolean = false,
-    minRowsForAbort: number = EXPECTED_DICTIONARY_ROW_COUNT
-) {
-    
-    const client = new pg.Client(dbConfig);
-    await client.connect();
-    const res = await client.query(`SELECT COUNT(*) FROM ${fullDictionaryName}`);
-    const count = res.rows[0].count;
-    
-    if (count >= minRowsForAbort) {
-        console.log(`Found ${count} which is greater than or equal to minRowsForAbort (${minRowsForAbort}) entries in ${fullDictionaryName}. Not touching table.`);
-        await client.end();
-        return;
-    }
-
-    console.log(`Found ${count} < minRowsForAbort (${minRowsForAbort}): Truncating ${fullDictionaryName}...`);
-    await client.query(`TRUNCATE TABLE ${fullDictionaryName} RESTART IDENTITY`);
-    await client.end();
-
+async function rebuildProcessedDictionary() {
     const readerClient = new pg.Client(dbConfig);
     const writerClient = new pg.Client(dbConfig);
 
     try {
         await Promise.all([readerClient.connect(), writerClient.connect()]);
 
-        // Clear dependent data when replacing the word keys, and temporarily
-        // disable dictionary triggers during the bulk import.
-        if (reseedWords) {
-            await writerClient.query(`ALTER TABLE ${fullDictionaryName} DISABLE TRIGGER ALL`);
-            await writerClient.query(`TRUNCATE TABLE ${fullWordsName} RESTART IDENTITY CASCADE`);
+        // Require source entries before replacing a dictionary restored from a processed dump.
+        const source = await readerClient.query<{ has_entries: boolean }>(
+            `SELECT EXISTS (SELECT 1 FROM ${fullDictionaryRawName}) AS has_entries`
+        );
+        if (!source.rows[0].has_entries) {
+            throw new Error('Cannot rebuild the processed dictionary: the raw-entry table is empty. Import raw entries first.');
         }
+
+        // Replace processed rows atomically; failed database operations restore the old rows.
+        await writerClient.query('BEGIN');
+        await writerClient.query(`TRUNCATE TABLE ${fullDictionaryName}`);
 
         console.log('Processing and hydrating...');
 
@@ -195,18 +179,10 @@ async function hydrateWithProcessing(
             importStream
         );
 
-        if (reseedWords) {
-            console.log(`Populating ${fullWordsName} from ${fullDictionaryName}...`);
-            await writerClient.query(`
-                INSERT INTO ${fullWordsName} (word)
-                SELECT DISTINCT word FROM ${fullDictionaryName}
-                ON CONFLICT DO NOTHING
-            `);
-        }
-
-        // Restore dictionary triggers after the bulk import.
-        await writerClient.query(`ALTER TABLE ${fullDictionaryName} ENABLE TRIGGER ALL`);
-
+        await writerClient.query('COMMIT');
+    } catch (error) {
+        await writerClient.query('ROLLBACK');
+        throw error;
     } finally {
         await Promise.allSettled([readerClient.end(), writerClient.end()]);
     }
@@ -427,10 +403,23 @@ function getDiffObjectSenseLexicalFields(sense: RawSense, parentSense?: RawSense
 
     return diffObjectSenseLexicalFields;
 }
-if (process.env.NODE_ENV === 'production') {
-    await loadRawData();
-    await hydrateWithProcessing(true);
-} else {
-    // await loadRawData();
-    await hydrateWithProcessing(false, 100000000);
+// Require an explicit maintenance operation; processed rebuilds preserve dependent stores.
+if (import.meta.main) {
+    const command = process.argv[2];
+    if (command === 'rebuild-processed') {
+        await rebuildProcessedDictionary();
+    } else if (command === 'sync-vocabulary') {
+        const client = new pg.Client(dbConfig);
+        await client.connect();
+        try {
+            // Add new processed keys without deleting vocabulary or dependent embeddings.
+            await client.query(`INSERT INTO ${fullWordsName} (word) SELECT word FROM ${fullDictionaryName} ON CONFLICT DO NOTHING`);
+        } finally {
+            await client.end();
+        }
+    } else if (command === 'import-raw') {
+        await loadRawData();
+    } else {
+        throw new Error('Use rebuild-processed, sync-vocabulary, or import-raw. These operations are never run by ordinary deployment.');
+    }
 }

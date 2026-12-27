@@ -7,25 +7,35 @@ from pathlib import Path
 import pytest
 import torch
 
-from search_agent.search.deep_learn.artifacts import sha256_file
-from search_agent.search.deep_learn.data.loaders import CostDataModule
-from search_agent.search.deep_learn.data.sampled_pairs import MapCostDataset
-from search_agent.search.deep_learn.features.schema import (
+from search_agent.search.generalised_search.scoring.heuristic.learned.artifacts import (
+    sha256_file,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.data.loaders import (
+    CostDataModule,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.data.storage import (
+    MapCostDataset,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
     COST_FEATURE_COUNT,
     COST_FEATURE_SLICES,
     FeatureGroup,
 )
-from search_agent.search.deep_learn.models.bundles import (
+from search_agent.search.generalised_search.scoring.heuristic.learned.models.bundles import (
     build_model,
     export_model,
     load_model,
 )
-from search_agent.search.deep_learn.models.config import MODEL_SETTINGS
-from search_agent.search.deep_learn.models.outputs import CostPredictionBatch
-from search_agent.search.deep_learn.training.config import (
+from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
+    MODEL_SETTINGS,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.models.outputs import (
+    CostPredictionBatch,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.training.config import (
     DataSettings,
 )
-from search_agent.search.deep_learn.training.objectives import (
+from search_agent.search.generalised_search.scoring.heuristic.learned.training.objectives import (
     CostGroupMAE,
     CostObjective,
     ObjectiveSettings,
@@ -140,10 +150,13 @@ def test_iqe_graph_encoder_keeps_word_representations_independent_of_the_other_w
     None
 ):
     """Rule-conditioned graph encoding preserves the IQE contract across ordered pairs."""
-    from search_agent.search.deep_learn.features.graph.lookup import (
+    from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.lookup import (
         GraphFeatureSettings,
     )
-    from search_agent.search.deep_learn.models.config import FeatureInputs, IQESettings
+    from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
+        FeatureInputs,
+        IQESettings,
+    )
 
     # Construct consistent per-word inputs while varying values shared by each pair.
     graph = GraphFeatureSettings(landmarks=2)

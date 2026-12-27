@@ -1,6 +1,5 @@
 {
     "prettier.bracketSameLine": true,
-    "python.analysis.typeCheckingMode": "standard",
     "pgsql.connections": [
         {
             "id": "B966DAAC-F5B5-48B2-93C1-819001549AB3",
@@ -25,5 +24,6 @@
             "expiresOn": 0
         }
     ],
-    "python-envs.defaultEnvManager": "ms-python.python:venv"
+    "python-envs.defaultEnvManager": "ms-python.python:venv",
+    "python.analysis.diagnosticMode": "openFilesOnly"
 }

@@ -1,1300 +1,715 @@
-"""Reproducible regular and collide benchmarks for constrained graph search_collide."""
+"""Measure configured searches on frozen queries without changing their search limits.
+
+A case fixes its endpoints, game objective and legal-link rules. Search callables
+own their expansion allowances and cooperative timeouts. This module records each
+outcome, validates returned paths, and compares costs only when the reference uses
+the same graph. A missing result never establishes that its endpoints are unreachable.
+
+The generic measurement functions have no model or database dependency. The CLI
+assembly at the bottom imports only the selected backends. Configured runs use the
+saved array graph for exact references; live database searches retain their wider
+vocabulary and are reported as incomparable with those snapshot references.
+"""
 
 from __future__ import annotations
 
-import csv
-import json
+import logging
 import math
+import statistics
 import time
 from collections import defaultdict
-from collections.abc import Collection, Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Awaitable, Callable, Sequence
+from enum import StrEnum
+from itertools import pairwise
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal, NamedTuple, Self
 
-import numpy as np
-import torch
-from pydantic import TypeAdapter
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
-from tqdm.auto import tqdm
+import polars as pl
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    NonNegativeFloat,
+    NonNegativeInt,
+    StringConstraints,
+    TypeAdapter,
+    model_validator,
+)
 
-from search_agent.db import Embeddings, SelectableLexicalKey, WinkPosTag
-from search_agent.ENV import ENV
-from search_agent.logger import logger
 from search_agent.search.contracts import (
     CollideSearchResult,
     EdgeConstraints,
+    Finite,
+    LookupWord,
+    MeetingResult,
     RegularSearchResult,
+    SearchAlgorithms,
 )
-from search_agent.search.deep_learn.serving.predictor import (
-    CostPredictor,
-    LearnedCostPredictor,
-)
-from search_agent.search.igraph_search import IgraphSearch
-from search_agent.search.profiles import (
-    ALL_LEXICAL_FIELDS,
-    ALL_POS,
-    COLLIDE_AVAILABLE_POS,
-    GLOSSES_ONLY,
-)
-from search_agent.search.scoring import (
-    AStarScorer,
-    BreadthFirstScorer,
-    GreedyScorer,
-    PredictedCostHeuristic,
-    WordEmbeddingSimilarityHeuristic,
-)
-from search_agent.search.search import GeneralisedShortestPathSearch
 
+logger = logging.getLogger(__name__)
+
+# Keep scalar constraints consistent across case metadata and collected measurements.
+type NonemptyString = Annotated[str, StringConstraints(strict=True, min_length=1)]
 type SearchMode = Literal["regular", "collide"]
-type BenchmarkStatus = Literal["success", "no_route", "error"]
 type SearchResult = RegularSearchResult | CollideSearchResult
-
-DEFAULT_TEST_CASES = (
-    ("finally", "hello"),
-    ("science", "hello"),
-    ("mountain", "ocean"),
-    ("coffee", "morning"),
-    ("fast", "slow"),
-    ("philosophy", "physics"),
-    ("serendipity", "chaos"),
-    ("quantum", "bread"),
-    ("adventure", "boredom"),
-    ("symphony", "noise"),
-)
-BENCHMARK_OUTPUT_DIR = Path(__file__).parent / "benchmark_results"
+type BenchmarkStatus = Literal["success", "no_route", "invalid", "error"]
+type ReferenceStatus = Literal["reachable", "unreachable", "unavailable"]
+type ReferenceComparison = ReferenceStatus | Literal["incomparable"]
 
 
-@dataclass(frozen=True)
-class BenchmarkProfile:
-    """Name one complete set of game rules shared by compared searches.
+class ConfiguredAlgorithm(StrEnum):
+    """Select a built-in benchmark preset without loading unselected backends."""
 
-    Attributes:
-        name: Stable readable label written into result tables and resume keys.
-        edge_constraints: Raw/lemma mode, allowed dictionary sections, and contextual
-            token POS values used by both the exact reference and candidate algorithms.
+    ARRAY = "array"
+    DATABASE = "database"
+    IGRAPH = "igraph"
+    LEARNED = "learned"
+
+
+class BenchmarkReference(BaseModel):
+    """Record an exact answer independently of any bounded candidate search.
+
+    Reachable references require a finite nonnegative cost. Unreachable references
+    establish that no path exists in their graph; unavailable references establish
+    no answer. snapshot_id identifies the graph when the caller can supply one.
     """
 
-    name: str
-    edge_constraints: EdgeConstraints
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    status: ReferenceStatus = "unavailable"
+    cost: Finite[NonNegativeFloat] | None = None
+    snapshot_id: NonemptyString | None = None
+
+    @model_validator(mode="after")
+    def require_cost_for_reachable_reference(self) -> Self:
+        """Require a cost exactly when the reference establishes a reachable route."""
+        if (self.status == "reachable") != (self.cost is not None):
+            raise ValueError("Only a reachable reference must contain a cost.")
+        return self
 
 
-@dataclass(frozen=True)
-class BenchmarkAlgorithm:
-    """Associate a result-table identifier with one configured database search_collide.
+class BenchmarkCase(BaseModel):
+    """Describe one immutable query shared by every compared implementation.
 
-    Attributes:
-        name: Identifier used to select this configuration and group its results.
-        algorithm: GeneralisedShortestPathSearch containing the scorer and queue/cost
-            limits; each benchmark call supplies its separate expansion budget.
-        uses_learned_model: Whether to run untimed learned-model warm-up for this
-            configuration before measuring a suite. It does not choose an architecture.
+    identifier distinguishes this query from other cases, including repetitions of
+    the same endpoints. Endpoints follow LookupWord normalization. The mode selects
+    a directed route or two outgoing routes to a common word. constraints always
+    contains complete game rules, rather than a name from a predefined catalogue.
     """
 
-    name: str
-    algorithm: GeneralisedShortestPathSearch
-    uses_learned_model: bool = False
-
-
-@dataclass(frozen=True)
-class BenchmarkResult:
-    """Preserve the outcome and timing of one algorithm on one endpoint pair.
-
-    A status of no_route means this bounded algorithm found no valid result; the
-    exact reference's exact_cost independently records whether a route exists.
-
-    Attributes:
-        stage: Name of the benchmark phase, such as screening or a finalist suite.
-        mode: regular searches start-to-target; collide finds a shared descendant.
-        profile: BenchmarkProfile.name identifying the shared legal-link rules.
-        algorithm: BenchmarkAlgorithm.name identifying the tested configuration.
-        max_cost: Exclusive configured cost cap for a regular path or each collide lane.
-        lemmatized: Whether allowed links point to base forms rather than displayed
-            words.
-        lexical_fields: Comma-separated enabled dictionary-field names, sorted for
-            output.
-        available_pos: Comma-separated enabled Wink token tags, sorted for output.
-        start_word: First endpoint of this case.
-        target_word: Destination in regular mode or second root in collide mode.
-        status: success for a valid returned endpoint/meeting, no_route for no valid
-            result, or error when the candidate search_collide raised an exception.
-        start_path: Returned start-side words including root and endpoint, or None.
-        target_path: Returned target-to-meeting words for collide mode, otherwise None.
-        start_links: Moves in start_path, excluding its initial word, or None.
-        target_links: Moves in the collide target_path, or None in regular/failure
-            cases.
-        combined_links: start_links plus any target_links, or None without a route.
-        exact_cost: Minimum move count from igraph under the same rules; None means
-            the reference found no route or lacked required graph/word data.
-        optimality: exact_cost / combined_links, so 1 is optimal and a smaller value
-            means a longer route. Zero-cost exact/returned routes use 1; unavailable
-            comparisons use None.
-        duration_ms: Wall-clock milliseconds for the candidate call and result
-            interpretation, excluding exact-reference search_collide and prior warm-up.
-        error: Exception type and message for error status, otherwise None.
-    """
-
-    stage: str
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    identifier: NonemptyString
+    start: LookupWord
+    target: LookupWord
     mode: SearchMode
-    profile: str
-    algorithm: str
-    max_cost: float
-    lemmatized: bool
-    lexical_fields: str
-    available_pos: str
-    start_word: str
-    target_word: str
+    constraints: EdgeConstraints
+    reference: BenchmarkReference = Field(default_factory=BenchmarkReference)
+
+
+class BenchmarkTelemetry(BaseModel):
+    """Hold optional observations collected within one query's own operation.
+
+    Durations use seconds. expansions counts words whose neighbours were read,
+    summed across active frontiers. scored_words counts words passed to heuristics.
+    Missing observations remain None; zero describes an observed absence of work.
+    A telemetry callback must use request-local counters so concurrent calls cannot
+    include each other's work.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    first_solution_seconds: Finite[NonNegativeFloat] | None = None
+    expansions: NonNegativeInt | None = None
+    scored_words: NonNegativeInt | None = None
+    feature_seconds: Finite[NonNegativeFloat] | None = None
+    inference_seconds: Finite[NonNegativeFloat] | None = None
+
+
+class QueryMeasurement(BenchmarkTelemetry):
+    """Keep a query outcome, including unsuccessful calls and validation failures.
+
+    elapsed_seconds measures the operation, excluding subsequent path validation.
+    cost uses MeetingResult.cost when supplied; API path results use their number
+    of moves, matching the dictionary's unit-cost edges. legal is None when no
+    independent edge validator was supplied or no route was returned. extra_cost
+    is defined only for successful routes with a comparable reachable reference.
+    Resource-limit fields describe the configured callable when those limits are
+    known; None represents an unspecified limit or an unbounded exact backend.
+    """
+
+    case: BenchmarkCase
+    algorithm: NonemptyString
     status: BenchmarkStatus
-    start_path: tuple[str, ...] | None
-    target_path: tuple[str, ...] | None
-    start_links: int | None
-    target_links: int | None
-    combined_links: int | None
-    exact_cost: int | None
-    optimality: float | None
-    duration_ms: float
-    error: str | None
-
-    def to_csv_row(self) -> dict[str, object]:
-        """Return a flat row with paths serialized as JSON arrays."""
-        row = asdict(self)
-        row["start_path"] = (
-            json.dumps(self.start_path) if self.start_path is not None else None
-        )
-        row["target_path"] = (
-            json.dumps(self.target_path) if self.target_path is not None else None
-        )
-        return row
-
-
-# Validate external CSV values against the same typed result stored in memory.
-_RESULT_ADAPTER = TypeAdapter(BenchmarkResult)
-
-
-@dataclass(frozen=True)
-class ComparisonSummary:
-    """Aggregate comparable benchmark cases without hiding failures.
-
-    Rows are grouped by stage, mode, profile, algorithm, and max_cost. Statistics
-    with no contributing cases use zero; inspect their counts before interpretation.
-
-    Attributes:
-        stage: Benchmark phase shared by this group.
-        mode: regular or collide operation.
-        profile: Identifier for shared legal-link rules.
-        algorithm: Identifier for the tested search_collide configuration.
-        max_cost: Shared exclusive path/per-lane cost cap.
-        total_cases: Number of raw cases in the group, including errors and no-route
-            calls.
-        reachable_cases: Cases for which the exact reference produced a finite cost.
-        successes: Reachable cases where the candidate returned a valid route/meeting.
-        reachable_success_rate: successes / reachable_cases, or zero with no reachable
-            cases.
-        mean_duration_ms: Mean call time over non-exception results, including exhausted
-            no-route calls. Error durations do not contribute.
-        p50_duration_ms: Median of those same measured call durations.
-        p95_duration_ms: 95th percentile of those same call durations.
-        mean_path_length: Mean combined move count over successful reachable cases.
-        mean_optimality: Mean exact/returned move-count ratio over successful
-            comparisons.
-        exception_count: Number of raw cases with error status.
-    """
-
-    stage: str
-    mode: SearchMode
-    profile: str
-    algorithm: str
-    max_cost: float
-    total_cases: int
-    reachable_cases: int
-    successes: int
-    reachable_success_rate: float
-    mean_duration_ms: float
-    p50_duration_ms: float
-    p95_duration_ms: float
-    mean_path_length: float
-    mean_optimality: float
-    exception_count: int
-
-
-def make_profile(
-    lemmatized: bool,
-    lexical_fields: frozenset[SelectableLexicalKey],
-    available_pos: frozenset[WinkPosTag],
-) -> BenchmarkProfile:
-    """Create a profile whose label identifies every varied game-rule dimension.
-
-    Args:
-        lemmatized: Select clicked words' base-form or displayed-form links.
-        lexical_fields: Dictionary sections whose outgoing tokens may be followed.
-        available_pos: Allowed Wink tags of clicked tokens in source text.
-
-    Returns:
-        Named BenchmarkProfile reusable by exact and database searches.
-    """
-    link_name = "lemma" if lemmatized else "raw"
-    fields_name = "glosses" if lexical_fields == GLOSSES_ONLY else "all-fields"
-    pos_name = "all-pos" if available_pos == ALL_POS else "collide-pos"
-    return BenchmarkProfile(
-        name=f"{link_name}__{fields_name}__{pos_name}",
-        edge_constraints=EdgeConstraints(
-            lemmatized=lemmatized,
-            available_lexical_fields=lexical_fields,
-            available_pos=available_pos,
-        ),
-    )
-
-
-def screening_profiles() -> tuple[BenchmarkProfile, ...]:
-    """Return the complete two-by-two-by-two screening profile grid."""
-    return tuple(
-        make_profile(lemmatized, lexical_fields, available_pos)
-        for lemmatized in (True, False)
-        for lexical_fields in (GLOSSES_ONLY, ALL_LEXICAL_FIELDS)
-        for available_pos in (ALL_POS, COLLIDE_AVAILABLE_POS)
-    )
-
-
-def final_profiles(mode: SearchMode) -> tuple[BenchmarkProfile, ...]:
-    """Return game-realistic lemma and raw profiles for one search_collide mode."""
-    available_pos = ALL_POS if mode == "regular" else COLLIDE_AVAILABLE_POS
-    return tuple(
-        make_profile(
-            lemmatized,
-            GLOSSES_ONLY,
-            available_pos,
-        )
-        for lemmatized in (True, False)
-    )
-
-
-def _learned_astar(
-    name: str,
-    predictor: CostPredictor,
-    *,
-    mode: SearchMode = "regular",
-    heuristic_weight: float = 1.0,
-    unreachable_penalty: float = 0.0,
-) -> BenchmarkAlgorithm:
-    """Build a named A-star configuration using the serving cost model.
-
-    Args:
-        name: Identifier for benchmark tables and manual selection.
-        predictor: Loaded prediction provider shared by the compared scoring policies.
-        mode: Search objective to construct around the configured scorer.
-        heuristic_weight: Multiplier of predicted remaining cost in AStarScorer.
-        unreachable_penalty: Extra cost scaled by predicted unreachability probability.
-
-    Returns:
-        BenchmarkAlgorithm flagged for untimed learned-model warm-up.
-    """
-    build_search = (
-        GeneralisedShortestPathSearch.one_way
-        if mode == "regular"
-        else GeneralisedShortestPathSearch.collide
-    )
-    return BenchmarkAlgorithm(
-        name=name,
-        algorithm=build_search(
-            scorer=AStarScorer(
-                PredictedCostHeuristic(
-                    predictor,
-                    unreachable_penalty=unreachable_penalty,
-                ),
-                heuristic_weight=heuristic_weight,
-            ),
-        ),
-        uses_learned_model=True,
-    )
-
-
-def _embedding_astar(
-    name: str,
-    *,
-    heuristic_weight: float = 1.0,
-    batch_size: int = 1,
-) -> BenchmarkAlgorithm:
-    """Build a named A-star configuration using semantic-vector similarity.
-
-    Args:
-        name: Identifier written into benchmark results.
-        heuristic_weight: Multiplier of the embedding heuristic in queue scores.
-        batch_size: Maximum queued words expanded together in one iteration.
-
-    Returns:
-        BenchmarkAlgorithm with an unrestricted queue and the default cost cap.
-    """
-    return BenchmarkAlgorithm(
-        name=name,
-        algorithm=GeneralisedShortestPathSearch.one_way(
-            scorer=AStarScorer(
-                WordEmbeddingSimilarityHeuristic(),
-                heuristic_weight=heuristic_weight,
-            ),
-            batch_size=batch_size,
-        ),
-    )
-
-
-def regular_algorithms() -> tuple[BenchmarkAlgorithm, ...]:
-    """Return every regular-search_collide configuration in broad screening."""
-    # Load once so all learned policies compare the same prepared predictor.
-    predictor = LearnedCostPredictor.load(ENV.search_model_path, torch.device("cpu"))
-    return (
-        BenchmarkAlgorithm(
-            "breadth-first",
-            GeneralisedShortestPathSearch.one_way(
-                scorer=BreadthFirstScorer(),
-            ),
-        ),
-        BenchmarkAlgorithm(
-            "embedding-global-greedy",
-            GeneralisedShortestPathSearch.one_way(
-                scorer=GreedyScorer(WordEmbeddingSimilarityHeuristic()),
-            ),
-        ),
-        _embedding_astar("embedding-a-star-w1"),
-        _embedding_astar(
-            "embedding-a-star-w1-b16",
-            batch_size=16,
-        ),
-        _embedding_astar(
-            "embedding-a-star-w2-b16",
-            heuristic_weight=2.0,
-            batch_size=16,
-        ),
-        BenchmarkAlgorithm(
-            "learned-global-greedy",
-            GeneralisedShortestPathSearch.one_way(
-                scorer=GreedyScorer(PredictedCostHeuristic(predictor)),
-            ),
-            uses_learned_model=True,
-        ),
-        _learned_astar(
-            "learned-a-star-w0.5-p0",
-            predictor,
-            heuristic_weight=0.5,
-        ),
-        _learned_astar("learned-a-star-w1-p0", predictor),
-        _learned_astar(
-            "learned-a-star-w1-p1",
-            predictor,
-            unreachable_penalty=1.0,
-        ),
-        _learned_astar(
-            "learned-a-star-w1-p3",
-            predictor,
-            unreachable_penalty=3.0,
-        ),
-    )
-
-
-def collide_algorithms() -> tuple[BenchmarkAlgorithm, ...]:
-    """Return fixed-root collide screening configurations."""
-    predictor = LearnedCostPredictor.load(ENV.search_model_path, torch.device("cpu"))
-    return (
-        BenchmarkAlgorithm(
-            "breadth-first",
-            GeneralisedShortestPathSearch.collide(
-                scorer=BreadthFirstScorer(),
-            ),
-        ),
-        BenchmarkAlgorithm(
-            "embedding-a-star-w1",
-            GeneralisedShortestPathSearch.collide(
-                scorer=AStarScorer(WordEmbeddingSimilarityHeuristic()),
-            ),
-        ),
-        _learned_astar("learned-a-star-w1-p0", predictor, mode="collide"),
-        _learned_astar(
-            "learned-a-star-w1-p1",
-            predictor,
-            mode="collide",
-            unreachable_penalty=1.0,
-        ),
-        _learned_astar(
-            "learned-a-star-w1-p3",
-            predictor,
-            mode="collide",
-            unreachable_penalty=3.0,
-        ),
-        _learned_astar(
-            "learned-a-star-w0.5-p0",
-            predictor,
-            mode="collide",
-            heuristic_weight=0.5,
-        ),
-    )
-
-
-def select_algorithms(
-    algorithms: Sequence[BenchmarkAlgorithm],
-    selected_names: Collection[str],
-) -> tuple[BenchmarkAlgorithm, ...]:
-    """Resolve requested algorithm names without changing their iteration order.
-
-    Args:
-        algorithms: Available named search_collide configurations.
-        selected_names: Identifiers to retain; repeated identifiers remain repeated.
-
-    Returns:
-        Tuple of the matching configurations in selected_names iteration order.
-
-    Raises:
-        ValueError: At least one requested identifier is unavailable.
-    """
-    algorithms_by_name = {algorithm.name: algorithm for algorithm in algorithms}
-    unknown_names = set(selected_names).difference(algorithms_by_name)
-    if unknown_names:
-        raise ValueError(f"Unknown benchmark algorithms: {sorted(unknown_names)}.")
-    return tuple(algorithms_by_name[name] for name in selected_names)
-
-
-async def _sample_embedding_words(
-    session: AsyncSession,
-    sample_size: int,
-    rng: np.random.Generator,
-    word_pattern: str,
-) -> tuple[str, ...]:
-    """Sample database words reproducibly from a specified spelling pattern.
-
-    Args:
-        session: Open PostgreSQL session containing the embeddings table.
-        sample_size: Maximum number of word rows to return.
-        rng: NumPy generator supplying a seed to PostgreSQL's session-local random().
-        word_pattern: PostgreSQL regular expression matched against each word key.
-
-    Returns:
-        Tuple of sampled words. Fewer rows can be returned if too few match.
-    """
-    await session.execute(select(func.setseed(float(rng.uniform(-1.0, 1.0)))))
-    rows = await session.execute(
-        select(Embeddings.word)
-        .where(Embeddings.word.op("~")(word_pattern))
-        .order_by(func.random())
-        .limit(sample_size)
-    )
-    return tuple(rows.scalars())
-
-
-async def generate_regular_cases(
-    session: AsyncSession,
-    profile: BenchmarkProfile,
-    case_count: int,
-    *,
-    rng_seed: int = 42,
-    min_path_length: int = 2,
-    max_cost: int = 8,
-    word_pattern: str = "^[a-z]{4,12}$",
-    pool_factor: int = 4,
-    max_attempts: int = 8,
-) -> list[tuple[str, str]]:
-    """Sample embedded endpoint pairs with exact regular paths in a cost range.
-
-    Args:
-        session: Database session used to sample words with embeddings.
-        profile: Complete constraints used for exact path validation.
-        case_count: Number of unique endpoint pairs to return.
-        rng_seed: NumPy and PostgreSQL sampling seed.
-        min_path_length: Minimum exact graph-link count, inclusive.
-        max_cost: Exclusive exact graph-link-count limit.
-        word_pattern: PostgreSQL regular expression for candidate words.
-        pool_factor: Sampled-word multiplier per requested case.
-        max_attempts: Maximum independent database samples.
-
-    Returns:
-        Up to ``case_count`` deterministic, exact-range endpoint pairs.
-    """
-    if case_count <= 0:
-        raise ValueError("case_count must be positive.")
-    if min_path_length >= max_cost:
-        raise ValueError("min_path_length must be lower than max_cost.")
-
-    exact_search = IgraphSearch()
-    rng = np.random.default_rng(rng_seed)
-    sample_size = max(case_count * pool_factor, 64)
-    cases: list[tuple[str, str]] = []
-    seen_cases: set[tuple[str, str]] = set()
-
-    # Matrix distances validate a complete sample in one igraph operation.
-    for _ in range(max_attempts):
-        words = await _sample_embedding_words(
-            session,
-            sample_size,
-            rng,
-            word_pattern,
-        )
-        distances = exact_search.distance_matrix(
-            words,
-            words,
-            profile.edge_constraints,
-        )
-        valid_indices = np.argwhere(
-            np.isfinite(distances)
-            & (distances >= min_path_length)
-            & (distances < max_cost)
-        )
-        rng.shuffle(valid_indices)
-
-        for start_index, target_index in valid_indices:
-            case = (words[start_index], words[target_index])
-            if case in seen_cases:
-                continue
-            seen_cases.add(case)
-            cases.append(case)
-            if len(cases) == case_count:
-                return cases
-
-    return cases
-
-
-async def generate_collide_cases(
-    session: AsyncSession,
-    profile: BenchmarkProfile,
-    case_count: int,
-    *,
-    rng_seed: int = 42,
-    min_combined_length: int = 2,
-    max_combined_length: int = 8,
-    word_pattern: str = "^[a-z]{4,12}$",
-    pool_factor: int = 4,
-    max_attempts: int = 8,
-) -> list[tuple[str, str]]:
-    """Sample embedded endpoints whose exact collide solution moves both lanes.
-
-    Args:
-        session: Database session used to sample words with embeddings.
-        profile: Complete constraints used for exact collide validation.
-        case_count: Number of unique endpoint pairs to return.
-        rng_seed: NumPy and PostgreSQL sampling seed.
-        min_combined_length: Minimum links across both lanes, inclusive.
-        max_combined_length: Maximum links across both lanes, inclusive.
-        word_pattern: PostgreSQL regular expression for candidate words.
-        pool_factor: Sampled-word multiplier per requested case.
-        max_attempts: Maximum independent database samples.
-
-    Returns:
-        Up to ``case_count`` pairs whose lanes each move at least once.
-    """
-    if case_count <= 0:
-        raise ValueError("case_count must be positive.")
-    if min_combined_length > max_combined_length:
-        raise ValueError("min_combined_length must not exceed max_combined_length.")
-
-    exact_search = IgraphSearch()
-    rng = np.random.default_rng(rng_seed)
-    sample_size = max(case_count * pool_factor, 64)
-    cases: list[tuple[str, str]] = []
-    seen_cases: set[tuple[str, str]] = set()
-
-    # Shuffle endpoint indices before exact collide checks to keep the accepted
-    # pairs deterministic without favoring database row order.
-    for _ in range(max_attempts):
-        words = await _sample_embedding_words(
-            session,
-            sample_size,
-            rng,
-            word_pattern,
-        )
-        endpoint_indices = np.argwhere(~np.eye(len(words), dtype=bool))
-        rng.shuffle(endpoint_indices)
-
-        for start_index, target_index in endpoint_indices:
-            case = (words[start_index], words[target_index])
-            if case in seen_cases:
-                continue
-            seen_cases.add(case)
-
-            result = await exact_search.search_collide(
-                *case,
-                edge_constraints=profile.edge_constraints,
-            )
-            if result is None:
-                continue
-            start_links = len(result.start_path) - 1
-            target_links = len(result.target_path) - 1
-            combined_links = start_links + target_links
-            if (
-                start_links >= 1
-                and target_links >= 1
-                and min_combined_length <= combined_links <= max_combined_length
-            ):
-                cases.append(case)
-                if len(cases) == case_count:
-                    return cases
-
-    return cases
-
-
-async def exact_cost(
-    mode: SearchMode,
-    exact_search: IgraphSearch,
-    start: str,
-    target: str,
-    profile: BenchmarkProfile,
-) -> int | None:
-    """Obtain the minimum regular or combined collide move count for one case.
-
-    Args:
-        mode: Which of the two graph-search_collide operations to use.
-        exact_search: Reused IgraphSearch with its graph caches.
-        start: Source word or first collide root.
-        target: Regular destination or second collide root.
-        profile: Legal-link constraints applied by the reference search_collide.
-
-    Returns:
-        Minimum number of moves, excluding initial words, or None when no route
-        is returned. The exact reference does not use candidate expansion budgets.
-    """
-    if mode == "regular":
-        result = await exact_search.search_regular(
-            start,
-            target,
-            edge_constraints=profile.edge_constraints,
-        )
-        return len(result.start_path) - 1 if result is not None else None
-
-    result = await exact_search.search_collide(
-        start,
-        target,
-        edge_constraints=profile.edge_constraints,
-    )
-    if result is None:
-        return None
-    return len(result.start_path) + len(result.target_path) - 2
-
-
-def _paths_and_cost(
-    mode: SearchMode,
-    result: SearchResult | None,
-    target: str,
-) -> tuple[
-    tuple[str, ...] | None,
-    tuple[str, ...] | None,
-    int | None,
-    int | None,
-    bool,
-]:
-    """Extract route words and move counts and check their terminal words.
-
-    Args:
-        mode: Whether a regular or collide result is expected.
-        result: Candidate response, or None when it found no route.
-        target: Requested destination, lowercased for the regular endpoint check.
-
-    Returns:
-        Start path, target path, start moves, target moves, and validity flag.
-        A valid collide result ends both paths at the same word. This helper checks
-        endpoints, not each edge; legal-edge traversal belongs to the search_collide itself.
-
-    Raises:
-        TypeError: A collide request returned only a regular-search_collide result.
-    """
-    if result is None:
-        return None, None, None, None, False
-
-    start_path = result.start_path
-    start_links = len(start_path) - 1
-    if mode == "regular":
-        valid = bool(start_path) and start_path[-1] == target.lower()
-        return start_path, None, start_links, None, valid
-
-    if not isinstance(result, CollideSearchResult):
-        raise TypeError("Collide search returned a regular result.")
-    target_path = result.target_path
-    target_links = len(target_path) - 1
-    valid = bool(start_path) and bool(target_path) and start_path[-1] == target_path[-1]
-    return start_path, target_path, start_links, target_links, valid
-
-
-async def benchmark_case(
-    *,
-    stage: str,
-    mode: SearchMode,
-    profile: BenchmarkProfile,
-    algorithm: BenchmarkAlgorithm,
-    start: str,
-    target: str,
-    shortest_cost: int | None,
-    max_expansions: int,
-) -> BenchmarkResult:
-    """Time one search_collide and preserve failures as benchmark data.
-
-    Args:
-        stage: Benchmark stage written to the result row.
-        mode: Regular or collide dispatch mode.
-        profile: Graph constraints and their display name.
-        algorithm: Named search_collide configuration under test.
-        start: First endpoint word.
-        target: Regular destination or second collide root.
-        shortest_cost: Exact igraph link count, or ``None`` when unreachable.
-        max_expansions: Expansion budget passed to the search_collide operation.
-
-    Returns:
-        Timed result row containing paths, exact-cost comparison, and any
-        exception text. Search exceptions do not escape this function.
-    """
-    started_at = time.perf_counter()
+    elapsed_seconds: Finite[NonNegativeFloat]
+    result: SearchResult | None = None
+    cost: Finite[NonNegativeFloat] | None = None
+    legal: bool | None = None
     error: str | None = None
+    reference_status: ReferenceComparison
+    extra_cost: float | None = Field(default=None, allow_inf_nan=False)
+    max_expansions: NonNegativeInt | None = None
+    timeout_seconds: NonNegativeFloat | None = None
 
-    try:
-        result = await algorithm.algorithm.search(
-            start, target, profile.edge_constraints, max_expansions=max_expansions
-        )
-        result = (
-            (result.regular_result() if mode == "regular" else result.collide_result())
-            if result is not None
-            else None
-        )
-        (
-            start_path,
-            target_path,
-            start_links,
-            target_links,
-            valid,
-        ) = _paths_and_cost(mode, result, target)
-        status: BenchmarkStatus = "success" if valid else "no_route"
-    except Exception as exception:
-        logger.exception(
-            "Benchmark error in %s/%s/%s: %s -> %s",
-            mode,
-            profile.name,
-            algorithm.name,
-            start,
-            target,
-        )
-        start_path = target_path = None
-        start_links = target_links = None
-        status = "error"
-        error = f"{type(exception).__name__}: {exception}"
+    @property
+    def success(self) -> bool:
+        """Return whether the operation produced an accepted complete route."""
+        return self.status == "success"
 
-    duration_ms = (time.perf_counter() - started_at) * 1000
-    combined_links = (
-        start_links + (target_links or 0) if start_links is not None else None
-    )
-    optimality = (
-        shortest_cost / combined_links
-        if shortest_cost is not None and combined_links
-        else 1.0
-        if shortest_cost == combined_links == 0
-        else None
-    )
-    constraints = profile.edge_constraints
-    return BenchmarkResult(
-        stage=stage,
-        mode=mode,
-        profile=profile.name,
-        algorithm=algorithm.name,
-        max_cost=algorithm.algorithm.max_cost,
-        lemmatized=constraints.lemmatized,
-        lexical_fields=",".join(
-            sorted(field.value for field in constraints.available_lexical_fields)
-        ),
-        available_pos=",".join(sorted(pos.value for pos in constraints.available_pos)),
-        start_word=start,
-        target_word=target,
-        status=status,
-        start_path=start_path,
-        target_path=target_path,
-        start_links=start_links,
-        target_links=target_links,
-        combined_links=combined_links,
-        exact_cost=shortest_cost,
-        optimality=optimality,
-        duration_ms=duration_ms,
-        error=error,
-    )
+    @property
+    def length(self) -> int | None:
+        """Return the number of moves in the returned paths, including both Collide lanes."""
+        if self.result is None:
+            return None
+        return sum(len(path) - 1 for path in result_paths(self.result))
 
 
-async def warm_learned_algorithms(
-    mode: SearchMode,
-    profile: BenchmarkProfile,
-    algorithms: Sequence[BenchmarkAlgorithm],
-    warmup_case: tuple[str, str],
-    max_expansions: int,
-) -> None:
-    """Warm learned configurations before recording suite latency.
+# A neutral MeetingResult preserves custom move costs; API results imply unit costs.
+type BenchmarkOperation = Callable[
+    [BenchmarkCase], Awaitable[SearchResult | MeetingResult | None]
+]
+type PathValidator = Callable[[BenchmarkCase, SearchResult], Awaitable[bool]]
+type TelemetryReader = Callable[[], BenchmarkTelemetry]
 
-    Args:
-        mode: Search operation used by the measured suite.
-        profile: Graph constraints used by the measured suite.
-        algorithms: Configurations whose learned models may require warmup.
-        warmup_case: Endpoint pair excluded from recorded results.
-        max_expansions: Expansion budget used for warmup searches.
+
+class BenchmarkAlgorithm(NamedTuple):
+    """Associate a stable name with an already configured asynchronous operation.
+
+    Set reference_comparable only when the operation uses the reference graph's
+    vocabulary and legal moves. validate_path can check returned edges independently
+    after timing. Limits are reporting metadata; the operation must enforce them.
     """
-    start, target = warmup_case
-    for algorithm in algorithms:
-        if not algorithm.uses_learned_model:
-            continue
 
-        # Warm each model/configuration under the same mode and constraints that
-        # the timed suite uses; failures are logged and retried as measured data.
+    name: str
+    search: BenchmarkOperation
+    reference_comparable: bool = True
+    validate_path: PathValidator | None = None
+    max_expansions: int | None = None
+    timeout_seconds: float | None = None
+
+
+def result_paths(result: SearchResult) -> tuple[tuple[str, ...], ...]:
+    """Return forward traversal paths, including the second path for Collide results."""
+    if isinstance(result, CollideSearchResult):
+        return result.start_path, result.target_path
+    return (result.start_path,)
+
+
+def _check_result_structure(case: BenchmarkCase, result: SearchResult) -> None:
+    """Reject incorrect result modes, endpoints and common-word meetings."""
+    # Each objective requires a complete path beginning at its requested roots.
+    collide = isinstance(result, CollideSearchResult)
+    if (case.mode == "collide") != collide:
+        raise ValueError("The result type differs from the case's search objective.")
+    if not result.start_path or result.start_path[0] != case.start:
+        raise ValueError(
+            "The returned start path does not begin at the requested word."
+        )
+
+    # Regular paths end at the goal; both Collide paths end at one meeting word.
+    if isinstance(result, CollideSearchResult):
+        if not result.target_path or result.target_path[0] != case.target:
+            raise ValueError(
+                "The returned target path does not begin at the requested word."
+            )
+        if result.start_path[-1] != result.target_path[-1]:
+            raise ValueError("The returned Collide paths do not reach the same word.")
+    elif result.start_path[-1] != case.target:
+        raise ValueError(
+            "The returned regular path does not reach the requested target."
+        )
+
+
+async def measure_query(
+    case: BenchmarkCase,
+    operation: BenchmarkOperation,
+    *,
+    algorithm: str,
+    telemetry: TelemetryReader | None = None,
+    validate_path: PathValidator | None = None,
+    reference_comparable: bool = True,
+    max_expansions: int | None = None,
+    timeout_seconds: float | None = None,
+) -> QueryMeasurement:
+    """Time one operation and retain ordinary failures as typed measurement rows.
+
+    The caller owns warm-up, concurrency admission and any cooperative search
+    timeout. This function adds no outer timeout. Caller cancellation propagates.
+    The optional telemetry reader is called once after execution, including when
+    execution fails. Path validation runs after the measured operation finishes.
+    """
+    # Time the search alone, retaining exceptions without classifying them as unreachable.
+    started = time.perf_counter()
+    result: SearchResult | None = None
+    cost: float | None = None
+    error: str | None = None
+    status: BenchmarkStatus = "no_route"
+    try:
+        answer = await operation(case)
+        if isinstance(answer, MeetingResult):
+            cost = answer.cost
+            result = (
+                answer.regular_result()
+                if case.mode == "regular"
+                else answer.collide_result()
+            )
+        else:
+            result = answer
+            if result is not None:
+                cost = float(sum(len(path) - 1 for path in result_paths(result)))
+        status = "success" if result is not None else "no_route"
+    except Exception as exception:
+        logger.exception("Search %s failed for case %s", algorithm, case.identifier)
+        status, error = "error", f"{type(exception).__name__}: {exception}"
+    elapsed_seconds = time.perf_counter() - started
+
+    # Read request-local counters independently of the result's success.
+    observations = BenchmarkTelemetry()
+    if telemetry is not None:
         try:
-            await algorithm.algorithm.search(
-                start, target, profile.edge_constraints, max_expansions=max_expansions
+            observations = telemetry()
+        except Exception as exception:
+            logger.exception("Measurement failed for %s/%s", algorithm, case.identifier)
+            status, error = (
+                "error",
+                f"Telemetry {type(exception).__name__}: {exception}",
             )
-        except Exception:
-            logger.exception(
-                "Learned benchmark warmup failed for %s/%s/%s.",
-                mode,
-                profile.name,
-                algorithm.name,
+
+    # Validate complete routes outside timing, preserving malformed results for diagnosis.
+    legal: bool | None = None
+    if result is not None and status == "success":
+        try:
+            _check_result_structure(case, result)
+            if cost is None or not math.isfinite(cost) or cost < 0:
+                cost = None
+                raise ValueError("The returned route has an invalid cost.")
+            if validate_path is not None:
+                legal = await validate_path(case, result)
+                if not legal:
+                    raise ValueError("The returned route contains an illegal move.")
+        except ValueError as exception:
+            status, error, legal = "invalid", str(exception), False
+        except Exception as exception:
+            logger.exception("Measurement failed for %s/%s", algorithm, case.identifier)
+            status, error = (
+                "error",
+                f"Validation {type(exception).__name__}: {exception}",
             )
+
+    # Compare only equivalent graphs; a bounded failure is separate from the reference answer.
+    reference = case.reference
+    comparison: ReferenceComparison = reference.status
+    if not reference_comparable and reference.status != "unavailable":
+        comparison = "incomparable"
+    extra_cost: float | None = None
+    if status == "success" and cost is not None:
+        if comparison == "unreachable":
+            status, legal, error = (
+                "invalid",
+                False,
+                "The returned route contradicts an exact unreachable reference.",
+            )
+        elif comparison == "reachable" and reference.cost is not None:
+            if cost < reference.cost:
+                status, legal, error = (
+                    "invalid",
+                    False,
+                    "The returned cost is below the exact reference cost.",
+                )
+            else:
+                extra_cost = cost - reference.cost
+
+    return QueryMeasurement(
+        case=case,
+        algorithm=algorithm,
+        status=status,
+        elapsed_seconds=elapsed_seconds,
+        result=result,
+        cost=cost,
+        legal=legal,
+        error=error,
+        reference_status=comparison,
+        extra_cost=extra_cost,
+        max_expansions=max_expansions,
+        timeout_seconds=timeout_seconds,
+        **observations.model_dump(),
+    )
 
 
 async def run_benchmark(
-    *,
-    stage: str,
-    mode: SearchMode,
-    profile: BenchmarkProfile,
-    algorithms: Sequence[BenchmarkAlgorithm],
-    test_cases: Sequence[tuple[str, str]],
-    max_expansions: int,
-    warmup_case: tuple[str, str],
-) -> list[BenchmarkResult]:
-    """Run one mode/profile suite against an exact igraph baseline.
+    cases: Sequence[BenchmarkCase], algorithms: Sequence[BenchmarkAlgorithm]
+) -> tuple[QueryMeasurement, ...]:
+    """Run each named operation against each frozen case, preserving input order.
 
-    Args:
-        stage: Benchmark stage written to every result.
-        mode: Regular or collide search_collide mode.
-        profile: Graph constraints shared by exact and database searches.
-        algorithms: Named database search_collide configurations to compare.
-        test_cases: Endpoint pairs evaluated by every algorithm.
-        max_expansions: Expansion budget for each database search_collide.
-        warmup_case: Endpoint pair used to initialize learned models.
-
-    Returns:
-        One raw result for every test-case and algorithm combination.
+    Identifiers and algorithm names must be nonempty and unique within the run.
+    Operations execute sequentially; concurrency experiments can use measure_query
+    directly while retaining their own admission and response-time measurements.
     """
-    exact_search = IgraphSearch()
-    results: list[BenchmarkResult] = []
-    await warm_learned_algorithms(
-        mode,
-        profile,
-        algorithms,
-        warmup_case,
-        max_expansions,
-    )
-
-    # Calculate the exact cost once per case/profile, then compare every
-    # configured database search against that same baseline.
-    for start, target in tqdm(
-        test_cases,
-        desc=f"{stage} {mode} {profile.name}",
-    ):
-        shortest_cost = await exact_cost(
-            mode,
-            exact_search,
-            start,
-            target,
-            profile,
-        )
-        for algorithm in algorithms:
-            results.append(
-                await benchmark_case(
-                    stage=stage,
-                    mode=mode,
-                    profile=profile,
-                    algorithm=algorithm,
-                    start=start,
-                    target=target,
-                    shortest_cost=shortest_cost,
-                    max_expansions=max_expansions,
-                )
-            )
-    return results
-
-
-def summarize_results(
-    results: Sequence[BenchmarkResult],
-) -> list[ComparisonSummary]:
-    """Aggregate comparable benchmark rows.
-
-    Args:
-        results: Raw rows from one or more benchmark suites.
-
-    Returns:
-        Metrics grouped by stage, mode, profile, algorithm, and maximum cost.
-    """
-    grouped: dict[
-        tuple[str, SearchMode, str, str, float],
-        list[BenchmarkResult],
-    ] = defaultdict(list)
-    for result in results:
-        grouped[
-            (
-                result.stage,
-                result.mode,
-                result.profile,
-                result.algorithm,
-                result.max_cost,
-            )
-        ].append(result)
-
-    summaries: list[ComparisonSummary] = []
-    for key, group in grouped.items():
-        stage, mode, profile, algorithm, max_cost = key
-        reachable = [result for result in group if result.exact_cost is not None]
-        successes = [result for result in reachable if result.status == "success"]
-        measured_durations = [
-            result.duration_ms for result in group if result.status != "error"
-        ]
-        path_lengths = [
-            result.combined_links
-            for result in successes
-            if result.combined_links is not None
-        ]
-        optimalities = [
-            result.optimality for result in successes if result.optimality is not None
-        ]
-
-        # Percentiles are reported over all finite, non-exception search calls,
-        # including exhausted no-route attempts.
-        summaries.append(
-            ComparisonSummary(
-                stage=stage,
-                mode=mode,
-                profile=profile,
-                algorithm=algorithm,
-                max_cost=max_cost,
-                total_cases=len(group),
-                reachable_cases=len(reachable),
-                successes=len(successes),
-                reachable_success_rate=(
-                    len(successes) / len(reachable) if reachable else 0.0
-                ),
-                mean_duration_ms=(
-                    float(np.mean(measured_durations)) if measured_durations else 0.0
-                ),
-                p50_duration_ms=(
-                    float(np.percentile(measured_durations, 50))
-                    if measured_durations
-                    else 0.0
-                ),
-                p95_duration_ms=(
-                    float(np.percentile(measured_durations, 95))
-                    if measured_durations
-                    else 0.0
-                ),
-                mean_path_length=(
-                    float(np.mean(path_lengths)) if path_lengths else 0.0
-                ),
-                mean_optimality=(float(np.mean(optimalities)) if optimalities else 0.0),
-                exception_count=sum(result.status == "error" for result in group),
-            )
-        )
-    return summaries
-
-
-def rank_screening_finalists(
-    results: Sequence[BenchmarkResult],
-    mode: SearchMode,
-    finalist_count: int = 3,
-) -> tuple[str, ...]:
-    """Rank exception-free algorithms across every screening profile.
-
-    Args:
-        results: Raw screening rows containing all compared profiles.
-        mode: Search mode whose algorithms should be ranked.
-        finalist_count: Number of algorithm names to return.
-
-    Returns:
-        Algorithm names ordered by reachable success rate, mean optimality,
-        p95 latency, and finally name for deterministic ties.
-
-    Raises:
-        ValueError: If the requested count is invalid or too few algorithms
-            completed without exceptions.
-    """
-    if finalist_count <= 0:
-        raise ValueError("finalist_count must be positive.")
-
-    groups: dict[str, list[BenchmarkResult]] = defaultdict(list)
-    for result in results:
-        if result.stage == "screening" and result.mode == mode:
-            groups[result.algorithm].append(result)
-
-    ranked: list[tuple[float, float, float, str]] = []
-    for algorithm, group in groups.items():
-        if any(result.status == "error" for result in group):
-            continue
-        reachable = [result for result in group if result.exact_cost is not None]
-        successes = [result for result in reachable if result.status == "success"]
-        optimalities = [
-            result.optimality for result in successes if result.optimality is not None
-        ]
-        durations = [result.duration_ms for result in group]
-        success_rate = len(successes) / len(reachable) if reachable else 0.0
-        mean_optimality = float(np.mean(optimalities)) if optimalities else 0.0
-        p95_latency = float(np.percentile(durations, 95)) if durations else math.inf
-        ranked.append((-success_rate, -mean_optimality, p95_latency, algorithm))
-
-    if len(ranked) < finalist_count:
+    # Reject ambiguous identities before executing any expensive provider work.
+    if not cases or len({case.identifier for case in cases}) != len(cases):
         raise ValueError(
-            f"Only {len(ranked)} exception-free {mode} algorithms are available."
+            "Benchmark cases require a nonempty collection of unique identifiers."
         )
-    return tuple(row[3] for row in sorted(ranked)[:finalist_count])
-
-
-def write_csv(
-    rows: Sequence[BenchmarkResult] | Sequence[ComparisonSummary],
-    path: Path,
-) -> None:
-    """Write homogeneous benchmark dataclasses to one CSV file.
-
-    Args:
-        rows: Raw results or aggregate summaries of one consistent type.
-        path: Destination CSV path; missing parent directories are created.
-
-    Raises:
-        ValueError: No rows were supplied.
-    """
-    if not rows:
-        raise ValueError(f"Cannot write an empty benchmark CSV: {path}.")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    first_row = rows[0]
-    if isinstance(first_row, BenchmarkResult):
-        serialized_rows = [
-            result.to_csv_row()
-            for result in rows
-            if isinstance(result, BenchmarkResult)
-        ]
-    else:
-        serialized_rows = [asdict(row) for row in rows]
-
-    # Quote every non-null cell so the CSV reader can distinguish None from "".
-    with path.open("w", encoding="utf-8", newline="") as csv_file:
-        writer = csv.DictWriter(
-            csv_file,
-            fieldnames=list(serialized_rows[0]),
-            quoting=csv.QUOTE_NOTNULL,
-        )
-        writer.writeheader()
-        writer.writerows(serialized_rows)
-
-
-def read_benchmark_results(path: Path) -> list[BenchmarkResult]:
-    """Read raw benchmark rows written by :func:`write_csv`.
-
-    Args:
-        path: Existing raw benchmark CSV file.
-
-    Returns:
-        Typed benchmark rows with JSON paths restored as tuples.
-    """
-    if not path.exists():
-        return []
-
-    results = []
-    with path.open(encoding="utf-8", newline="") as csv_file:
-        for cells in csv.DictReader(csv_file, quoting=csv.QUOTE_NOTNULL):
-            # QUOTE_NOTNULL preserves nulls and empty strings. Decode the stored JSON paths.
-            row: dict[str, object] = dict(cells)
-            for name in ("start_path", "target_path"):
-                row[name] = json.loads(cells[name]) if cells[name] else None
-
-            # Pydantic converts numbers/booleans and checks Literal fields and tuple contents.
-            results.append(_RESULT_ADAPTER.validate_python(row))
-    return results
-
-
-def write_benchmark_outputs(
-    stage: str,
-    results: Sequence[BenchmarkResult],
-    output_dir: Path = BENCHMARK_OUTPUT_DIR,
-) -> tuple[Path, Path]:
-    """Write raw and aggregate CSV files for one benchmark stage.
-
-    Args:
-        stage: Filename prefix shared by both artifacts.
-        results: Raw results to serialize and summarize.
-        output_dir: Directory containing ignored benchmark artifacts.
-
-    Returns:
-        Raw-result and aggregate-summary paths, in that order.
-    """
-    summaries = summarize_results(results)
-    raw_path = output_dir / f"{stage}_raw.csv"
-    summary_path = output_dir / f"{stage}_summary.csv"
-    write_csv(results, raw_path)
-    write_csv(summaries, summary_path)
-    return raw_path, summary_path
-
-
-async def run_screening(
-    session: AsyncSession,
-) -> tuple[list[BenchmarkResult], list[ComparisonSummary]]:
-    """Run or resume the broad 20-case, 300-expansion screening matrix.
-
-    Args:
-        session: Database session used to generate exact-range dynamic cases.
-
-    Returns:
-        Complete raw screening rows available on disk and their summaries.
-
-    Raises:
-        RuntimeError: Either search_collide mode cannot supply 10 valid dynamic cases.
-    """
-    regular_dynamic = await generate_regular_cases(
-        session,
-        final_profiles("regular")[0],
-        10,
-        rng_seed=42,
-    )
-    collide_dynamic = await generate_collide_cases(
-        session,
-        final_profiles("collide")[0],
-        10,
-        rng_seed=42,
-    )
-    if len(regular_dynamic) != 10 or len(collide_dynamic) != 10:
-        raise RuntimeError(
-            "Could not generate 10 exact-range dynamic cases for both modes."
-        )
-
-    raw_path = BENCHMARK_OUTPUT_DIR / "screening_raw.csv"
-    results = [
-        result
-        for result in read_benchmark_results(raw_path)
-        if result.stage == "screening"
-    ]
-    mode_settings: tuple[
-        tuple[
-            SearchMode,
-            Sequence[BenchmarkAlgorithm],
-            Sequence[tuple[str, str]],
-        ],
-        ...,
-    ] = (
-        ("regular", regular_algorithms(), regular_dynamic),
-        ("collide", collide_algorithms(), collide_dynamic),
-    )
-
-    # Each mode uses the same 10 curated cases plus 10 seeded dynamic cases
-    # across all eight constraint profiles.
-    for mode, algorithms, dynamic_cases in mode_settings:
-        test_cases = (*DEFAULT_TEST_CASES, *dynamic_cases)
-        for profile in screening_profiles():
-            expected_rows = len(test_cases) * len(algorithms)
-            completed_rows = [
-                result
-                for result in results
-                if result.mode == mode and result.profile == profile.name
-            ]
-            if len(completed_rows) == expected_rows:
-                logger.info(
-                    "Resuming screening after completed %s/%s.",
-                    mode,
-                    profile.name,
-                )
-                continue
-
-            # Discard a partial profile before rerunning it so every matrix cell
-            # has one complete, comparable result set.
-            results = [
-                result
-                for result in results
-                if not (result.mode == mode and result.profile == profile.name)
-            ]
-            results.extend(
-                await run_benchmark(
-                    stage="screening",
-                    mode=mode,
-                    profile=profile,
-                    algorithms=algorithms,
-                    test_cases=test_cases,
-                    max_expansions=300,
-                    warmup_case=dynamic_cases[0],
-                )
-            )
-            # Preserve completed profiles so an interrupted long screening run
-            # can resume from evidence instead of losing every measured row.
-            write_benchmark_outputs("screening", results)
-
-    return results, summarize_results(results)
-
-
-async def run_final_benchmarks(
-    session: AsyncSession,
-    *,
-    regular_finalists: Collection[str],
-    collide_finalists: Collection[str],
-) -> tuple[list[BenchmarkResult], list[ComparisonSummary]]:
-    """Run four 100-case game-realistic suites for screened finalists.
-
-    Args:
-        session: Database session used to generate exact-range dynamic cases.
-        regular_finalists: Exactly three regular algorithm names.
-        collide_finalists: Exactly three collide algorithm names.
-
-    Returns:
-        Raw results from all four suites and their summaries.
-
-    Raises:
-        ValueError: Either mode does not supply exactly three known finalists.
-        RuntimeError: A suite cannot generate its 90 valid dynamic cases.
-
-    Finalists are expected to be exception-free screening configurations ranked
-    by success, optimality, and p95 latency.
-    """
     if (
-        len(regular_finalists) != 3
-        or len(set(regular_finalists)) != 3
-        or len(collide_finalists) != 3
-        or len(set(collide_finalists)) != 3
+        not algorithms
+        or any(not item.name for item in algorithms)
+        or len({item.name for item in algorithms}) != len(algorithms)
     ):
-        raise ValueError("Select exactly three distinct finalists for each mode.")
+        raise ValueError("Benchmark algorithms require nonempty, unique names.")
 
-    selected_algorithms = {
-        "regular": select_algorithms(
-            regular_algorithms(),
-            regular_finalists,
-        ),
-        "collide": select_algorithms(
-            collide_algorithms(),
-            collide_finalists,
-        ),
-    }
-    results: list[BenchmarkResult] = []
-
-    # Generate 90 profile-specific cases so every final suite has exact paths
-    # from two links up to the exclusive configured cost limit.
-    for mode in ("regular", "collide"):
-        for profile in final_profiles(mode):
-            dynamic_cases = (
-                await generate_regular_cases(
-                    session,
-                    profile,
-                    90,
-                    rng_seed=42,
-                )
-                if mode == "regular"
-                else await generate_collide_cases(
-                    session,
-                    profile,
-                    90,
-                    rng_seed=42,
+    # Compare the same queries and retain unsuccessful operations in the returned population.
+    rows: list[QueryMeasurement] = []
+    for case in cases:
+        for candidate in algorithms:
+            rows.append(
+                await measure_query(
+                    case,
+                    candidate.search,
+                    algorithm=candidate.name,
+                    validate_path=candidate.validate_path,
+                    reference_comparable=candidate.reference_comparable,
+                    max_expansions=candidate.max_expansions,
+                    timeout_seconds=candidate.timeout_seconds,
                 )
             )
-            if len(dynamic_cases) != 90:
-                raise RuntimeError(
-                    f"Could not generate 90 final cases for {mode}/{profile.name}."
-                )
-            test_cases = (*DEFAULT_TEST_CASES, *dynamic_cases)
-            results.extend(
-                await run_benchmark(
-                    stage="final",
-                    mode=mode,
-                    profile=profile,
-                    algorithms=selected_algorithms[mode],
-                    test_cases=test_cases,
-                    max_expansions=1000,
-                    warmup_case=dynamic_cases[0],
+    return tuple(rows)
+
+
+class BenchmarkSummary(BaseModel):
+    """Summarize one algorithm/objective across all queries or one exact rule set.
+
+    Pooled percentiles use every query in the group, including failures. Rule rows
+    use only that rule set; they are not averaged into a misleading pooled percentile.
+    Undefined metrics remain None and are written as empty CSV cells.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+    aggregation: Literal["pooled", "per_rule"]
+    algorithm: str
+    mode: SearchMode
+    rules: str | None
+    queries: int
+    successes: int
+    no_routes: int
+    invalid: int
+    errors: int
+    reference_reachable: int
+    reference_unreachable: int
+    reference_unavailable: int
+    reference_incomparable: int
+    reachable_success_rate: float | None
+    mean_seconds: float
+    p50_seconds: float
+    p95_seconds: float
+    mean_cost: float | None
+    mean_extra_cost: float | None
+    mean_expansions: float | None
+
+
+def _rule_description(rules: EdgeConstraints) -> str:
+    """Serialize complete masks deterministically for rule grouping and exported rows."""
+    import json
+
+    return json.dumps(
+        {
+            "lemmatized": rules.lemmatized,
+            "available_lexical_fields": sorted(
+                field.value for field in rules.available_lexical_fields
+            ),
+            "available_pos": sorted(pos.value for pos in rules.available_pos),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _mean_present(values: Sequence[float | int | None]) -> float | None:
+    """Average observed values while retaining an undefined result for an empty population."""
+    present = [value for value in values if value is not None]
+    return statistics.fmean(present) if present else None
+
+
+def summarize_results(rows: Sequence[QueryMeasurement]) -> tuple[BenchmarkSummary, ...]:
+    """Report pooled and per-rule statistics with explicit reference-comparison counts."""
+    # Keep pooled samples and rule-specific samples separate throughout aggregation.
+    groups: defaultdict[tuple[str, SearchMode, str | None], list[QueryMeasurement]] = (
+        defaultdict(list)
+    )
+    for row in rows:
+        groups[row.algorithm, row.case.mode, None].append(row)
+        groups[
+            row.algorithm, row.case.mode, _rule_description(row.case.constraints)
+        ].append(row)
+
+    # Include failed operations in latency and success denominators without fabricating quality metrics.
+    summaries: list[BenchmarkSummary] = []
+    for (algorithm, mode, rules), population in groups.items():
+        reachable = [row for row in population if row.reference_status == "reachable"]
+        seconds = [row.elapsed_seconds for row in population]
+        p95 = (
+            statistics.quantiles(seconds, n=100, method="inclusive")[94]
+            if len(seconds) > 1
+            else seconds[0]
+        )
+        successful = [row for row in population if row.success]
+        summaries.append(
+            BenchmarkSummary(
+                aggregation="pooled" if rules is None else "per_rule",
+                algorithm=algorithm,
+                mode=mode,
+                rules=rules,
+                queries=len(population),
+                successes=len(successful),
+                no_routes=sum(row.status == "no_route" for row in population),
+                invalid=sum(row.status == "invalid" for row in population),
+                errors=sum(row.status == "error" for row in population),
+                reference_reachable=len(reachable),
+                reference_unreachable=sum(
+                    row.reference_status == "unreachable" for row in population
+                ),
+                reference_unavailable=sum(
+                    row.reference_status == "unavailable" for row in population
+                ),
+                reference_incomparable=sum(
+                    row.reference_status == "incomparable" for row in population
+                ),
+                reachable_success_rate=sum(row.success for row in reachable)
+                / len(reachable)
+                if reachable
+                else None,
+                mean_seconds=statistics.fmean(seconds),
+                p50_seconds=statistics.median(seconds),
+                p95_seconds=p95,
+                mean_cost=_mean_present([row.cost for row in successful]),
+                mean_extra_cost=_mean_present([row.extra_cost for row in successful]),
+                mean_expansions=_mean_present([row.expansions for row in population]),
+            )
+        )
+    return tuple(summaries)
+
+
+def load_cases(path: Path) -> tuple[BenchmarkCase, ...]:
+    """Read a JSON array of validated cases, rejecting duplicate query identifiers."""
+    cases = TypeAdapter(tuple[BenchmarkCase, ...]).validate_json(path.read_text())
+    if not cases or len({case.identifier for case in cases}) != len(cases):
+        raise ValueError(
+            "Case files require a nonempty collection of unique identifiers."
+        )
+    return cases
+
+
+def write_benchmark_outputs(rows: Sequence[QueryMeasurement], output: Path) -> None:
+    """Write query-level Parquet and pooled/per-rule summary CSV files in output."""
+    if not rows:
+        raise ValueError("Cannot write an empty benchmark run.")
+
+    # Flatten nested request models while retaining paths as typed Parquet string arrays.
+    records: list[dict[str, object]] = []
+    for row in rows:
+        record = row.model_dump(exclude={"case", "result"})
+        record.update(
+            {
+                "case_id": row.case.identifier,
+                "start": row.case.start,
+                "target": row.case.target,
+                "mode": row.case.mode,
+                "rules": _rule_description(row.case.constraints),
+                "reference_cost": row.case.reference.cost,
+                "reference_snapshot_id": row.case.reference.snapshot_id,
+                "success": row.success,
+                "length": row.length,
+                "start_path": list(row.result.start_path)
+                if row.result is not None
+                else None,
+                "target_path": list(row.result.target_path)
+                if isinstance(row.result, CollideSearchResult)
+                else None,
+            }
+        )
+        records.append(record)
+
+    # Preserve undefined values as nulls rather than substituting zero measurements.
+    output.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        records,
+        schema_overrides={
+            "start_path": pl.List(pl.String),
+            "target_path": pl.List(pl.String),
+        },
+    ).write_parquet(output / "queries.parquet")
+    pl.DataFrame(
+        [summary.model_dump() for summary in summarize_results(rows)]
+    ).write_csv(output / "summary.csv")
+
+
+class BenchmarkSettings(BaseModel):
+    """Locate frozen cases and select the backends and limits for one CLI run.
+
+    Omitted limits use production settings. Exact igraph search has no expansion
+    allowance or cooperative timeout. Only selected learned runs load Torch/model
+    assets. Array and igraph runs recompute exact references from the configured
+    compact snapshot, outside query timing.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    cases: Path
+    output: Path
+    algorithms: tuple[ConfiguredAlgorithm, ...] = (ConfiguredAlgorithm.ARRAY,)
+    max_expansions: NonNegativeInt | None = None
+    timeout_seconds: NonNegativeFloat | None = None
+
+    @model_validator(mode="after")
+    def require_selected_algorithms(self) -> Self:
+        """Reject an empty or duplicate backend selection before loading any artifacts."""
+        if not self.algorithms or len(set(self.algorithms)) != len(self.algorithms):
+            raise ValueError("Select one or more distinct benchmark algorithms.")
+        return self
+
+
+async def _validate_database_path(case: BenchmarkCase, result: SearchResult) -> bool:
+    """Check returned moves in the live dictionary without restricting snapshot vocabulary."""
+    from search_agent.db.db import ASYNC_SESSION_MAKER
+    from search_agent.search.generalised_search.link_lookup.db_lookup import (
+        DatabaseLinkLookup,
+    )
+
+    paths = result_paths(result)
+    sources = {word for path in paths for word in path[:-1]}
+    async with ASYNC_SESSION_MAKER() as session:
+        links = await DatabaseLinkLookup(session).bind_constraints(case.constraints)(
+            sources
+        )
+    return all(
+        right in {edge.target for edge in links.get(left, ())}
+        for path in paths
+        for left, right in pairwise(path)
+    )
+
+
+def _case_operation(searches: SearchAlgorithms) -> BenchmarkOperation:
+    """Select the case objective from a pair of already configured public searches."""
+
+    async def search(case: BenchmarkCase) -> SearchResult | None:
+        """Run the objective-specific callable with the case's frozen rules."""
+        operation = searches.regular if case.mode == "regular" else searches.collide
+        return await operation(case.start, case.target, case.constraints)
+
+    return search
+
+
+async def run_configured_benchmark(
+    settings: BenchmarkSettings,
+) -> tuple[QueryMeasurement, ...]:
+    """Load selected backends, measure frozen cases and write query/summary artifacts."""
+    from search_agent.environment import ENV
+    from search_agent.search.assembly import (
+        build_array_search,
+        build_database_search,
+        build_learned_search,
+    )
+
+    # Resolve omitted budgets once so output rows describe the actual configured calls.
+    cases = load_cases(settings.cases)
+    max_expansions = (
+        ENV.search_max_expansions
+        if settings.max_expansions is None
+        else settings.max_expansions
+    )
+    timeout_seconds = (
+        ENV.search_timeout_seconds
+        if settings.timeout_seconds is None
+        else settings.timeout_seconds
+    )
+    algorithms: list[BenchmarkAlgorithm] = []
+    from search_agent.search.igraph_search.oracle import ArrayGraphOracle
+
+    oracle: ArrayGraphOracle | None = None
+
+    # Exact comparisons use one shared vocabulary and relation store, never a live-DB assumption.
+    if {"array", "igraph"}.intersection(settings.algorithms):
+        from search_agent.search.generalised_search.link_lookup.array_lookup import (
+            ArrayGraph,
+        )
+
+        snapshot = ArrayGraph.load(
+            ENV.search_graph_dir / "nodes.parquet", ENV.search_graph_dir / "tagged"
+        )
+        oracle = ArrayGraphOracle(snapshot, ENV.max_filtered_graph_cache_size)
+        cases = tuple(
+            [
+                case.model_copy(update={"reference": await oracle.reference(case)})
+                for case in cases
+            ]
+        )
+
+    # Load and construct only the requested search implementations.
+    for name in settings.algorithms:
+        if name == "array":
+            assert oracle is not None
+            searches = build_array_search(
+                oracle.snapshot,
+                max_expansions=max_expansions,
+                timeout_seconds=timeout_seconds,
+            )
+            algorithms.append(
+                BenchmarkAlgorithm(
+                    name,
+                    _case_operation(searches),
+                    True,
+                    oracle.validate,
+                    max_expansions,
+                    timeout_seconds,
                 )
             )
-            # Final suites are expensive enough to persist after each complete
-            # profile rather than waiting for all four suites to finish.
-            write_benchmark_outputs("final", results)
+        elif name == "igraph":
+            assert oracle is not None
+            algorithms.append(
+                BenchmarkAlgorithm(name, oracle.search, True, oracle.validate)
+            )
+        elif name == "database":
+            searches = build_database_search(
+                max_expansions=max_expansions, timeout_seconds=timeout_seconds
+            )
+            algorithms.append(
+                BenchmarkAlgorithm(
+                    name,
+                    _case_operation(searches),
+                    False,
+                    _validate_database_path,
+                    max_expansions,
+                    timeout_seconds,
+                )
+            )
+        else:
+            import torch
 
-    return results, summarize_results(results)
+            from search_agent.search.generalised_search.scoring.heuristic.learned.serving.config import (
+                ServingManifest,
+            )
+            from search_agent.search.generalised_search.scoring.heuristic.learned.serving.predictor import (
+                LearnedCostPredictor,
+            )
+
+            manifest = ServingManifest.model_validate_json(
+                ENV.search_model_path.read_text()
+            )
+            predictor = LearnedCostPredictor.load(
+                ENV.search_model_path, torch.device("cpu")
+            )
+            searches = build_learned_search(
+                predictor,
+                manifest.search,
+                max_expansions=max_expansions,
+                timeout_seconds=timeout_seconds,
+            )
+            algorithms.append(
+                BenchmarkAlgorithm(
+                    name,
+                    _case_operation(searches),
+                    False,
+                    _validate_database_path,
+                    max_expansions,
+                    timeout_seconds,
+                )
+            )
+
+    rows = await run_benchmark(cases, algorithms)
+    write_benchmark_outputs(rows, settings.output)
+    return rows

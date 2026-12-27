@@ -5,6 +5,7 @@ exists, then exposes the named logger used by API and graph-search modules.
 """
 
 from __future__ import annotations
+
 import logging
 
 logging.basicConfig(level=logging.INFO)

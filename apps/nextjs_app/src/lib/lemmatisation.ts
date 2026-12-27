@@ -81,8 +81,8 @@ export function tokenizeToRichText(text: string): RichText {
             throw new Error(`Unknown wink-nlp POS tag: ${pos}`);
         }
 
-        // Keep punctuation literal; other recognized tokens carry both possible lookup forms.
-        if (pos === 'PUNCT') {
+        // Keep punctuation and whitespace literal; other recognized tokens carry both possible lookup forms.
+        if (pos === 'PUNCT' || pos === 'SPACE') {
             result.push(token.out(its.value));
         } else {
             result.push({

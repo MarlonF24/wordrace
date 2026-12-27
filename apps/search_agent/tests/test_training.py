@@ -9,28 +9,46 @@ import pytest
 import torch
 from pydantic import ValidationError
 
-from search_agent.search.deep_learn.data.loaders import split_indices
-from search_agent.search.deep_learn.data.sampled_pairs import MapCostDataset
-from search_agent.search.deep_learn.features.schema import (
+from search_agent.search.generalised_search.scoring.heuristic.learned.data.loaders import (
+    split_indices,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.data.storage import (
+    MapCostDataset,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
     COST_FEATURE_COUNT,
     COST_FEATURE_SLICES,
     GRAPH_SETTING_COLUMNS,
     TARGET_EMBEDDING_COLUMNS,
     FeatureGroup,
 )
-from search_agent.search.deep_learn.models.config import DenseMLPSettings
-from search_agent.search.deep_learn.models.dense import DenseCostModel
-from search_agent.search.deep_learn.models.outputs import CostPredictionBatch
-from search_agent.search.deep_learn.training.config import (
+from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
+    DenseMLPSettings,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.models.dense import (
+    DenseCostModel,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.models.outputs import (
+    CostPredictionBatch,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.training.config import (
     DataSettings,
     ExperimentIdentity,
     ExperimentSettings,
     TrainingSettings,
 )
-from search_agent.search.deep_learn.training.metrics import CostMetrics
-from search_agent.search.deep_learn.training.objectives import COST_BIN_MAX
-from search_agent.search.deep_learn.training.runner import run
-from search_agent.search.deep_learn.training.task import CostTask
+from search_agent.search.generalised_search.scoring.heuristic.learned.training.metrics import (
+    CostMetrics,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.training.objectives import (
+    COST_BIN_MAX,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.training.runner import (
+    run,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.training.task import (
+    CostTask,
+)
 
 
 def test_group_splits_are_disjoint_complete_and_reproducible() -> None:
@@ -134,7 +152,9 @@ def test_training_export_evaluation_and_epoch_boundary_resume(tmp_path: Path) ->
     assert state["optimizer_states"] and state["lr_schedulers"]
 
     # Experiment bundles load without a Lightning wrapper.
-    from search_agent.search.deep_learn.models.bundles import load_model
+    from search_agent.search.generalised_search.scoring.heuristic.learned.models.bundles import (
+        load_model,
+    )
 
     exported = load_model(
         settings.output_dir / "candidate_model.pt", torch.device("cpu")
@@ -160,7 +180,7 @@ def test_training_export_evaluation_and_epoch_boundary_resume(tmp_path: Path) ->
     # Copied-run diagnostics use the saved validation indices and never test rows.
     import polars as pl
 
-    from search_agent.search.deep_learn.evaluation.predictions import (
+    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.predictions import (
         EvaluationSettings,
         compare_validation,
     )
@@ -195,8 +215,12 @@ def test_training_export_evaluation_and_epoch_boundary_resume(tmp_path: Path) ->
 
 def test_ablation_counts_every_row_once_and_uses_shared_groups() -> None:
     """Unequal batches produce a complete summary with one value per group/head."""
-    from search_agent.search.deep_learn.evaluation.ablation import feature_attributions
-    from search_agent.search.deep_learn.features.schema import COST_FEATURE_SLICES
+    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.ablation import (
+        feature_attributions,
+    )
+    from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+        COST_FEATURE_SLICES,
+    )
 
     # Compare one group's summary to direct model output changes over every row.
     torch.manual_seed(9)
@@ -223,7 +247,7 @@ def test_ablation_counts_every_row_once_and_uses_shared_groups() -> None:
 
 def test_error_interval_resamples_whole_groups_and_preserves_row_weights() -> None:
     """Unequal group sizes keep their row weights in a paired comparison."""
-    from search_agent.search.deep_learn.evaluation.predictions import (
+    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.predictions import (
         grouped_error_interval,
     )
 

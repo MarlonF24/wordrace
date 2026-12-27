@@ -94,7 +94,9 @@ bun run lint
 bun run build
 bun run db:migrate
 bun run db:push
-bun --env-file=.env src/lib/db/dictionary/seed.ts
+bun run db:dictionary import-raw
+bun run db:dictionary rebuild-processed
+bun run db:dictionary sync-vocabulary
 ```
 
 `bun run lint` should complete without errors or warnings.
@@ -130,7 +132,7 @@ docker compose config
 docker compose up --build
 ```
 
-Compose runs the Next.js migrations before starting the web app, then runs the search-agent Alembic migration before starting the API. PostgreSQL uses the pgvector image required by the `ml.embeddings` table. Dictionary and embedding imports are explicit bootstrap operations, so ordinary app deployments never reseed production data.
+Compose runs the Next.js migrations before starting the web app, then runs the search-agent Alembic migration before starting the API. Deployment applies forward migrations and preserves existing data and migration records; it never resets a database automatically. PostgreSQL uses the pgvector image required by the `ml.embeddings` table. Dictionary and embedding imports are explicit bootstrap operations, so ordinary app deployments never reseed production data.
 
 ## Model And Data Releases
 
@@ -181,6 +183,10 @@ The `hf` CLI uses HTTPS and a user access token; it does not use the SSH key con
 uvx --from huggingface-hub hf auth login
 
 uvx --from huggingface-hub hf upload OWNER/wordrace-data \
+  apps/search_agent/search/graph/data graph/data \
+  --repo-type dataset \
+  --commit-message 'Publish WordRace raw graph v1'
+uvx --from huggingface-hub hf upload OWNER/wordrace-data \
   apps/search_agent/search/graph/compact graph/compact \
   --repo-type dataset \
   --commit-message 'Publish WordRace graph v1'
@@ -199,7 +205,7 @@ uvx --from huggingface-hub hf repos tag create \
 
 Configure the GitHub `production` environment with these repository variables:
 
-- `SEARCH_GRAPH_REPOSITORY` and `SEARCH_GRAPH_REVISION` for the Dataset repository containing `graph/compact/nodes.parquet` and `graph/compact/tagged/`.
+- `SEARCH_GRAPH_REPOSITORY` and `SEARCH_GRAPH_REVISION` for the Dataset repository containing `graph/compact/nodes.parquet`, `graph/compact/graph.json`, and `graph/compact/tagged/`.
 
 Repository values use `OWNER/name`; revisions use a tag or full commit ID. Give the GitHub `HF_TOKEN` secret fine-grained read access to the private Dataset repository. GitHub Actions receives it only while building the image. A manual search-agent workflow run can override the graph revision; ordinary runs use the configured repository variables.
 
@@ -207,14 +213,20 @@ Developers who need the exact graph release can download it into the local paths
 
 ```bash
 uvx --from huggingface-hub hf download OWNER/wordrace-data \
-  graph/wiktionary_nodes.parquet \
-  graph/wiktionary_edges.parquet \
+  graph/data/nodes.parquet \
+  graph/data/edges.parquet \
+  graph/data/graph.json \
   --repo-type dataset \
   --revision DATA_REVISION \
   --local-dir apps/search_agent/search
 ```
 
 ### Database bootstrap
+
+Choose database dumps that match the current schema and processed-token format.
+The graph revision used by CD does not certify the compatibility of database dumps
+stored in the same Dataset repository. Generate replacement dumps from a database
+that has the current schema before rebuilding another database.
 
 Download the selected database dumps from the Dataset repository onto Oracle with a temporary read token:
 
@@ -323,7 +335,7 @@ The search Dockerfile uses uv to install the locked Python environment and Docke
 ## Operational Notes
 
 - Reseed processed dictionary data after changing `RichToken`, lexical-field processing, or tokenization behavior.
-- Regenerate and publish `apps/search_agent/search/graph/*.parquet` after reseeding dictionary data that changes `all_links`, then update `SEARCH_GRAPH_REVISION` to that dataset release.
+- Regenerate and publish `apps/search_agent/search/graph/data/*.parquet` after reseeding dictionary data that changes `all_links`, then update `SEARCH_GRAPH_REVISION` to that dataset release.
 - If `drizzle push` makes dictionary performance worse, reseed the dictionary data; the local note in `apps/nextjs_app/src/lib/db/dictionary/README.md` records this failure mode.
 - Avoid adding compatibility layers for old rich-token JSON shapes unless there is an explicit migration requirement.
 
@@ -344,3 +356,32 @@ The dictionary data was obtained from: https://kaikki.org/dictionary/English/ind
 ### License
 
 The data is provided under the [Creative Commons Attribution 4.0 International (CC-BY 4.0)](https://creativecommons.org/licenses/by/4.0/) license.
+
+
+### Database migration baselines
+
+Fresh databases apply the Drizzle function migration before the generated table
+migration. PostgreSQL functions use custom SQL because the installed Drizzle version
+does not declare them in the TypeScript schema. The generated `all_links` column
+qualifies its extraction function with the configured dictionary schema.
+
+From `apps/nextjs_app`, create a custom SQL migration with
+`bunx drizzle-kit generate --custom --name=descriptive_name`, and generate table
+changes with `bunx drizzle-kit generate --name=descriptive_name`. Edit the SQL of
+the custom migration, then apply both with `bun run db:migrate`. Keep the initial
+function migration's schema creation ahead of its function; the initial table
+migration omits the duplicate `CREATE SCHEMA` emitted by the generator.
+
+The initial Alembic revision creates the vector extension, embedding table, and
+cosine-neighbor index. It accepts multiword vocabulary keys and contains no graph
+IDs. Create later changes with `alembic revision --autogenerate -m description`
+and inspect the generated SQL operations before applying `alembic upgrade head`.
+
+Replacing a migration history is a one-time maintenance operation, separate from
+CD. Validate the new chain on an empty database, back up the existing ledgers, and
+compare the existing schema with the fresh result before replacing its migration
+records. Stamping records an already matching schema; it does not apply schema
+changes. Existing dictionary, vector, player, and game rows can be preserved.
+Never clear migration records and rerun initial table creation against populated
+tables. For a deliberate database rebuild, back up data and restore compatible
+bootstrap dumps after applying the fresh migrations.

@@ -1,22 +1,24 @@
-"""FastAPI boundary for regular and collide word-graph search."""
+"""FastAPI boundary for regular and collide searches over dictionary words."""
 
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import Literal, assert_never
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from search_agent.ENV import ENV
+from search_agent.environment import ENV
 from search_agent.logger import logger
 from search_agent.search import (
     CollideSearchResult,
     EdgeConstraints,
-    IgraphSearch,
     RegularSearchResult,
     SearchAlgorithms,
 )
 from search_agent.search.contracts import LookupWord
+from search_agent.search.igraph_search.search import IgraphSearch
 
 
 def _build_search_algorithm() -> SearchAlgorithms:
@@ -24,47 +26,61 @@ def _build_search_algorithm() -> SearchAlgorithms:
     # Construct only the selected algorithm and pass prepared objects to its scorer.
     match ENV.search_algorithm:
         case "uniform_cost":
-            from search_agent.search.array_graph import ArrayGraph
             from search_agent.search.assembly import build_array_search
+            from search_agent.search.generalised_search.link_lookup.array_lookup import (
+                ArrayGraph,
+            )
 
             # Load one shared snapshot. Rules filter its relation labels per request.
-            graph = ArrayGraph.load(
+            array_graph = ArrayGraph.load(
                 ENV.search_graph_dir / "nodes.parquet", ENV.search_graph_dir / "tagged"
             )
             return build_array_search(
-                graph,
+                array_graph,
                 max_expansions=ENV.search_max_expansions,
                 timeout_seconds=ENV.search_timeout_seconds,
             )
+
         case "igraph":
             algorithm = IgraphSearch()
             return SearchAlgorithms(algorithm.search_regular, algorithm.search_collide)
+
         case "learned":
             import torch
 
-            from search_agent.search.deep_learn.serving.predictor import (
+            from search_agent.search.generalised_search.scoring.heuristic.learned.serving.predictor import (
                 LearnedCostPredictor,
             )
 
-            predictor = LearnedCostPredictor.load(
+            cost_predictor = LearnedCostPredictor.load(
                 ENV.search_model_path, torch.device("cpu")
             )
-            from search_agent.search.deep_learn.serving.config import ServingManifest
-            from search_agent.search.learned_search import build_learned_search
+            from search_agent.search.assembly import build_learned_search
+            from search_agent.search.generalised_search.scoring.heuristic.learned.serving.config import (
+                ServingManifest,
+            )
 
             return build_learned_search(
-                predictor,
+                cost_predictor,
                 ServingManifest.model_validate_json(
                     ENV.search_model_path.read_text()
                 ).search,
+                max_expansions=ENV.search_max_expansions,
+                timeout_seconds=ENV.search_timeout_seconds,
             )
+
         case _:
             assert_never(ENV.search_algorithm)
 
 
-search_algorithm = _build_search_algorithm()
+@asynccontextmanager
+async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
+    """Prepare the selected backend when serving starts, rather than at import."""
+    application.state.search_algorithm = _build_search_algorithm()
+    yield
 
-app = FastAPI()
+
+app = FastAPI(lifespan=lifespan)
 
 
 class HealthResponse(BaseModel):
@@ -121,7 +137,8 @@ async def search(request: SearchRequest) -> RegularSearchResult:
     Raises:
         HTTPException: Status 404 when the configured search finds no route.
     """
-    result = await search_algorithm.regular(
+    algorithms: SearchAlgorithms = app.state.search_algorithm
+    result = await algorithms.regular(
         request.start,
         request.target,
         request.constraints,
@@ -161,7 +178,8 @@ async def collide_search(request: SearchRequest) -> CollideSearchResult:
     Raises:
         HTTPException: Status 404 when the configured search finds no meeting paths.
     """
-    result = await search_algorithm.collide(
+    algorithms: SearchAlgorithms = app.state.search_algorithm
+    result = await algorithms.collide(
         request.start,
         request.target,
         request.constraints,

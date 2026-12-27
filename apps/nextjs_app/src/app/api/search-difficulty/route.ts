@@ -91,17 +91,20 @@ async function searchRoute(
                 kind: "reachable",
                 steps: result.data.start_path.length + result.data.target_path.length - 2,
             };
+            
+        } else {
+
+            // Use the single-lane endpoint in normal mode; both endpoints come from saved state.
+            const result = await searchRegular({ body: payload, signal });
+            if (result.response?.status === 404) return { kind: "no-route" };
+            if (!result.data) return { kind: "offline" };
+
+            return {
+                kind: "reachable",
+                steps: result.data.start_path.length - 1,
+            };
         }
 
-        // Use the single-lane endpoint in normal mode; both endpoints come from saved state.
-        const result = await searchRegular({ body: payload, signal });
-        if (result.response?.status === 404) return { kind: "no-route" };
-        if (!result.data) return { kind: "offline" };
-
-        return {
-            kind: "reachable",
-            steps: result.data.start_path.length - 1,
-        };
     } catch (error) {
         console.error("Route search request failed:", error);
         return { kind: "offline" };

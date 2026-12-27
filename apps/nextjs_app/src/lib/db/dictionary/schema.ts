@@ -89,10 +89,10 @@ export const dictionary = tableFunc(
          * Generated tokens grouped by form, dictionary field, then contextual POS.
          * For example, allLinks.l.glosses.VERB contains distinct base forms from definition
          * text. w keeps displayed forms; l keeps lemmas. Extraction does not require each
-         * target to have its own dictionary row or embedding. See custom_migrations.sql.
+         * target to have its own dictionary row or embedding. The dictionary_functions migration defines the extraction function.
          */
         allLinks: p.jsonb().generatedAlwaysAs(
-        sql`flatten_lexical_blob_mapped(
+        sql`${sql.identifier(schemaName)}.flatten_lexical_blob_mapped(
             lexical_entries,
             ARRAY[${sql.join(
                 SELECTABLE_LEXICAL_KEYS.map((k) => sql.raw(`'${k}'`)),

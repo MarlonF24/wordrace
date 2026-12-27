@@ -8,7 +8,7 @@ FROM ghcr.io/astral-sh/uv:${UV_VERSION}-python3.14-trixie-slim AS base
 FROM base AS artifacts
 
 WORKDIR /bundle
-COPY search/graph/ ./graph/
+COPY search/graph/compact/ ./graph/compact/
 
 ARG SEARCH_GRAPH_REPOSITORY=""
 ARG SEARCH_GRAPH_REVISION=""
@@ -26,6 +26,7 @@ RUN --mount=type=secret,id=hf_token \
         uvx --from "huggingface-hub==$HUGGINGFACE_HUB_VERSION" hf download \
             "$SEARCH_GRAPH_REPOSITORY" \
             graph/compact/nodes.parquet \
+            graph/compact/graph.json \
             graph/compact/tagged/layout.json \
             graph/compact/tagged/in_offsets.npy \
             graph/compact/tagged/in_neighbours.npy \
@@ -37,6 +38,7 @@ RUN --mount=type=secret,id=hf_token \
             --revision "$SEARCH_GRAPH_REVISION" \
             --local-dir /bundle; \
     fi; \
+    test -s graph/compact/graph.json; \
     test -s graph/compact/nodes.parquet; \
     test -s graph/compact/tagged/layout.json; \
     for direction in in out; do \
@@ -70,7 +72,7 @@ ENV PATH="/app/search_agent/.venv/bin:$PATH" \
 
 WORKDIR /app
 COPY --chown=10001:10001 . ./search_agent
-COPY --from=artifacts --chown=10001:10001 /bundle/graph/ ./search_agent/search/graph/
+COPY --from=artifacts --chown=10001:10001 /bundle/graph/compact/ ./search_agent/search/graph/compact/
 
 EXPOSE 8000
 

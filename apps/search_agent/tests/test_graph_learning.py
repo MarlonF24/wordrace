@@ -9,24 +9,40 @@ import numpy as np
 import pytest
 import torch
 
-from search_agent.search.deep_learn.artifacts import sha256_file
-from search_agent.search.deep_learn.data.loaders import CostDataModule
-from search_agent.search.deep_learn.data.route_examples import sample_goal_rows
-from search_agent.search.deep_learn.data.sampled_pairs import MapCostDataset
-from search_agent.search.deep_learn.features.graph.index import (
+from search_agent.search.generalised_search.scoring.heuristic.learned.artifacts import (
+    sha256_file,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.data.loaders import (
+    CostDataModule,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.data.route_examples import (
+    sample_goal_rows,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.data.storage import (
+    MapCostDataset,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.index import (
     LANDMARK_PAIR_WIDTH,
     LOCAL_PAIR_WIDTH,
     GraphFeatureIndex,
 )
-from search_agent.search.deep_learn.features.schema import COST_FEATURE_COUNT
-from search_agent.search.deep_learn.models.bundles import (
+from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+    COST_FEATURE_COUNT,
+    COST_FEATURE_SLICES,
+    FeatureGroup,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.models.bundles import (
     build_model,
     export_model,
     load_model,
 )
-from search_agent.search.deep_learn.models.config import MODEL_SETTINGS
-from search_agent.search.deep_learn.training.config import DataSettings
-from search_agent.search.deep_learn.training.objectives import (
+from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
+    MODEL_SETTINGS,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.training.config import (
+    DataSettings,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.training.objectives import (
     CostObjective,
     ObjectiveSettings,
     legal_move_ranking_loss,
@@ -83,6 +99,7 @@ def test_explicit_id_splits_keep_ranking_partners_out_of_held_out_rows(
     """Identical vectors do not collapse word IDs, and source splits cannot leak partners."""
     features, labels = torch.zeros(60, COST_FEATURE_COUNT), torch.ones(60)
     dataset, examples = tmp_path / "dataset.pt", tmp_path / "examples.pt"
+    features[:, COST_FEATURE_SLICES[FeatureGroup.TRAVERSAL_DIRECTION].start] = 1
     MapCostDataset(features, labels).save(dataset)
     metadata = {
         "dataset_sha256": sha256_file(dataset),
@@ -137,7 +154,7 @@ def test_endpoint_attention_categories_export_and_train_as_a_distribution(
     ).eval()
     features = torch.randn(4, COST_FEATURE_COUNT + 78)
     prediction = model(features)
-    from search_agent.search.deep_learn.models.outputs import (
+    from search_agent.search.generalised_search.scoring.heuristic.learned.models.outputs import (
         CategoricalCostPredictionBatch,
     )
 
