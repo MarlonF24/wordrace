@@ -40,6 +40,7 @@ from search_agent.search.generalised_search.frontier import Frontier
 from search_agent.search.generalised_search.link_lookup.contracts import LinkLookup
 from search_agent.search.generalised_search.scoring import Scorer, UniformCostScorer
 
+
 # Estimates compare traversal work, independently of the cost of a game move.
 type WorkEstimate = Callable[[Collection[str]], int]
 
@@ -82,28 +83,6 @@ class FrontierPair(NamedTuple):
             else self.start_frontier
         )
 
-    def minimum_pending_score(self) -> float:
-        """Bound a new meeting when either lane can extend to an already seen word."""
-        return min(
-            self.start_frontier.minimum_queue_score,
-            self.target_frontier.minimum_queue_score,
-        )
-
-    def forward_reverse_cost_bound(self) -> float:
-        """Bound an undiscovered route for forward/reverse readers of the same graph.
-
-        Shared discovered vertices have already been checked for meetings. An
-        undiscovered shorter route must therefore cross at least one further
-        edge between the two pending path prefixes. MIN_EDGE_COST supplies that
-        edge's lower bound. This requires unrestricted queues and path-cost
-        lower-bound scores, as selected by the directed constructors.
-        """
-        return (
-            self.start_frontier.minimum_queue_score
-            + self.target_frontier.minimum_queue_score
-            + MIN_EDGE_COST
-        )
-
 
 class FrontierSelection(Enum):
     """Choose which nonempty lane expands next.
@@ -118,6 +97,13 @@ class FrontierSelection(Enum):
     LOWEST_SCORE = auto()
     ALTERNATE = auto()
     LEAST_WORK = auto()
+
+    def active_frontiers(self, frontiers: FrontierPair) -> tuple[Frontier, ...]:
+        return (
+            (frontiers.start_frontier,)
+            if self is FrontierSelection.START
+            else tuple(frontiers)
+        )
 
 
 class GeneralisedShortestPathSearch:
@@ -166,9 +152,6 @@ class GeneralisedShortestPathSearch:
         start_lookup: LinkLookup,
         target_lookup: LinkLookup,
         frontier_selection: FrontierSelection = FrontierSelection.LOWEST_SCORE,
-        remaining_cost_bound: Callable[
-            [FrontierPair], float
-        ] = FrontierPair.minimum_pending_score,
         start_work: WorkEstimate = len,
         target_work: WorkEstimate = len,
         max_solutions: PositiveInt | None = None,
@@ -176,23 +159,21 @@ class GeneralisedShortestPathSearch:
         batch_size: PositiveInt | None = 1,
         max_cost: PositiveFloat = 8.0,
         max_lane_cost: PositiveFloat = math.inf,
-        stop_when_either_lane_exhausted: bool = False,
         solution_callback: Callable[[], None] | None = None,
     ) -> None:
         """Configure traversal directly, checking the assumptions needed by layer scheduling."""
-        self.scorer, self.start_lookup, self.target_lookup = (
-            scorer,
-            start_lookup,
-            target_lookup,
-        )
-        self.queue_limit, self.batch_size = queue_limit, batch_size
-        self.max_cost, self.max_lane_cost = max_cost, max_lane_cost
-        self.stop_when_either_lane_exhausted = stop_when_either_lane_exhausted
+        self.scorer = scorer
+        self.start_lookup = start_lookup
+        self.target_lookup = target_lookup
+        self.frontier_selection = frontier_selection
+        self.start_work = start_work
+        self.target_work = target_work
+        self.queue_limit = queue_limit
+        self.batch_size = batch_size
+        self.max_cost = max_cost
+        self.max_lane_cost = max_lane_cost
         self.solution_callback = solution_callback
         self.max_solutions = max_solutions
-        self.frontier_selection = frontier_selection
-        self.remaining_cost_bound = remaining_cost_bound
-        self.start_work, self.target_work = start_work, target_work
 
     @classmethod
     def one_way(
@@ -286,8 +267,6 @@ class GeneralisedShortestPathSearch:
         """
         return cls(
             scorer,
-            stop_when_either_lane_exhausted=True,
-            remaining_cost_bound=FrontierPair.forward_reverse_cost_bound,
             start_lookup=outgoing_links,
             target_lookup=incoming_links,
             queue_limit=queue_limit,
@@ -322,8 +301,6 @@ class GeneralisedShortestPathSearch:
         """
         return cls(
             UniformCostScorer(),
-            stop_when_either_lane_exhausted=True,
-            remaining_cost_bound=FrontierPair.forward_reverse_cost_bound,
             start_lookup=outgoing_links,
             target_lookup=incoming_links,
             frontier_selection=FrontierSelection.LEAST_WORK,
@@ -359,6 +336,7 @@ class GeneralisedShortestPathSearch:
         Caller cancellation and lookup failures, including their TimeoutError,
         propagate normally.
         """
+
         # Retain results outside traversal so interrupting its next await cannot lose them.
         best_solution: SearchNodePair | None = None
         solution_count = 0
@@ -375,6 +353,7 @@ class GeneralisedShortestPathSearch:
                         if best_solution is None and self.solution_callback is not None:
                             self.solution_callback()
                         best_solution = solution
+
                         # The generator publishes its first answer and cheaper replacements.
                         # Counting equal or worse meetings would not measure useful answers.
                         solution_count += 1
@@ -420,44 +399,36 @@ class GeneralisedShortestPathSearch:
         self, frontiers: FrontierPair, previous: Frontier
     ) -> Frontier | None:
         """Apply the configured lane selection to nonempty queues."""
-        # Directed search needs both sides to remain reachable. Collide can keep
-        # finding meetings against the completed side's already discovered words.
-        if self.frontier_selection is FrontierSelection.START:
-            return frontiers.start_frontier if frontiers.start_frontier else None
-
-        available = [frontier for frontier in frontiers if frontier]
-        directed_lane_exhausted = (
-            self.stop_when_either_lane_exhausted
-            and self._preserves_route_prefixes
-            and len(available) < 2
-        )
-
-        if not available or directed_lane_exhausted:
+        available = [
+            frontier
+            for frontier in self.frontier_selection.active_frontiers(frontiers)
+            if frontier
+        ]
+        if not available:
+            # Directed search needs both sides to remain reachable. Collide can keep
+            # finding meetings against the completed side's already discovered words.
             return None
         if len(available) == 1:
             return available[0]
 
-        # Lane selection is independent of node scoring within the chosen lane.
-        match self.frontier_selection:
-            case FrontierSelection.ALTERNATE:
-                return frontiers.opposite(previous)
+        if self.frontier_selection is FrontierSelection.ALTERNATE:
+            # Lane selection is independent of node scoring within the chosen lane.
+            return frontiers.opposite(previous)
+        if self.frontier_selection is FrontierSelection.LEAST_WORK:
+            start_work = self.start_work(frontiers.start_frontier.queued_words)
+            target_work = self.target_work(frontiers.target_frontier.queued_words)
+            return (
+                frontiers.target_frontier
+                if target_work < start_work
+                else frontiers.start_frontier
+            )
 
-            case FrontierSelection.LEAST_WORK:
-                start_work = self.start_work(frontiers.start_frontier.queued_words)
-                target_work = self.target_work(frontiers.target_frontier.queued_words)
-                return (
-                    frontiers.target_frontier
-                    if target_work < start_work
-                    else frontiers.start_frontier
-                )
-
-            case FrontierSelection.LOWEST_SCORE:
-                if (
-                    frontiers.start_frontier.minimum_queue_score
-                    == frontiers.target_frontier.minimum_queue_score
-                ):
-                    return frontiers.opposite(previous)
-                return min(available, key=lambda frontier: frontier.minimum_queue_score)
+        if (
+            frontiers.start_frontier.minimum_queue_score
+            == frontiers.target_frontier.minimum_queue_score
+        ):
+            return frontiers.opposite(previous)
+        return min(available, key=lambda frontier: frontier.minimum_queue_score)
 
     async def _prepare_frontiers(
         self, roots: SearchNodePair, rules: EdgeConstraints
@@ -467,31 +438,35 @@ class GeneralisedShortestPathSearch:
             Frontier(roots.start.word, self.start_lookup.bind_constraints(rules)),
             Frontier(roots.target.word, self.target_lookup.bind_constraints(rules)),
         )
-        frontiers.start_frontier.attach_scorer(
-            await self.scorer.bind_frontiers(
-                frontiers.start_frontier, frontiers.target_frontier
-            )
-        )
-        if self.frontier_selection is not FrontierSelection.START:
-            frontiers.target_frontier.attach_scorer(
-                await self.scorer.bind_frontiers(
-                    frontiers.target_frontier, frontiers.start_frontier
-                )
+        for frontier in self.frontier_selection.active_frontiers(frontiers):
+            frontier.attach_scorer(
+                await self.scorer.bind_frontiers(frontier, frontiers.opposite(frontier))
             )
         return frontiers
 
-    def _can_use_global_bound(self, frontiers: FrontierPair) -> bool:
-        """Require every active priority to bound the quantity used by stopping."""
-        start = frontiers.start_frontier.scorer
-        if self.frontier_selection is FrontierSelection.START:
-            return (
-                start.is_upper_bounded_by_current_cost
-                or start.is_lower_bound_on_total_cost
-            )
-        return (
-            start.is_upper_bounded_by_current_cost
-            and frontiers.target_frontier.scorer.is_upper_bounded_by_current_cost
-        )
+    def _remaining_cost_bound(
+        self,
+        active: tuple[Frontier, ...],
+        fixed_target_frontiers: frozenset[Frontier],
+    ) -> float:
+        bounds = [
+            frontier.minimum_queue_score
+            for frontier in fixed_target_frontiers
+            if frontier.scorer.is_lower_bound_on_total_cost
+            or frontier.scorer.is_upper_bounded_by_current_cost
+        ]
+
+        if all(frontier.scorer.is_upper_bounded_by_current_cost for frontier in active):
+            bounds.append(min(frontier.minimum_queue_score for frontier in active))
+
+            if len(active) == 2 and len(fixed_target_frontiers) == 2:
+                bounds.append(
+                    sum(frontier.minimum_queue_score for frontier in active)
+                    + MIN_EDGE_COST
+                    if all(active)
+                    else math.inf
+                )
+        return max(bounds, default=-math.inf)
 
     async def _meeting_solutions(
         self, frontiers: FrontierPair, max_expansions: int = 1000
@@ -502,11 +477,15 @@ class GeneralisedShortestPathSearch:
         limit avoids expanding paths that cannot add another permitted move.
         Every requested source consumes one shared expansion allowance.
         """
-        single_direction = self.frontier_selection is FrontierSelection.START
-        terminal_words: frozenset[LookupWord] = (
-            frozenset({frontiers.target_frontier.root_word})
-            if single_direction
-            else frozenset()
+        active = self.frontier_selection.active_frontiers(frontiers)
+
+        fixed_target_frontiers = frozenset(
+            frontier
+            for frontier in active
+            if frontiers.opposite(frontier) not in active
+            or frontier.constraints.permits_reverse_of(
+                frontiers.opposite(frontier).constraints
+            )
         )
         best_meeting: SearchNodePair | None = None
         previous = frontiers.target_frontier
@@ -516,14 +495,13 @@ class GeneralisedShortestPathSearch:
         solution_limit = self.max_cost
         admission_limit = min(solution_limit, self.max_lane_cost)
         continuation_limit = admission_limit - MIN_EDGE_COST
-        fixed_target_limit = solution_limit if single_direction else None
-        active = (frontiers.start_frontier,) if single_direction else tuple(frontiers)
         for frontier in active:
             await frontier.enqueue(
                 (frontier.best_by_word[frontier.root_word],),
                 continuation_cost_limit=continuation_limit,
-                fixed_target_score_limit=fixed_target_limit,
-                terminal_words=terminal_words,
+                fixed_target_score_limit=(
+                    solution_limit if frontier in fixed_target_frontiers else None
+                ),
             )
 
         while (
@@ -532,31 +510,23 @@ class GeneralisedShortestPathSearch:
         ):
             # Yield cooperatively even with an in-memory reader and synchronous model.
             await asyncio.sleep(0)
-            if (
-                best_meeting is not None
-                and self._preserves_route_prefixes
-                and self._can_use_global_bound(frontiers)
-            ):
-                pending_bound = (
-                    frontiers.start_frontier.minimum_queue_score
-                    if single_direction
-                    else self.remaining_cost_bound(frontiers)
+            if best_meeting is not None and self._preserves_route_prefixes:
+                pending_bound = self._remaining_cost_bound(
+                    active, fixed_target_frontiers
                 )
                 if pending_bound >= best_meeting.cost:
                     return
 
             # The algorithm alone translates complete-solution caps into path limits.
-            solution_limit = min(
-                self.max_cost, best_meeting.cost if best_meeting else math.inf
-            )
             admission_limit = min(solution_limit, self.max_lane_cost)
             continuation_limit = admission_limit - MIN_EDGE_COST
-            fixed_target_limit = solution_limit if single_direction else None
             expansion = await frontier.expand_batch(
                 min(self.batch_size or remaining, remaining),
                 admission_cost_limit=admission_limit,
                 continuation_cost_limit=continuation_limit,
-                fixed_target_score_limit=fixed_target_limit,
+                fixed_target_score_limit=(
+                    solution_limit if frontier in fixed_target_frontiers else None
+                ),
             )
             remaining -= expansion.expanded_count
             previous = frontier
@@ -580,17 +550,19 @@ class GeneralisedShortestPathSearch:
                 assert best_meeting is not None
                 yield best_meeting
             continuation_limit = min(solution_limit, self.max_lane_cost) - MIN_EDGE_COST
-            fixed_target_limit = solution_limit if single_direction else None
             await frontier.enqueue(
                 expansion.admitted_nodes,
                 continuation_cost_limit=continuation_limit,
-                fixed_target_score_limit=fixed_target_limit,
-                terminal_words=terminal_words,
+                fixed_target_score_limit=(
+                    solution_limit if frontier in fixed_target_frontiers else None
+                ),
             )
             frontier.trim_queue(
                 self.queue_limit,
                 continuation_cost_limit=continuation_limit,
-                fixed_target_score_limit=fixed_target_limit,
+                fixed_target_score_limit=(
+                    solution_limit if frontier in fixed_target_frontiers else None
+                ),
             )
 
     async def _search_meeting(

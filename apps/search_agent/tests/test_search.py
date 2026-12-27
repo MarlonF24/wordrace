@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import igraph as ig
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 from pydantic import ValidationError
 
 from search_agent.search.contracts import (
@@ -284,11 +285,10 @@ def test_combined_lane_and_exhaustion_limits() -> None:
         search = GeneralisedShortestPathSearch(
             UniformCostScorer(),
             start_lookup=MemoryLookup(graph),
-            target_lookup=MemoryLookup(reverse_links(graph)),
+            target_lookup=MemoryLookup(reverse_links(graph), EdgeDirection.INCOMING),
             frontier_selection=FrontierSelection.LEAST_WORK,
             max_cost=math.inf,
             max_lane_cost=3,
-            stop_when_either_lane_exhausted=True,
         )
         result = await search.search("s", "t")
         assert result is not None and result.cost == 4
@@ -459,6 +459,7 @@ def test_target_binding_and_public_validation() -> None:
         assert len(heuristic.calls) == 1 and heuristic.calls[0][0] == "über"
         assert heuristic.calls[0][1].edge_direction is EdgeDirection.INCOMING
         heuristic.calls.clear()
+
         # A-star always uses its heuristic; uniform cost has its own scorer.
         assert isinstance(
             make_policy_scorer(heuristic, SearchPolicy(ordering="uniform_cost")),
@@ -563,3 +564,139 @@ def test_invalid_provider_values_fail_clearly() -> None:
             ).search("s", "t")
 
     asyncio.run(check())
+
+
+class ExactHeuristic:
+    def __init__(self, distances: dict[EdgeDirection, NDArray[np.float64]]) -> None:
+        self.distances = distances
+
+    async def bind_target(
+        self, target: str, constraints: LinkLookupConstraints
+    ) -> BoundHeuristic:
+        distances = self.distances[constraints.edge_direction]
+
+        async def estimate(words: Collection[str]) -> dict[str, float]:
+            return {word: float(distances[int(word), int(target)]) for word in words}
+
+        return CallableHeuristic(estimate, is_admissible=True, is_consistent=True)
+
+
+@pytest.mark.parametrize("start_direction", list(EdgeDirection))
+@pytest.mark.parametrize("target_direction", list(EdgeDirection))
+def test_direction_aware_bounds_match_meeting_oracle(
+    start_direction: EdgeDirection, target_direction: EdgeDirection
+) -> None:
+
+    async def check() -> None:
+
+        rng = np.random.default_rng(4139)
+        edges = [
+            (s, t) for s in range(7) for t in range(7) if s != t and rng.random() < 0.2
+        ]
+        weights = [float(rng.integers(1, 6)) for _ in edges]
+        outgoing = {
+            str(s): tuple(
+                SearchLink(str(t), cost)
+                for (a, t), cost in zip(edges, weights)
+                if a == s
+            )
+            for s in range(7)
+        }
+        incoming = reverse_links(outgoing)
+        union = {
+            word: outgoing.get(word, ()) + incoming.get(word, ()) for word in outgoing
+        }
+        graphs = {
+            EdgeDirection.OUTGOING: outgoing,
+            EdgeDirection.INCOMING: incoming,
+            EdgeDirection.BIDIRECTIONAL: union,
+        }
+
+        distances: dict[EdgeDirection, NDArray[np.float64]] = {}
+        for direction, graph in graphs.items():
+            directed_edges = [
+                (int(source), int(link.target))
+                for source, links in graph.items()
+                for link in links
+            ]
+            costs = [link.cost for links in graph.values() for link in links]
+            distances[direction] = np.asarray(
+                ig.Graph(n=7, edges=directed_edges, directed=True).distances(
+                    weights=costs
+                ),
+                dtype=np.float64,
+            )
+
+        for batch_size in (1, None):
+            for selection in (
+                FrontierSelection.LOWEST_SCORE,
+                FrontierSelection.ALTERNATE,
+                FrontierSelection.LEAST_WORK,
+            ):
+                search = GeneralisedShortestPathSearch(
+                    AStarScorer(ExactHeuristic(distances)),
+                    start_lookup=MemoryLookup(graphs[start_direction], start_direction),
+                    target_lookup=MemoryLookup(
+                        graphs[target_direction], target_direction
+                    ),
+                    frontier_selection=selection,
+                    batch_size=batch_size,
+                    max_cost=math.inf,
+                )
+                for source in range(7):
+                    for target in range(7):
+                        expected = float(
+                            np.min(
+                                distances[start_direction][source]
+                                + distances[target_direction][target]
+                            )
+                        )
+                        result = await search.search(str(source), str(target))
+                        assert (result is None) == math.isinf(expected)
+                        if result is not None:
+                            assert result.cost == expected
+
+    asyncio.run(check())
+
+
+def test_declared_total_bound_prunes_forward_reverse_continuations() -> None:
+
+    async def check() -> None:
+        graph = {
+            "s": (SearchLink("t", 5), SearchLink("detour")),
+            "detour": (SearchLink("end"),),
+        }
+        for declared in (False, True):
+            outgoing = MemoryLookup(graph)
+            incoming = MemoryLookup(reverse_links(graph), EdgeDirection.INCOMING)
+            search = GeneralisedShortestPathSearch.directed(
+                StaticScorer({"s": 0, "t": 0, "detour": 100}, total_bound=declared),
+                outgoing,
+                incoming,
+            )
+            result = await search.search("s", "t")
+            assert result is not None and result.cost == 5
+            assert ("detour" in outgoing.calls) == (not declared)
+
+    asyncio.run(check())
+
+
+def test_reverse_rule_inclusion_requires_matching_forms_and_contained_masks() -> None:
+    broad = LinkLookupConstraints(edge_direction=EdgeDirection.BIDIRECTIONAL)
+    narrow = LinkLookupConstraints(
+        edge_direction=EdgeDirection.OUTGOING,
+        available_pos=frozenset(tuple(broad.available_pos)[:1]),
+        available_lexical_fields=frozenset(tuple(broad.available_lexical_fields)[:1]),
+    )
+    assert broad.permits_reverse_of(narrow)
+    assert not narrow.permits_reverse_of(broad)
+    assert not broad.permits_reverse_of(narrow.model_copy(update={"lemmatized": False}))
+    assert not narrow.model_copy(
+        update={"edge_direction": EdgeDirection.BIDIRECTIONAL}
+    ).permits_reverse_of(broad)
+    assert not broad.model_copy(
+        update={"available_pos": frozenset()}
+    ).permits_reverse_of(narrow)
+    assert not broad.model_copy(
+        update={"available_lexical_fields": frozenset()}
+    ).permits_reverse_of(narrow)

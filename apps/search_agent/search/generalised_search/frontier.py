@@ -225,7 +225,6 @@ class Frontier(FrontierView):
         *,
         continuation_cost_limit: float,
         fixed_target_score_limit: float | None,
-        terminal_words: frozenset[LookupWord] = frozenset(),
     ) -> None:
         """Score current admitted continuations and insert them without another await.
 
@@ -233,13 +232,13 @@ class Frontier(FrontierView):
         NaN raise ValueError. Existing priorities are never refreshed merely because
         the frontier context changes.
         """
+
         # Exclude superseded batch entries as well as paths with no useful continuation.
         candidates = tuple(
             node
             for node in nodes
             if self._best_by_word.get(node.word) is node
             and node.cost < continuation_cost_limit
-            and node.word not in terminal_words
         )
         if not candidates:
             return
@@ -273,6 +272,7 @@ class Frontier(FrontierView):
         batch: list[SearchNode] = []
         while self._open and len(batch) < count:
             word, score = self._open.popitem()
+
             # All subsequent priorities fail too when the minimum exceeds a proven cutoff.
             if cutoff is not None and score >= cutoff:
                 self._open.clear()
@@ -346,6 +346,7 @@ class Frontier(FrontierView):
         retained: list[tuple[LookupWord, float]] = []
         while self._open and len(retained) < limit:
             word, score = self._open.popitem()
+
             # Ordered priorities permit stopping at the first failed score bound.
             if cutoff is not None and score >= cutoff:
                 break

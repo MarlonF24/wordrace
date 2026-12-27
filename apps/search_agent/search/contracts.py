@@ -80,11 +80,30 @@ class EdgeDirection(StrEnum):
     INCOMING = "incoming"
     BIDIRECTIONAL = "bidirectional"
 
+    @property
+    def reversed(self) -> EdgeDirection:
+        return {
+            EdgeDirection.OUTGOING: EdgeDirection.INCOMING,
+            EdgeDirection.INCOMING: EdgeDirection.OUTGOING,
+            EdgeDirection.BIDIRECTIONAL: EdgeDirection.BIDIRECTIONAL,
+        }[self]
+
 
 class LinkLookupConstraints(EdgeConstraints):
     """Combine legal edge labels with the direction followed by one frontier."""
 
     edge_direction: EdgeDirection
+
+    def permits_reverse_of(self, other: LinkLookupConstraints) -> bool:
+        return (
+            self.lemmatized == other.lemmatized
+            and self.available_lexical_fields >= other.available_lexical_fields
+            and self.available_pos >= other.available_pos
+            and (
+                self.edge_direction is EdgeDirection.BIDIRECTIONAL
+                or self.edge_direction is other.edge_direction.reversed
+            )
+        )
 
     @classmethod
     def from_rules(
