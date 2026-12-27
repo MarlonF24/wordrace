@@ -112,7 +112,10 @@ comparisons here. NumPy and Torch already provide the row-wise norms and product
 | `models/` | Define neural architectures, typed settings, tree artifacts and weight loading. |
 | `training/` | Fit neural or tree models, calculate losses and save checkpoints. |
 | `evaluation/` | Assess predictions, actual search and feature contributions. |
-| `experiments/round.py` | Run controlled comparisons and freeze selection before final assessment. |
+| `experiments/suite.py` | Prepare graph inputs, fit the teacher, and run the complete model comparison. |
+| `experiments/data.py` | Generate resumable rule shards and assemble their training, validation, and test stages. |
+| `experiments/comparison.py` | Fit the seven matched recipes and assess selected candidates on fresh rules and targets. |
+| `experiments/runner.py` | Execute frozen recipes in separate processes and package selected serving artifacts. |
 | `serving/predictor.py`, `config.py` | Load one model and its assets, then accept words and rules through one predictor interface. |
 | `notebooks/` | Explore training and the contribution of feature groups interactively. |
 | `runs/`, `artifacts/` | Store results, frozen source, datasets and weights outside source control. |

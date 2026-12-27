@@ -29,6 +29,17 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.data.route
     generate,
     rule_cases,
 )
+from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.comparison import (
+    Settings as ComparisonSettings,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.comparison import (
+    prepare_partition,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.data import (
+    WorkerSettings,
+    prepare_backgrounds,
+    prepare_data,
+)
 from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.index import (
     GraphFeatureIndex,
 )
@@ -37,6 +48,10 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.features.g
     GraphFeatureSettings,
     RelationHistograms,
     prepare_relation_histograms,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+    COST_FEATURE_SLICES,
+    FeatureGroup,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.models.bundles import (
     build_model,
@@ -234,14 +249,11 @@ def test_route_data_keeps_unseen_rule_families_out_of_training(
     tmp_path: Path,
 ) -> None:
     """Complete preparation preserves target IDs and source hashes across all data stages."""
-    graph_dir = fixture_graph(tmp_path / "graph")
-    backgrounds = tmp_path / "backgrounds"
-    for form, name in ((False, "raw"), (True, "lemma")):
-        path = backgrounds / f"normal-all-{name}"
-        path.mkdir(parents=True)
-        GraphFeatureIndex.build(
-            load_network(EdgeConstraints(lemmatized=form), graph_dir), 2, 42
-        ).save(path / "index.npz")
+    inputs = tmp_path / "inputs"
+    (inputs / "resources").mkdir(parents=True)
+    graph_dir = fixture_graph(inputs / "resources/graph")
+    prepare_backgrounds(inputs, landmarks=2)
+    backgrounds = inputs / "data"
     embeddings = tmp_path / "embeddings.npy"
     np.save(
         embeddings,
@@ -298,7 +310,19 @@ def test_route_data_keeps_unseen_rule_families_out_of_training(
     }
     assert masks["training"].isdisjoint(masks["validation"] | masks["test"])
     assert masks["validation"].isdisjoint(masks["test"])
-    generate(settings)
+    workers = WorkerSettings(root=tmp_path / "preparation", workers=2)
+    workers.root.mkdir()
+    prepare_data(workers, settings, minimum_free_gib=1)
+
+    # Completed stages are reused, while redundant worker aggregates are discarded.
+    stage_files = [
+        settings.output_dir / stage / "dataset.pt"
+        for stage in ("training", "validation", "test")
+    ]
+    timestamps = [path.stat().st_mtime_ns for path in stage_files]
+    prepare_data(workers, settings, minimum_free_gib=1)
+    assert timestamps == [path.stat().st_mtime_ns for path in stage_files]
+    assert not list((workers.root / "fresh-workers").glob("pool-*/worker-*/training"))
 
     # The shared layout is sufficient to resume; no second completion marker is written.
     assert (
@@ -316,12 +340,44 @@ def test_route_data_keeps_unseen_rule_families_out_of_training(
     for stage in ("training", "validation", "test"):
         directory = settings.output_dir / stage
         metadata = torch.load(directory / "examples.pt", weights_only=True)
+        dataset = torch.load(directory / "dataset.pt", weights_only=True)
+        for case in (case for case in cases if case.stage == stage):
+            flags = dataset["features"][
+                metadata["profile_ids"] == case.identifier,
+                COST_FEATURE_SLICES[FeatureGroup.TRAVERSAL_DIRECTION],
+            ]
+            assert len(flags) > 0
+            assert flags.argmax(dim=1).unique().tolist() == [
+                list(EdgeDirection).index(case.constraints.edge_direction)
+            ]
         extra = torch.load(directory / "features-2-1.pt", weights_only=True)
         assert extra["features"].shape == (
             len(metadata["node_pairs"]),
             len(extra["schema"]),
         )
         assert metadata["dataset_sha256"] == extra["dataset_sha256"]
+
+    # Adding target-neighborhood features must preserve labels and their content identities.
+    comparison = tmp_path / "comparison"
+    (comparison / "data").mkdir(parents=True)
+    (comparison / "data/tables").symlink_to(
+        settings.output_dir / "tables", target_is_directory=True
+    )
+    prepare_partition(
+        ComparisonSettings(
+            root=comparison,
+            dataset=settings.output_dir,
+            inputs=inputs,
+            landmarks=2,
+            stage="validation",
+        )
+    )
+    assert sha256_file(comparison / "data/validation/dataset.pt") == sha256_file(
+        settings.output_dir / "validation/dataset.pt"
+    )
+    assert sha256_file(comparison / "data/validation/examples.pt") == sha256_file(
+        settings.output_dir / "validation/examples.pt"
+    )
 
     # Model endpoint encoders must stay independent of the other endpoint for every feature selection.
     pairs = np.array([[0, 3], [0, 4], [1, 3]])

@@ -2,15 +2,14 @@
 
 Each recipe shares labels and target partitions. Independent CPU processes assess
 whole rule cases. Parallel timings measure throughput; serial checks are retained
-for deployment decisions. Existing completed datasets are migrated explicitly,
-without adding old-format handling to serving or model implementations.
+for deployment decisions. Feature preparation adds target-neighborhood columns
+without changing the common labels, partitions, or base feature meanings.
 """
 
 from __future__ import annotations
 
 import json
 import multiprocessing
-import os
 import shutil
 import sys
 from concurrent.futures import ProcessPoolExecutor
@@ -21,7 +20,7 @@ import numpy as np
 import polars as pl
 import torch
 from pydantic import PositiveInt
-from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
+from pydantic_settings import CliApp, SettingsConfigDict
 from search_agent.search.contracts import (
     CollideSearchPolicy,
     SearchPolicies,
@@ -34,13 +33,7 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.artifacts 
 from search_agent.search.generalised_search.scoring.heuristic.learned.data.route_examples import (
     RouteDataSettings,
     RuleCase,
-    assemble,
-    generate,
-    prepare_tables,
     rule_cases,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.data.storage import (
-    MapCostDataset,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.search import (
     Candidate,
@@ -49,8 +42,12 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation
     route_report,
     write_route_report,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.round import (
-    RoundSettings,
+from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.data import (
+    WorkerSettings,
+    available_workers,
+    generate_fresh,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.runner import (
     execute,
     export_candidate,
 )
@@ -79,67 +76,54 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.training.t
 
 # The matched control is always retained in assessments, including fresh final queries.
 CONTROL_MODEL_NAME = "boost-control"
+"""Candidate name identifying the control recipe in the targeted experiment suite."""
 
 
-class Settings(BaseSettings):
-    """Locate a fresh round, immutable completed inputs and the graph resource snapshot.
-
-    Attributes:
-        root: Output directory for migration, fits, reports and a selected serving bundle.
-        previous: Completed broad round supplying exact labels and shared graph arrays.
-        inputs: Original resource directory with corrected graph and embedding exports.
-        workers: Maximum number of independent single-thread CPU workers.
-        reserve_memory_mib: RAM kept available for VS Code, the operating system
-            and temporary allocations while loading graphs.
-        worker_memory_mib: Estimated additional RAM required by each CPU worker.
-            The available memory limits concurrency below ``workers`` when needed.
-        landmarks: Number of background reference words in the source tables.
-        mode: Complete run or one isolated preparation stage.
-        stage: Dataset partition handled by a preparation worker.
-    """
+class Settings(WorkerSettings):
+    """Compare model recipes using one prepared dataset and its graph resources."""
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
-    root: Path
-    previous: Path
+    dataset: Path
+    """Prepared dataset directory containing stages, inputs.json, and shared tables."""
     inputs: Path
-    workers: PositiveInt = 16
-    reserve_memory_mib: PositiveInt = 6144
-    worker_memory_mib: PositiveInt = 1792
+    """Resource directory containing the identified graph and aligned word vectors."""
     landmarks: PositiveInt = 32
+    """Number of background reference words in the source tables."""
     mode: Literal["run", "prepare"] = "run"
+    """Complete run or one isolated preparation stage."""
     stage: Literal["training", "validation", "test"] = "training"
+    """Dataset partition handled by a preparation worker."""
 
 
 def prepare_partition(settings: Settings) -> None:
     """Add bounded target evidence while retaining current-format labels and base inputs."""
-    root, previous, stage = settings.root, settings.previous, settings.stage
+    root, dataset, stage = settings.root, settings.dataset, settings.stage
     destination = root / "data" / stage
     destination.mkdir(parents=True, exist_ok=True)
     if (destination / "complete.json").exists():
         return
-    source = previous / "data" / stage
-    # Reuse current-format examples without changing their label or feature meanings.
-    MapCostDataset.load(source / "dataset.pt").save(destination / "dataset.pt")
-    digest = sha256_file(destination / "dataset.pt")
+    source = dataset / stage
+    # Candidate feature comparisons share the exact same label and partition files.
+    shutil.copyfile(source / "dataset.pt", destination / "dataset.pt")
+    shutil.copyfile(source / "examples.pt", destination / "examples.pt")
     metadata = torch.load(source / "examples.pt", weights_only=True)
-    metadata["dataset_sha256"] = digest
-    torch.save(metadata, destination / "examples.pt")
 
-    # Retain exactly the champion's background/histogram inputs as the controlled baseline.
+    # Use the same background and relation inputs for every matched control.
     baseline = GraphFeatureSettings(
         landmarks=settings.landmarks, filtered_local=False, relation_histograms=True
     )
     sidecar = torch.load(
         source / baseline.dataset_filename, mmap=True, weights_only=True
     )
-    sidecar["dataset_sha256"] = digest
-    torch.save(sidecar, destination / baseline.dataset_filename)
+    shutil.copyfile(
+        source / baseline.dataset_filename, destination / baseline.dataset_filename
+    )
     enriched = baseline.model_copy(update={"target_neighbourhood": True})
     provider = GraphFeatureLookup.load(root / "data/tables", enriched)
     pairs = metadata["node_pairs"].numpy()
     cases = [
         RuleCase.model_validate(case)
-        for case in json.loads((previous / "data/inputs.json").read_text())["cases"]
+        for case in json.loads((dataset / "inputs.json").read_text())["cases"]
     ]
     result = np.lib.format.open_memmap(
         destination / "target-features.npy",
@@ -179,143 +163,6 @@ def prepare_partition(settings: Settings) -> None:
         json.dumps(
             {"rows": len(pairs), "source_sha256": sha256_file(source / "dataset.pt")}
         )
-    )
-
-
-def available_workers(settings: Settings) -> int:
-    """Use spare CPU and RAM while reserving memory for VS Code and graph-loading peaks."""
-    memory = dict(
-        line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines()
-    )
-    available_mib = int(memory["MemAvailable"].split()[0]) // 1024
-    memory_slots = max(
-        1, (available_mib - settings.reserve_memory_mib) // settings.worker_memory_mib
-    )
-    count = min(
-        settings.workers, max(1, len(os.sched_getaffinity(0)) - 2), memory_slots
-    )
-    print(
-        json.dumps(
-            {
-                "evaluation_workers": count,
-                "available_memory_mib": available_mib,
-                "reserved_memory_mib": settings.reserve_memory_mib,
-            }
-        ),
-        flush=True,
-    )
-    return count
-
-
-def generate_rule_shard(arguments: tuple[RouteDataSettings, Path]) -> str:
-    """Generate one disjoint rule catalogue in an isolated output directory."""
-    settings, rules_path = arguments
-    torch.set_num_threads(1)
-    generate(settings.model_copy(update={"rules_path": rules_path}))
-    return str(settings.output_dir)
-
-
-def link_completed_shard(source: Path, destination: Path) -> None:
-    """Reuse a generated shard on the same filesystem, marking it complete last.
-
-    ``source`` must contain a finished shard. An unfinished destination is replaced.
-    Hard links share the immutable arrays without copying their contents.
-    """
-    if (destination / "complete.json").exists():
-        return
-
-    # An interruption may leave arrays without their matching labels or other columns.
-    if destination.exists():
-        shutil.rmtree(destination)
-    shutil.copytree(
-        source,
-        destination,
-        copy_function=os.link,
-        ignore=shutil.ignore_patterns("complete.json"),
-    )
-    os.link(source / "complete.json", destination / "complete.json")
-
-
-def generate_fresh(
-    settings: Settings, source: RouteDataSettings, rules: list[RuleCase]
-) -> None:
-    """Generate independent rule shards concurrently, then assemble their unchanged labels."""
-    if (source.output_dir / "ready.json").exists():
-        return
-    # Prepare the immutable tables once. Every generator reads the same files.
-    source.output_dir.mkdir(parents=True, exist_ok=True)
-    vertices = (
-        pl.scan_parquet(source.graph_dir / "nodes.parquet")
-        .select(pl.len())
-        .collect()
-        .item()
-    )
-    prepare_tables(source, vertices)
-    workers = min(available_workers(settings), len(rules))
-    jobs = []
-    for index in range(workers):
-        directory = (
-            settings.root / "fresh-workers" / f"pool-{workers}" / f"worker-{index}"
-        )
-        directory.mkdir(parents=True, exist_ok=True)
-        if not (directory / "tables").exists():
-            (directory / "tables").symlink_to(
-                source.output_dir / "tables", target_is_directory=True
-            )
-        catalogue = directory / "rules.json"
-        selected = rules[index::workers]
-
-        # Reuse completed labels when a restart changes how rules are distributed.
-        for rule in selected:
-            destination = directory / "shards" / str(rule.identifier)
-            completed = next(
-                (settings.root / "fresh-workers").glob(
-                    f"pool-*/worker-*/shards/{rule.identifier}/complete.json"
-                ),
-                None,
-            )
-            if completed is not None:
-                link_completed_shard(completed.parent, destination)
-        freeze_json(
-            catalogue,
-            json.dumps([rule.model_dump(mode="json") for rule in selected], indent=2),
-        )
-        jobs.append(
-            (
-                source.model_copy(
-                    update={"output_dir": directory, "shared_tables": None}
-                ),
-                catalogue,
-            )
-        )
-    with ProcessPoolExecutor(
-        workers, mp_context=multiprocessing.get_context("spawn")
-    ) as pool:
-        outputs = list(pool.map(generate_rule_shard, jobs))
-
-    # Each worker samples the same frozen target pool and owns distinct rule-case IDs.
-    fresh = source.output_dir
-    fresh.mkdir(exist_ok=True)
-    goals = np.load(Path(outputs[0]) / "goals.npy")
-    for output in map(Path, outputs):
-        np.testing.assert_array_equal(np.load(output / "goals.npy"), goals)
-        for shard in (output / "shards").iterdir():
-            destination = fresh / "shards" / shard.name
-            link_completed_shard(shard, destination)
-    np.save(fresh / "goals.npy", goals)
-    if not (fresh / "tables").exists():
-        (fresh / "tables").symlink_to(
-            settings.root / "data/tables", target_is_directory=True
-        )
-    manifest = json.loads((Path(outputs[0]) / "inputs.json").read_text())
-    manifest.update(
-        settings=source.model_dump(mode="json"),
-        cases=[rule.model_dump(mode="json") for rule in rules],
-    )
-    (fresh / "inputs.json").write_text(json.dumps(manifest, indent=2))
-    assemble(source, rules, "test")
-    (fresh / "ready.json").write_text(
-        json.dumps({"cases": len(rules), "goals": len(goals)})
     )
 
 
@@ -384,12 +231,12 @@ def assess(
 
 
 def plan(settings: Settings) -> list[FitRecipe]:
-    """Declare matched feature and objective comparisons around the previous winner."""
+    """Declare matched comparisons of target features and ranking objectives."""
     baseline = GraphFeatureSettings(
         landmarks=settings.landmarks, filtered_local=False, relation_histograms=True
     )
     enriched = baseline.model_copy(update={"target_neighbourhood": True})
-    recipes = []
+    recipes: list[FitRecipe] = []
     for name, spec, language, leaves in (
         (CONTROL_MODEL_NAME, baseline, True, 31),
         ("boost-target", enriched, True, 31),
@@ -472,11 +319,11 @@ def launch(settings: Settings) -> None:
     data.mkdir(exist_ok=True)
     if not (data / "tables").exists():
         (data / "tables").symlink_to(
-            settings.previous / "data/tables", target_is_directory=True
+            settings.dataset / "tables", target_is_directory=True
         )
-    shutil.copyfile(settings.previous / "data/inputs.json", data / "inputs.json")
+    shutil.copyfile(settings.dataset / "inputs.json", data / "inputs.json")
 
-    # Isolated sequential migration limits peak memory before training starts.
+    # Prepare feature sidecars in separate processes to release memory between stages.
     import subprocess
 
     for stage in ("training", "validation", "test"):
@@ -545,7 +392,7 @@ def launch(settings: Settings) -> None:
         mixed_training_families=0,
         heldout_families=16,
         include_relation_histograms=True,
-        exclude_goals=settings.previous / "data/goals.npy",
+        exclude_goals=settings.dataset / "goals.npy",
         seed=9817,
     )
     prior = [
@@ -571,17 +418,12 @@ def launch(settings: Settings) -> None:
     )
 
     # Reuse the same preparation entry point for current-layout fresh labels and sidecars.
-    view = root / "fresh-view"
-    (view / "data").mkdir(parents=True, exist_ok=True)
-    (view / "data/inputs.json").write_text((fresh / "inputs.json").read_text())
-    (view / "data/test").symlink_to(fresh / "test", target_is_directory=True)
-    (view / "data/tables").symlink_to(data / "tables", target_is_directory=True)
     destination = root / "fresh-prepared"
     (destination / "data").mkdir(parents=True, exist_ok=True)
     (destination / "data/tables").symlink_to(data / "tables", target_is_directory=True)
     prepare_partition(
         settings.model_copy(
-            update={"root": destination, "previous": view, "stage": "test"}
+            update={"root": destination, "dataset": fresh, "stage": "test"}
         )
     )
     (destination / "data/inputs.json").write_text((fresh / "inputs.json").read_text())
@@ -602,17 +444,11 @@ def launch(settings: Settings) -> None:
     # Serial cases provide a CPU-latency check after concurrent throughput assessment.
     serial = settings.model_copy(update={"workers": 1})
     assess(selected, serial, 1, "serial-routes", limit=12)
-    round_settings = RoundSettings(
-        root=root,
-        inputs=settings.inputs,
-        previous=settings.previous,
-        teacher=settings.previous / "confirmation/shared32-seed42/candidate_model.pt",
-        baseline=settings.previous / "deployed.pt",
-    )
     for candidate in selected:
         export_candidate(
             candidate,
-            round_settings,
+            settings.inputs,
+            root / "data/tables",
             policies,
             root / "serving-candidates" / candidate.directory.name,
         )
