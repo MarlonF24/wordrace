@@ -29,25 +29,20 @@ from torchqmet import IQE
 
 
 class IQECostModel(NeuralCostModel[IQESettings]):
-    """Represent each word under the selected rules and compare it with IQE.
-
-    Attributes:
-        settings: Encoder dimensions, graph layout and IQE component settings.
-        source_columns: Complete-input column indices describing the source independently.
-        target_columns: Corresponding indices describing the target independently.
-        rule_columns: Word-form, field and POS flags shared by both endpoints.
-        input_width: Number of independent values per endpoint, including rules.
-        encoder: One deterministic network used for both words and every pair.
-        quasimetric: Official IQE component producing nonnegative asymmetric costs.
-        reachability_head: Classifier of ordered encoded pairs under the selected rules.
-    """
+    """Represent each word under the selected rules and compare it with IQE."""
 
     source_columns: Tensor
+    """Complete-input column indices describing the source independently."""
     target_columns: Tensor
+    """Corresponding indices describing the target independently."""
     rule_columns: Tensor
+    """Word-form, field and POS flags shared by both endpoints."""
 
     def __init__(self, settings: IQESettings) -> None:
-        """Construct the common encoder and checked graph-column assignment."""
+        """Construct the common encoder and checked graph-column assignment.
+
+        Args:
+            settings: Encoder dimensions, graph layout and IQE component settings."""
         super().__init__(settings)
 
         # Read endpoint columns from the feature owners rather than repeating their order.
@@ -72,6 +67,7 @@ class IQECostModel(NeuralCostModel[IQESettings]):
         self.register_buffer("target_columns", torch.tensor(target), persistent=False)
         self.register_buffer("rule_columns", torch.tensor(rules), persistent=False)
         self.input_width = len(source) + len(rules)
+        """Number of independent values per endpoint, including rules."""
 
         # Equal word/rule inputs must receive equal representations in every pair.
         self.encoder = nn.Sequential(
@@ -79,11 +75,13 @@ class IQECostModel(NeuralCostModel[IQESettings]):
             nn.GELU(),
             nn.Linear(settings.width, settings.latent_width),
         )
+        """One deterministic network used for both words and every pair."""
         self.quasimetric = IQE(
             input_size=settings.latent_width,
             dim_per_component=settings.dimensions_per_component,
             reduction=settings.reduction,
         )
+        """Official IQE component producing nonnegative asymmetric costs."""
 
         # Reachability can depend on endpoint order and need not obey distance geometry.
         self.reachability_head = nn.Sequential(
@@ -91,6 +89,7 @@ class IQECostModel(NeuralCostModel[IQESettings]):
             nn.GELU(),
             nn.Linear(settings.width, 1),
         )
+        """Classifier of ordered encoded pairs under the selected rules."""
 
     def forward(self, features: Tensor) -> CostPredictionBatch:
         """Predict full input rows, preserving the per-rule quasimetric structure.

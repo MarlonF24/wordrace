@@ -38,16 +38,6 @@ from search_agent.db.db import SYNC_ENGINE
 class EmbeddingSeedSettings(BaseSettings):
     """Select the source model, compute device and bounded working batches.
 
-    Attributes:
-        model_id: Hugging Face Sentence Transformers repository with 384-dimensional
-            outputs. Its saved pipeline specifies pooling and any text prompts.
-        revision: Branch, tag or commit to resolve to an exact commit before loading.
-        device: PyTorch device, such as cuda, cuda:1 or cpu.
-        batch_size: Maximum words encoded together on the selected device.
-        chunk_size: Maximum words and output vectors held for one PostgreSQL COPY.
-        max_sequence_length: Maximum tokenizer tokens per word, including special tokens.
-        report: Local JSON file receiving the same provenance stored on the DB table.
-
     Database credentials come from the normal ENV settings and are excluded from
     provenance. Input text is the dictionary word itself, without its definition.
     """
@@ -56,40 +46,45 @@ class EmbeddingSeedSettings(BaseSettings):
         cli_kebab_case=True, env_prefix="EMBEDDING_SEED_", extra="forbid"
     )
     model_id: str = "sentence-transformers/all-MiniLM-L6-v2"
+    """Hugging Face Sentence Transformers repository with 384-dimensional
+    outputs. Its saved pipeline specifies pooling and any text prompts."""
     revision: str = "main"
+    """Branch, tag or commit to resolve to an exact commit before loading."""
     device: str = "cuda"
+    """PyTorch device, such as cuda, cuda:1 or cpu."""
     batch_size: PositiveInt = 512
+    """Maximum words encoded together on the selected device."""
     chunk_size: PositiveInt = 10000
+    """Maximum words and output vectors held for one PostgreSQL COPY."""
     max_sequence_length: PositiveInt = 256
+    """Maximum tokenizer tokens per word, including special tokens."""
     report: Path = Path("embedding-generation.json")
+    """Local JSON file receiving the same provenance stored on the DB table."""
 
 
 class EmbeddingGeneration(BaseModel):
-    """Record how one complete embedding table was generated.
-
-    Attributes:
-        settings: Model, tokenizer limit, device and batch configuration.
-        resolved_revision: Exact Hub commit used for the weights and tokenizer.
-        started_at: UTC time when generation began.
-        finished_at: UTC completion time, assigned before committing the table.
-        rows: Number of dictionary words written by this generation.
-        input_text: Database column used as input, without definitions or context.
-        normalized: Whether output vectors have unit length.
-        precision: Floating-point format of model parameters and stored vectors.
-        model_modules: Library description of the transformer and pooling modules.
-        packages: Installed versions of the libraries used to generate vectors.
-    """
+    """Record how one complete embedding table was generated."""
 
     settings: EmbeddingSeedSettings
+    """Model, tokenizer limit, device and batch configuration."""
     resolved_revision: str
+    """Exact Hub commit used for the weights and tokenizer."""
     started_at: datetime
+    """UTC time when generation began."""
     finished_at: datetime | None = None
+    """UTC completion time, assigned before committing the table."""
     rows: NonNegativeInt = 0
+    """Number of dictionary words written by this generation."""
     input_text: str = "dictionary.words.word"
+    """Database column used as input, without definitions or context."""
     normalized: Literal[True] = True
+    """Whether output vectors have unit length."""
     precision: Literal["float32"] = "float32"
+    """Floating-point format of model parameters and stored vectors."""
     model_modules: str
+    """Library description of the transformer and pooling modules."""
     packages: dict[str, str]
+    """Installed versions of the libraries used to generate vectors."""
 
 
 def seed_embeddings(settings: EmbeddingSeedSettings) -> None:

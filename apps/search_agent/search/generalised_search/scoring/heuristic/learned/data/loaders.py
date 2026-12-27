@@ -163,22 +163,22 @@ def split_indices(
 
 
 class RankingExamples(Dataset[tuple[Tensor, ...]]):
-    """Gather a training row and its legal-move comparison without duplicating storage.
-
-    Attributes:
-        dataset: Shared feature/label tensors from CostDataModule.
-        indices: Original row IDs belonging to the training partition.
-        partners: Original comparison row ID for every dataset row. Partners outside
-            training must have been replaced with the row's own ID by the data module.
-    """
+    """Gather a training row and its legal-move comparison without duplicating storage."""
 
     def __init__(
         self, dataset: TensorDataset, indices: Tensor, partners: Tensor
     ) -> None:
         """Retain shared storage and the already validated training comparison IDs."""
         self.dataset, self.indices, self.partners = dataset, indices, partners
+        """dataset: Shared feature/label tensors from CostDataModule.
+
+        indices: Original row IDs belonging to the training partition.
+
+        partners: Original comparison row ID for every dataset row. Partners outside
+        training must have been replaced with the row's own ID by the data module."""
 
     def __len__(self) -> int:
+        """Return the number of paired examples available to the ranking objective."""
         return len(self.indices)
 
     def __getitem__(self, index: int) -> tuple[Tensor, ...]:
@@ -193,21 +193,6 @@ class CostDataModule(LightningDataModule):
     Graph columns are appended only after partitions are computed from the base
     features. `setup` checks the labels and optional graph-feature file before
     creating loaders. No database connection is needed.
-
-    Attributes:
-        settings: Dataset, partition, and loader options from `DataSettings`.
-        seed: The value of `settings.split_seed`, shared by partitioning and loaders.
-        shuffle_generator: PyTorch random generator used to reorder training rows.
-            Its state is saved in full checkpoints so a resume continues that order.
-        dataset: TensorDataset containing base/graph features and labels after setup.
-            None before setup.
-        structural_schema: Names of appended graph columns, in their stored order.
-        partitions: Training, validation, and test subsets, or None before setup.
-        indices: Their original dataset row indices, in the same order, or None
-            before setup. These are also saved for later diagnostic comparisons.
-        ranking: Whether training loaders must include legal-move comparison rows.
-        ranking_partners: Validated comparison IDs restricted to the training
-            partition, or None when ranking is disabled.
     """
 
     def __init__(self, settings: DataSettings, ranking: bool = False) -> None:
@@ -221,11 +206,22 @@ class CostDataModule(LightningDataModule):
         """
         super().__init__()
         self.settings, self.seed = settings, settings.split_seed
+        """settings: Dataset, partition, and loader options from `DataSettings`.
+
+        seed: The value of `settings.split_seed`, shared by partitioning and loaders."""
         self.ranking = ranking
+        """Whether training loaders must include legal-move comparison rows."""
         self.ranking_partners: Tensor | None = None
+        """Validated comparison IDs restricted to the training
+        partition, or None when ranking is disabled."""
         self.shuffle_generator = torch.Generator().manual_seed(self.seed)
+        """PyTorch random generator used to reorder training rows.
+        Its state is saved in full checkpoints so a resume continues that order."""
         self.dataset: TensorDataset | None = None
+        """TensorDataset containing base/graph features and labels after setup.
+        None before setup."""
         self.structural_schema: tuple[str, ...] = ()
+        """Names of appended graph columns, in their stored order."""
         self.partitions: (
             tuple[
                 Subset[tuple[Tensor, ...]],
@@ -234,7 +230,10 @@ class CostDataModule(LightningDataModule):
             ]
             | None
         ) = None
+        """Training, validation, and test subsets, or None before setup."""
         self.indices: tuple[Tensor, Tensor, Tensor] | None = None
+        """Their original dataset row indices, in the same order, or None
+        before setup. These are also saved for later diagnostic comparisons."""
 
     def setup(self, stage: str | None = None) -> None:
         """Load and validate tensors once, then construct the three subsets.

@@ -86,33 +86,30 @@ def grouped_error_interval(
 
 
 class EvaluationSettings(BaseSettings):
-    """Locate two runs whose predictions should be compared on the same rows.
-
-    Attributes:
-        baseline_dir: Completed language-only run with candidate_model.pt,
-            identity.json, and split_indices.pt. It must not use a graph sidecar.
-        candidate_dir: Completed run to compare with that baseline. It may include
-            graph features, but must have identical saved validation indices.
-        dataset: Local location of the original base tensor dataset. Its contents
-            must match both saved hashes. Its path can differ from training paths.
-        structural_path: Candidate's exact graph-feature file, or None for a
-            language-only candidate. Its content hash must match the candidate run.
-        output_dir: Directory receiving validation predictions, grouped error CSVs,
-            comparison.json, and the cost-prediction plot. Existing files of
-            those names are overwritten.
-        batch_size: Maximum number of validation examples predicted together.
-        device: CPU or CUDA device used for prediction. This does not change which
-            validation examples are evaluated.
-    """
+    """Locate two runs whose predictions should be compared on the same rows."""
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
     baseline_dir: Path
+    """Completed language-only run with candidate_model.pt,
+    identity.json, and split_indices.pt. It must not use a graph sidecar."""
     candidate_dir: Path
+    """Completed run to compare with that baseline. It may include
+    graph features, but must have identical saved validation indices."""
     dataset: Path
+    """Local location of the original base tensor dataset. Its contents
+    must match both saved hashes. Its path can differ from training paths."""
     structural_path: Path | None = None
+    """Candidate's exact graph-feature file, or None for a
+    language-only candidate. Its content hash must match the candidate run."""
     output_dir: Path
+    """Directory receiving validation predictions, grouped error CSVs,
+    comparison.json, and the cost-prediction plot. Existing files of
+    those names are overwritten."""
     batch_size: PositiveInt = 512
+    """Maximum number of validation examples predicted together."""
     device: Literal["cpu", "cuda"] = "cpu"
+    """CPU or CUDA device used for prediction. This does not change which
+    validation examples are evaluated."""
 
 
 @torch.inference_mode()

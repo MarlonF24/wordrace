@@ -24,9 +24,12 @@ LOCAL_FEATURE_NAMES = (
     "no_predecessors",
     "missing_identity",
 )
+"""Ordered names of the per-vertex measurements in a background graph index."""
 LOCAL_PAIR_WIDTH = 2 * len(LOCAL_FEATURE_NAMES) + 1
+"""Number of pair-feature columns derived from the two vertices' local measurements."""
 # Each landmark contributes two endpoints × two directions × distance/finite flag.
 LANDMARK_PAIR_WIDTH = 8
+"""Number of pair-feature columns contributed by one reference word."""
 
 
 def landmarks_from_width(width: int) -> int:
@@ -75,18 +78,6 @@ class GraphFeatureIndex:
     A strongly connected component is a set of words where every word can reach
     every other word by following outgoing links.
 
-    Attributes:
-        local: Float32 matrix with one row per word. Its five columns contain
-            log(1 + incoming link count), log(1 + outgoing link count),
-            log(1 + number of words in its strongly connected component),
-            whether it has no outgoing links, and whether it has no incoming links.
-        components: Strong-component identifier for each vertex. Only equality
-            between these identifiers has meaning.
-        forward: Matrix (vertices, landmarks) of directed distances from each
-            landmark to each vertex. Infinity means no such route exists.
-        reverse: Matching distances from each vertex to each landmark.
-        landmarks: Vertex IDs of the reference words, in matrix-column order.
-
     Each pair receives six local values for its source word and six for its
     target word. Another value indicates whether the two words belong to the same
     strongly connected component. Each landmark adds four values for each word.
@@ -97,10 +88,20 @@ class GraphFeatureIndex:
     """
 
     local: np.ndarray
+    """Float32 matrix with one row per word. Its five columns contain
+    log(1 + incoming link count), log(1 + outgoing link count),
+    log(1 + number of words in its strongly connected component),
+    whether it has no outgoing links, and whether it has no incoming links."""
     components: np.ndarray
+    """Strong-component identifier for each vertex. Only equality
+    between these identifiers has meaning."""
     forward: np.ndarray
+    """Matrix (vertices, landmarks) of directed distances from each
+    landmark to each vertex. Infinity means no such route exists."""
     reverse: np.ndarray
+    """Matching distances from each vertex to each landmark."""
     landmarks: np.ndarray
+    """Vertex IDs of the reference words, in matrix-column order."""
 
     @classmethod
     def build(

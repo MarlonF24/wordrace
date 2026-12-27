@@ -10,6 +10,7 @@ from typing import Protocol, runtime_checkable
 from search_agent.search.contracts import LinkLookupConstraints, LookupWord
 
 type WordScores = dict[LookupWord, float]
+"""Heuristic estimates indexed by normalized dictionary keys."""
 
 
 class BoundHeuristic(Protocol):
@@ -62,6 +63,7 @@ class CallableHeuristic(BoundHeuristic):
         flags describe this callable under its bound target and lookup rules; they
         are supplied by its implementation rather than inferred from its outputs."""
         self.score_words = score_words
+        """Asynchronous word scorer already prepared for its target and rules."""
         self._is_admissible, self._is_consistent = is_admissible, is_consistent
 
     async def __call__(self, words: Collection[LookupWord]) -> WordScores:

@@ -459,7 +459,6 @@ def test_target_binding_and_public_validation() -> None:
         assert len(heuristic.calls) == 1 and heuristic.calls[0][0] == "über"
         assert heuristic.calls[0][1].edge_direction is EdgeDirection.INCOMING
         heuristic.calls.clear()
-
         # A-star always uses its heuristic; uniform cost has its own scorer.
         assert isinstance(
             make_policy_scorer(heuristic, SearchPolicy(ordering="uniform_cost")),
@@ -567,15 +566,20 @@ def test_invalid_provider_values_fail_clearly() -> None:
 
 
 class ExactHeuristic:
+    """Use oracle distances in each reader's direction to test bound handling."""
+
     def __init__(self, distances: dict[EdgeDirection, NDArray[np.float64]]) -> None:
+        """Retain independently computed shortest-path costs for each direction."""
         self.distances = distances
 
     async def bind_target(
         self, target: str, constraints: LinkLookupConstraints
     ) -> BoundHeuristic:
+        """Return exact remaining costs, including infinity for unreachable roots."""
         distances = self.distances[constraints.edge_direction]
 
         async def estimate(words: Collection[str]) -> dict[str, float]:
+            """Read exact costs to this binding's fixed opposite root."""
             return {word: float(distances[int(word), int(target)]) for word in words}
 
         return CallableHeuristic(estimate, is_admissible=True, is_consistent=True)
@@ -586,9 +590,16 @@ class ExactHeuristic:
 def test_direction_aware_bounds_match_meeting_oracle(
     start_direction: EdgeDirection, target_direction: EdgeDirection
 ) -> None:
+    """Exact root heuristics preserve meetings for all nine direction combinations.
+
+    Some opposite roots are unreachable although a cheap meeting exists. Those
+    infinite heuristic scores must remain usable for ordering when the reader
+    relationship does not justify pruning them.
+    """
 
     async def check() -> None:
-
+        """Compare both batched and individual expansion against complete distances."""
+        # Use weighted asymmetric edges so reversing or joining readers changes reachability.
         rng = np.random.default_rng(4139)
         edges = [
             (s, t) for s in range(7) for t in range(7) if s != t and rng.random() < 0.2
@@ -611,7 +622,7 @@ def test_direction_aware_bounds_match_meeting_oracle(
             EdgeDirection.INCOMING: incoming,
             EdgeDirection.BIDIRECTIONAL: union,
         }
-
+        # Compute costs independently of the search queues and pruning decisions.
         distances: dict[EdgeDirection, NDArray[np.float64]] = {}
         for direction, graph in graphs.items():
             directed_edges = [
@@ -627,6 +638,7 @@ def test_direction_aware_bounds_match_meeting_oracle(
                 dtype=np.float64,
             )
 
+        # All policies must retain the cheapest meeting, including asymmetric unions.
         for batch_size in (1, None):
             for selection in (
                 FrontierSelection.LOWEST_SCORE,
@@ -660,8 +672,10 @@ def test_direction_aware_bounds_match_meeting_oracle(
 
 
 def test_declared_total_bound_prunes_forward_reverse_continuations() -> None:
+    """Use an admissible fixed-root score with two active frontiers, not just START."""
 
     async def check() -> None:
+        """Reject an unreachable detour only when the scorer declares its guarantee."""
         graph = {
             "s": (SearchLink("t", 5), SearchLink("detour")),
             "detour": (SearchLink("end"),),
@@ -682,6 +696,7 @@ def test_declared_total_bound_prunes_forward_reverse_continuations() -> None:
 
 
 def test_reverse_rule_inclusion_requires_matching_forms_and_contained_masks() -> None:
+    """Direction compatibility alone cannot establish inclusion of legal steps."""
     broad = LinkLookupConstraints(edge_direction=EdgeDirection.BIDIRECTIONAL)
     narrow = LinkLookupConstraints(
         edge_direction=EdgeDirection.OUTGOING,

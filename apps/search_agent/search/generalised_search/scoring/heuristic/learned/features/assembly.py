@@ -34,10 +34,6 @@ from torch import Tensor, nn
 class PairFeatureAssembler(nn.Module):
     """Convert aligned embeddings, rule flags and graph values into model input rows.
 
-    Attributes:
-        uses_embeddings: Include language vectors and comparisons when true.
-            Otherwise fill their unused columns with zeros to preserve the saved layout.
-
     This module has no learned parameters. It calculates vector differences and
     similarities and stacks them with rule flags and graph measurements. Learned
     projections and transformer layers belong to the numerical model that consumes
@@ -53,6 +49,8 @@ class PairFeatureAssembler(nn.Module):
         """
         super().__init__()
         self.uses_embeddings = uses_embeddings
+        """Include language vectors and comparisons when true.
+        Otherwise fill their unused columns with zeros to preserve the saved layout."""
 
     def forward(
         self, source: Tensor, target: Tensor, rules: Tensor, graph: Tensor

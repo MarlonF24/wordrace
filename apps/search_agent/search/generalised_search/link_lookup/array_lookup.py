@@ -32,8 +32,10 @@ class BoundArrayLinkLookup(BoundLinkLookup):
     ) -> None:
         """Retain shared arrays and prepare the permitted joint relation codes once."""
         self.lookup = lookup
+        """Shared arrays and word mappings for this reader's traversal direction."""
         self._constraints = constraints
         self.permitted: npt.NDArray[np.bool_] = allowed_tags(constraints)
+        """Boolean table identifying the field/POS relation codes allowed by these rules."""
 
     @property
     def constraints(self) -> LinkLookupConstraints:
@@ -65,14 +67,7 @@ class BoundArrayLinkLookup(BoundLinkLookup):
 
 
 class ArrayLinkLookup(LinkLookup):
-    """Keep one fixed traversal direction over shared immutable dictionary arrays.
-
-    Attributes:
-        words: Dictionary key at each exported vertex ID.
-        word_ids: Vertex ID by dictionary key, shared across every direction.
-        adjacencies: Arrays read by this direction; BIDIRECTIONAL reads both.
-        direction: Direction attached to every bound lookup's constraints.
-    """
+    """Keep one fixed traversal direction over shared immutable dictionary arrays."""
 
     def __init__(
         self,
@@ -83,7 +78,13 @@ class ArrayLinkLookup(LinkLookup):
     ) -> None:
         """Bind one direction without copying node identities or adjacency arrays."""
         self.words, self.word_ids = words, word_ids
+        """words: Dictionary key at each exported vertex ID.
+
+        word_ids: Vertex ID by dictionary key, shared across every direction."""
         self.adjacencies, self.direction = adjacencies, direction
+        """adjacencies: Arrays read by this direction; BIDIRECTIONAL reads both.
+
+        direction: Direction attached to every bound lookup's constraints."""
 
     def bind_constraints(self, rules: EdgeConstraints) -> BoundArrayLinkLookup:
         return BoundArrayLinkLookup(
@@ -117,16 +118,20 @@ class ArrayGraph:
     ) -> None:
         """Construct factories over aligned inputs verified by load()."""
         self.identity = identity
+        """Content identity shared by the vocabulary and adjacency arrays."""
         word_ids = {word: vertex for vertex, word in enumerate(words)}
         self.outgoing = ArrayLinkLookup(
             words, word_ids, (outgoing,), EdgeDirection.OUTGOING
         )
+        """Reader following original links from source to destination."""
         self.incoming = ArrayLinkLookup(
             words, word_ids, (incoming,), EdgeDirection.INCOMING
         )
+        """Reader following original links from destination to source."""
         self.bidirectional = ArrayLinkLookup(
             words, word_ids, (incoming, outgoing), EdgeDirection.BIDIRECTIONAL
         )
+        """Reader allowing both directions of each original link."""
 
     @classmethod
     def load(cls, nodes_path: Path, adjacency_dir: Path) -> ArrayGraph:

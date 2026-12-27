@@ -33,21 +33,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 type TargetBoundFeatureLookup = Callable[
     [Collection[LookupWord]], Awaitable[torch.Tensor]
 ]
+"""Gather numerical source/target feature rows for one prepared target."""
 
 
 class PairFeatureLookup:
-    """Gather aligned features without loading a model or constructing providers.
-
-    Attributes:
-        word_ids: Exported vertex ID for each normalized dictionary word. Missing
-            words use ID -1, which graph providers represent with missing-word values.
-        embeddings: Injected language-vector provider. A zero width disables language.
-        graph: Injected provider of ordered graph measurements. EmptyGraphFeatures
-            supplies zero columns when graph measurements are disabled.
-        assembler: Numerical transformation from raw vectors, rules and graph values
-            to the common model input layout. Its language choice must match embeddings.
-        device: Device on which assembled float32 input tensors are returned.
-    """
+    """Gather aligned features without loading a model or constructing providers."""
 
     def __init__(
         self,
@@ -66,10 +56,18 @@ class PairFeatureLookup:
             )
 
         self.word_ids = word_ids
+        """Exported vertex ID for each normalized dictionary word. Missing
+        words use ID -1, which graph providers represent with missing-word values."""
         self.embeddings = embeddings
+        """Injected language-vector provider. A zero width disables language."""
         self.graph = graph
+        """Injected provider of ordered graph measurements. EmptyGraphFeatures
+        supplies zero columns when graph measurements are disabled."""
         self.assembler = assembler
+        """Numerical transformation from raw vectors, rules and graph values
+        to the common model input layout. Its language choice must match embeddings."""
         self.device = device
+        """Device on which assembled float32 input tensors are returned."""
 
     async def bind_target(
         self,

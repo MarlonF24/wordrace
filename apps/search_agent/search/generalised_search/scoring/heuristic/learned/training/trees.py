@@ -41,34 +41,31 @@ from sklearn.linear_model import Ridge
 
 
 class TreeSettings(BaseSettings):
-    """Define one tree control using the same files and partitions as neural trials.
-
-    Attributes:
-        data: Locations of the labeled examples, the separate file of graph
-            measurements for those examples, and the source/target word IDs.
-            See training.config.DataSettings for how these files are checked and split.
-        output_dir: Fresh directory for fitted estimators, recipe and validation metrics.
-        leaves: Maximum number of leaves in each tree. A leaf gives the prediction
-            for examples that follow one sequence of decisions through the tree.
-            More leaves allow the tree to distinguish more combinations of inputs.
-        iterations: Maximum boosting rounds, with validation-based early stopping.
-        seed: Random seed supplied to both estimators.
-        family: Cost regressor. All families use the same reachability classifier.
-        loss: Cost objective used by boosting.
-        language: Include the three scalar language similarities alongside rules/graph.
-        ridge_alpha: Strength of L2 regularization for the ridge comparison.
-    """
+    """Define one tree control using the same files and partitions as neural trials."""
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
     data: DataSettings
+    """Locations of the labeled examples, the separate file of graph
+    measurements for those examples, and the source/target word IDs.
+    See training.config.DataSettings for how these files are checked and split."""
     output_dir: Path
+    """Fresh directory for fitted estimators, recipe and validation metrics."""
     leaves: PositiveInt = 31
+    """Maximum number of leaves in each tree. A leaf gives the prediction
+    for examples that follow one sequence of decisions through the tree.
+    More leaves allow the tree to distinguish more combinations of inputs."""
     iterations: PositiveInt = 250
+    """Maximum boosting rounds, with validation-based early stopping."""
     seed: int = 42
+    """Random seed supplied to both estimators."""
     family: Literal["boosting", "extra_trees", "ridge"] = "boosting"
+    """Cost regressor. All families use the same reachability classifier."""
     loss: Literal["absolute_error", "squared_error"] = "squared_error"
+    """Cost objective used by boosting."""
     language: bool = False
+    """Include the three scalar language similarities alongside rules/graph."""
     ridge_alpha: float = 10
+    """Strength of L2 regularization for the ridge comparison."""
 
 
 def fit_trees(settings: TreeSettings) -> None:

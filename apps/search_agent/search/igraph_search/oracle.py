@@ -25,10 +25,14 @@ class ArrayGraphOracle:
     def __init__(self, snapshot: ArrayGraph, cache_size: int) -> None:
         """Retain one snapshot and bound memory used by cached rule-filtered graphs."""
         self.snapshot = snapshot
+        """Shared graph arrays from which exact rule-filtered references are constructed."""
         self.cache_size = cache_size
+        """Maximum number of rule-filtered igraph copies retained in memory."""
         self.graphs: dict[EdgeConstraints, ig.Graph] = {}
+        """Cached rule-filtered graphs indexed by their complete edge constraints."""
         identity = snapshot.identity
         self.snapshot_id = f"{identity.nodes_sha256}:{identity.edges_sha256}"
+        """Node and edge content digests identifying the reference graph."""
 
     def _graph(self, rules: EdgeConstraints) -> ig.Graph:
         """Filter joint relation tags before collapsing repeated endpoint pairs."""

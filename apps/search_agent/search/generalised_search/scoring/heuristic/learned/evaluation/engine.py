@@ -49,6 +49,7 @@ from search_agent.search.generalised_search.scoring.informed import make_policy_
 
 # Reuse the immutable default when callers leave search ordering unspecified.
 DEFAULT_SEARCH_POLICY = SearchPolicy()
+"""Default immutable ordering policy used when evaluation supplies no override."""
 
 
 class VertexHeuristic:
@@ -65,19 +66,34 @@ class VertexHeuristic:
     ) -> None:
         """Bind prepared model/tables without reopening artifacts for each query."""
         self.graph_features, self.model = graph_features, model
+        """graph_features: Prepared graph measurements shared across queries.
+
+        model: Numerical model that predicts costs from assembled rows."""
         self.feature_seconds = 0.0
+        """Accumulated seconds spent gathering and assembling inputs."""
         self.inference_seconds = 0.0
+        """Accumulated seconds spent executing model predictions."""
         self.unreachable_penalty = unreachable_penalty
+        """Cost units added in proportion to predicted unreachability."""
         self.unavailable_language = unavailable_language
+        """Whether words with absent required language vectors receive infinite scores."""
         self.gatherers: dict[int, Callable[[np.ndarray], np.ndarray]] = {}
+        """Prepared graph-feature gatherers indexed by target vertex ID."""
         language = model.features.language
         self.embeddings, self.rules, self.language = (
             embeddings,
             rules,
             language,
         )
+        """embeddings: Language vectors indexed by exported vertex ID.
+
+        rules: Word form, field/POS masks, and traversal direction encoded in model inputs.
+
+        language: Whether the model requires language vectors."""
         self.encoder = PairFeatureAssembler(language)
+        """Assembler that combines endpoint inputs and rule flags into model rows."""
         self.flags = torch.from_numpy(encode_rule_flags(rules)).unsqueeze(0)
+        """Encoded rule row reused across the query's source batches."""
 
     def __call__(self, sources: np.ndarray, target: int) -> np.ndarray:
         """Limit each numerical prediction batch to the same size used in serving."""
@@ -135,6 +151,9 @@ class ArrayHeuristic(Heuristic):
     ) -> None:
         """Store CPU predictions and the exported word mapping without database access."""
         self.predict, self.word_ids = predict, word_ids
+        """predict: Numerical predictor accepting source vertex IDs and one target vertex ID.
+
+        word_ids: Exported vertex ID for each normalized dictionary key."""
 
     async def bind_target(
         self, target: LookupWord, constraints: LinkLookupConstraints
@@ -159,10 +178,15 @@ class BoundMemoryLookup(NamedTuple):
     """Read an already projected igraph graph under its original traversal constraints."""
 
     graph: ig.Graph
+    """Rule-filtered graph whose neighbor indices this reader returns."""
     words: list[str]
+    """Dictionary keys indexed by graph vertex ID."""
     word_ids: dict[str, int]
+    """Graph vertex ID for each dictionary key."""
     constraints: LinkLookupConstraints
+    """Word form, field/POS masks, and traversal direction used by this reader."""
     observe: Callable[[int], None]
+    """Callback that counts words whose neighbors are requested."""
 
     async def __call__(self, words: Collection[LookupWord]) -> LinkBatch:
         """Record expanded words and read their unique projected outgoing neighbours."""
@@ -189,7 +213,15 @@ class MemoryLookup:
     ) -> None:
         """Retain shared graph data and a request-local expansion observer."""
         self.graph, self.words, self.word_ids = graph, words, word_ids
+        """graph: Rule-filtered graph used by in-memory search evaluation.
+
+        words: Dictionary keys indexed by graph vertex ID.
+
+        word_ids: Graph vertex ID for each dictionary key."""
         self.constraints, self.observe = constraints, observe
+        """constraints: Complete rules and direction used by this reader.
+
+        observe: Callback used to count requested source words."""
 
     def bind_constraints(self, rules: EdgeConstraints) -> BoundLinkLookup:
         """Return a reader only when its graph projection matches the requested masks."""

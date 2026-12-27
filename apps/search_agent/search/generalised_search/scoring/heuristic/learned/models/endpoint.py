@@ -30,39 +30,30 @@ from torch import Tensor, nn
 class EndpointCostModel(
     NeuralCostModel[EndpointMLPSettings | EndpointAttentionSettings]
 ):
-    """Represent source, target and shared context separately before predicting.
-
-    Attributes:
-        settings: Input assignment, projection widths and optional attention layers.
-        columns: Indices retained after configured feature removal.
-        input_width: Number of retained inputs across all three representations.
-        source_columns: Source embedding and optionally its graph measurements.
-        target_columns: Target embedding and optionally its graph measurements.
-        context_columns: Retained inputs describing rules or the pair jointly.
-        word_projection: Source projection, also used for targets when sharing weights.
-        target_projection: Separate target projection, or None when weights are shared.
-        context_projection: Projection of shared information to one context vector.
-        roles: Learned vectors distinguishing source, target and shared context.
-        contextualize: Transformer layers used by the attention configuration.
-        trunk: Combines the three representations into one hidden vector.
-        cost_head: Output layer for direct cost or cost-group scores.
-        reachability_head: Output layer for the untransformed reachability score.
-    """
+    """Represent source, target and shared context separately before predicting."""
 
     columns: Tensor
+    """Indices retained after configured feature removal."""
     source_columns: Tensor
+    """Source embedding and optionally its graph measurements."""
     target_columns: Tensor
+    """Target embedding and optionally its graph measurements."""
     context_columns: Tensor
+    """Retained inputs describing rules or the pair jointly."""
 
     def __init__(
         self, settings: EndpointMLPSettings | EndpointAttentionSettings
     ) -> None:
-        """Construct endpoint projections and optional attention from ModelSettings."""
+        """Construct endpoint projections and optional attention from ModelSettings.
+
+        Args:
+            settings: Input assignment, projection widths and optional attention layers."""
         # Assign input columns to the word they describe, leaving joint information in context.
         super().__init__(settings)
         columns = selected_columns(settings)
         self.register_buffer("columns", torch.tensor(columns), persistent=False)
         self.input_width = len(columns)
+        """Number of retained inputs across all three representations."""
         source_columns = (
             list(range(EMBEDDING_DIMENSION)) if settings.features.language else []
         )
@@ -98,15 +89,19 @@ class EndpointCostModel(
             "context_columns", torch.tensor(context_columns), persistent=False
         )
         self.word_projection = nn.Linear(len(source_columns), settings.endpoint.width)
+        """Source projection, also used for targets when sharing weights."""
         self.target_projection = (
             None
             if settings.endpoint.shared_weights
             else nn.Linear(len(target_columns), settings.endpoint.width)
         )
+        """Separate target projection, or None when weights are shared."""
         self.context_projection = nn.Linear(
             len(context_columns), settings.endpoint.width
         )
+        """Projection of shared information to one context vector."""
         self.roles = nn.Parameter(torch.empty(3, settings.endpoint.width))
+        """Learned vectors distinguishing source, target and shared context."""
         nn.init.normal_(self.roles, std=0.02)
         # Only the attention variant lets the three tokens exchange information.
         if isinstance(settings, EndpointAttentionSettings):
@@ -122,15 +117,19 @@ class EndpointCostModel(
             self.contextualize = nn.TransformerEncoder(
                 layer, num_layers=settings.attention.layers, enable_nested_tensor=False
             )
+            """Transformer layers used by the attention configuration."""
         self.trunk = nn.Sequential(
             nn.Flatten(1),
             nn.Linear(3 * settings.endpoint.width, settings.width),
             nn.GELU(),
             nn.LayerNorm(settings.width),
         )
+        """Combines the three representations into one hidden vector."""
         # Both outputs use the contextualized representation of the same word pair.
         self.cost_head = nn.Linear(settings.width, settings.cost_categories or 1)
+        """Output layer for direct cost or cost-group scores."""
         self.reachability_head = nn.Linear(settings.width, 1)
+        """Output layer for the untransformed reachability score."""
 
     def forward(self, features: Tensor) -> CostPredictionBatch:
         """Predict one ordered word pair per complete base-plus-graph input row.

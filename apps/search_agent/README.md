@@ -72,22 +72,33 @@ strictly improving solutions published by the search. None allows all improvemen
 within the resource limits. A finite solution limit can return a longer route.
 Even uniform-cost bidirectional search can discover a long meeting first, so its
 cost bounds must exclude improvements before optimality is established. The
-forward/reverse constructor uses the two pending score bounds plus the minimum
-edge cost. This is safe because every shared discovered word is checked for a
-meeting immediately. Collide uses the weaker minimum of the two lane bounds,
-since its paths may meet words already explored by the other lane.
+algorithm can add the two pending path-cost bounds and the minimum edge cost
+when both readers permit exactly reversed steps. This is safe because every
+shared discovered word is checked for a meeting immediately. Collide uses the
+weaker minimum of the two path-cost bounds, since its paths may meet words
+already explored by the other lane.
 
-The scorer declares two separate guarantees. `is_path_cost_lower_bound` bounds
-that lane's accumulated path cost and can be used with either reader direction.
-`is_goal_cost_lower_bound` bounds the complete route to the supplied fixed goal
-and is used by one-way search. An admissible heuristic to the other root need not
-bound the cost of a Collide meeting.
+The scorer declares two separate guarantees. `is_upper_bounded_by_current_cost`
+means its priority is at most the cost already spent on that path.
+`is_lower_bound_on_total_cost` means its priority is at most the cost of completing
+that path to the opposite root, using its own reader's rules. The latter can prune
+meeting solutions when its reader permits every reversed step of the other reader.
+It also applies when the other root is stationary. For example, outgoing/incoming
+readers qualify on both sides; a bidirectional reader paired with an outgoing reader
+qualifies on the bidirectional side. Two outgoing Collide readers generally do not
+qualify: reaching a common descendant can be cheaper than reaching the opposite root.
+The algorithm derives these relationships from the bound readers' constraints.
 
-`stop_when_either_lane_exhausted` refers to empty expansion queues, independently
-of the shared budget. Forward/reverse searches can finish when either complete
-reachable side is exhausted. Collide can continue from one side toward words
-already discovered by the exhausted side. Queue trimming prevents treating a
-partially explored side as complete.
+Queue-wide stopping also requires retaining every route prefix. A finite queue limit
+or a per-lane cost cap below the complete-route cap disables that stopping shortcut.
+Each eligible frontier supplies a separate bound on the whole solution; the algorithm
+uses the strongest applicable bound without adding complete-route estimates together.
+
+`FrontierSelection.LEAST_WORK` uses `start_work` and `target_work` to compare the work
+of reading the two queues. The defaults count queued words. Array readers can instead
+count the stored links those words would require reading. Both callbacks must use the
+same units. These estimates affect which side expands, independently of route costs
+and the scorer's ordering within each side.
 
 `search.adjacency.prepare_tagged_edges` creates the shared format from exported
 edges. Node and edge files must belong to one export. Vocabulary remains the

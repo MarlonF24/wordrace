@@ -13,13 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 
 class WordEmbeddingLookup(Protocol):
-    """Supply aligned word vectors from an injected source.
-
-    Attributes:
-        width: Values per word vector. Zero represents disabled language inputs.
-    """
+    """Supply aligned word vectors from an injected source."""
 
     width: int
+    """Values per word vector. Zero represents disabled language inputs."""
 
     async def fetch(
         self, words: Collection[LookupWord], session: AsyncSession
@@ -29,15 +26,12 @@ class WordEmbeddingLookup(Protocol):
 
 
 class DatabaseEmbeddingLookup:
-    """Read aligned word vectors, with zero-width results when language is disabled.
-
-    Attributes:
-        width: Number of values per word. Zero skips database queries entirely.
-    """
+    """Read aligned word vectors, with zero-width results when language is disabled."""
 
     def __init__(self, enabled: bool) -> None:
         """Select stored vectors or zero-width rows from the model's requirements."""
         self.width = EMBEDDING_DIMENSION if enabled else 0
+        """Number of values per word. Zero skips database queries entirely."""
 
     async def fetch(
         self, words: Collection[LookupWord], session: AsyncSession

@@ -23,6 +23,7 @@ from torchmetrics import Metric
 # Group costs of 16 or more when counting rare costs. The cost
 # regression still compares predictions with their original, uncapped labels.
 COST_BIN_MAX = 16
+"""Index of the last cost bin; this bin also contains every larger cost."""
 
 
 class ObjectiveSettings(BaseModel, extra="forbid", frozen=True):
@@ -31,47 +32,45 @@ class ObjectiveSettings(BaseModel, extra="forbid", frozen=True):
     A loss is a numeric penalty that training tries to reduce. Cost prediction,
     reachability prediction and comparisons between next moves contribute separate
     penalties. Their weight settings multiply each penalty before adding them.
-
-    Attributes:
-        regression: "smooth_l1" uses a quadratic error near zero and linear growth
-            for errors of at least one cost unit. "mse" squares every cost error and
-            therefore penalizes large mistakes more strongly.
-        balance_costs: Give rare training-cost bins more weight. False gives
-            each reachable training row equal weight.
-        max_cost_weight: Upper limit for the rare-cost multiplier, at least
-            one. The uncapped multiplier is sqrt(largest_bin_count / this_bin_count).
-        reachability_weight: Multiplier for binary reachability loss before adding
-            it to cost loss. Zero leaves the classifier untrained, so its outputs
-            should not be interpreted as learned reachability estimates.
-        balance_reachability: Upweight reachable rows when they are the minority
-            within a batch. Uses max(unreachable_count / reachable_count, 1). It
-            does not downweight reachable rows when they are the majority.
-        regression_weight: Multiplier of the error between predicted and actual
-            route costs for reachable pairs. Lower values reduce this penalty
-            relative to the other training penalties.
-        cost_classification_weight: Multiplier of the penalty for assigning
-            low probability to the correct cost group. For example, a route of
-            four moves should receive high probability in group 4. Requires
-            CategoricalCostPredictionBatch.cost_logits and ModelSettings.cost_categories.
-        ranking_weight: Multiplier of the penalty for predicting the wrong order
-            between two legal next words from the same parent word. A next word
-            with a shorter true route should receive a smaller predicted cost.
-            Zero skips the extra predictions needed for these comparisons.
-        ranking_margin: Minimum desired difference between predicted costs
-            for two choices with unequal true costs. A value of 1 requires
-            the worse choice to have a predicted cost at least one cost unit larger.
-            Equal true costs and unreachable choices contribute no ranking penalty.
     """
 
     regression: Literal["smooth_l1", "mse"] = "smooth_l1"
+    """"smooth_l1" uses a quadratic error near zero and linear growth
+    for errors of at least one cost unit. "mse" squares every cost error and
+    therefore penalizes large mistakes more strongly."""
     balance_costs: bool = False
+    """Give rare training-cost bins more weight. False gives
+    each reachable training row equal weight."""
     max_cost_weight: Annotated[float, Field(ge=1)] = 4.0
+    """Upper limit for the rare-cost multiplier, at least
+    one. The uncapped multiplier is sqrt(largest_bin_count / this_bin_count)."""
     reachability_weight: NonNegativeFloat = 0.5
+    """Multiplier for binary reachability loss before adding
+    it to cost loss. Zero leaves the classifier untrained, so its outputs
+    should not be interpreted as learned reachability estimates."""
     balance_reachability: bool = True
+    """Upweight reachable rows when they are the minority
+    within a batch. Uses max(unreachable_count / reachable_count, 1). It
+    does not downweight reachable rows when they are the majority."""
     regression_weight: NonNegativeFloat = 1.0
+    """Multiplier of the error between predicted and actual
+    route costs for reachable pairs. Lower values reduce this penalty
+    relative to the other training penalties."""
     cost_classification_weight: NonNegativeFloat = 0.0
+    """Multiplier of the penalty for assigning
+    low probability to the correct cost group. For example, a route of
+    four moves should receive high probability in group 4. Requires
+    CategoricalCostPredictionBatch.cost_logits and ModelSettings.cost_categories."""
     ranking_weight: NonNegativeFloat = 0.0
+    """Multiplier of the penalty for predicting the wrong order
+    between two legal next words from the same parent word. A next word
+    with a shorter true route should receive a smaller predicted cost.
+    Zero skips the extra predictions needed for these comparisons."""
     ranking_margin: NonNegativeFloat = 1.0
+    """Minimum desired difference between predicted costs
+    for two choices with unequal true costs. A value of 1 requires
+    the worse choice to have a predicted cost at least one cost unit larger.
+    Equal true costs and unreachable choices contribute no ranking penalty."""
 
 
 def cost_group_weights(labels: Tensor, settings: ObjectiveSettings) -> Tensor:
@@ -104,15 +103,11 @@ def cost_group_weights(labels: Tensor, settings: ObjectiveSettings) -> Tensor:
 
 
 class CostObjective(nn.Module):
-    """Combine reachable-cost errors with binary reachability errors.
-
-    Attributes:
-        settings: Loss choices and weighting rules from `ObjectiveSettings`.
-        weights: Fixed vector returned by `cost_group_weights`, stored as a model
-            buffer so it follows device moves and is retained in full checkpoints.
-    """
+    """Combine reachable-cost errors with binary reachability errors."""
 
     weights: Tensor
+    """Fixed vector returned by `cost_group_weights`, stored as a model
+    buffer so it follows device moves and is retained in full checkpoints."""
 
     def __init__(self, settings: ObjectiveSettings, weights: Tensor) -> None:
         """Store the error rules and weights fitted from training labels.
@@ -124,6 +119,7 @@ class CostObjective(nn.Module):
         """
         super().__init__()
         self.settings = settings
+        """Loss choices and weighting rules from `ObjectiveSettings`."""
         self.register_buffer("weights", weights)
 
     def forward(self, prediction: CostPredictionBatch, labels: Tensor) -> Tensor:
@@ -206,14 +202,17 @@ class CostGroupMAE(Metric):
     This metric instead averages the MAE of the nonempty cost bins. Bins are
     0 through 15 and 16-or-more. Unreachable labels and empty bins are excluded.
 
-    Attributes:
-        errors: Sum of absolute prediction errors for each cost bin.
-        counts: Number of reachable examples observed in each bin. Both states use
-            float64 accumulation and are combined across workers by TorchMetrics.
-
     Example:
         If cost-3 examples have MAE 1 and cost-7 examples have MAE 5, this
         metric is 3 even when cost 3 occurs much more frequently.
+    """
+
+    errors: Tensor
+    """Sum of absolute prediction errors in each cost bin, accumulated as float64."""
+    counts: Tensor
+    """Number of reachable examples in each cost bin, accumulated as float64.
+
+    TorchMetrics sums both states across workers when computing the metric.
     """
 
     def __init__(self) -> None:

@@ -30,24 +30,21 @@ from sklearn.linear_model import Ridge
 
 
 class TreeBundle(BaseModel):
-    """Keep the fitted predictors and their selected input columns together.
-
-    Attributes:
-        format_version: Version of the saved estimator fields.
-        cost_regressor: Estimator of the minimum route cost for reachable pairs.
-        reachability: Classifier trained on all training rows. It never prunes search.
-        columns: Original base/structure column indices accepted by __call__.
-        structural_width: Number of additional graph columns expected after base inputs.
-        input_schema: Complete named base and graph-column layout checked before serving.
-    """
+    """Keep the fitted predictors and their selected input columns together."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
     format_version: Literal[4] = 4
+    """Version of the saved estimator fields."""
     cost_regressor: HistGradientBoostingRegressor | ExtraTreesRegressor | Ridge
+    """Estimator of the minimum route cost for reachable pairs."""
     reachability: HistGradientBoostingClassifier
+    """Classifier trained on all training rows. It never prunes search."""
     columns: np.ndarray
+    """Original base/structure column indices accepted by __call__."""
     structural_width: NonNegativeInt
+    """Number of additional graph columns expected after base inputs."""
     input_schema: InputSchema
+    """Complete named base and graph-column layout checked before serving."""
 
     @model_validator(mode="after")
     def require_input_layout(self) -> Self:

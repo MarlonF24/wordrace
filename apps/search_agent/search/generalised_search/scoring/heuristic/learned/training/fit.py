@@ -25,18 +25,15 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.training.t
 
 
 class FitRecipe(BaseModel):
-    """Record one controlled comparison and the input preparation needed for inference.
-
-    Attributes:
-        hypothesis: Specific question this fit answers.
-        settings: Validated neural or classical training settings.
-        features: Shared graph layout, or None without graph measurements.
-    """
+    """Record one controlled comparison and the input preparation needed for inference."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     hypothesis: str
+    """Specific question this fit answers."""
     settings: ExperimentSettings | TreeSettings
+    """Validated neural or classical training settings."""
     features: GraphFeatureSettings | None
+    """Shared graph layout, or None without graph measurements."""
 
     def confirmation(self, directory: Path, seed: int, epochs: int) -> FitRecipe:
         """Retain data/features while changing the independent fit seed and training budget."""
@@ -95,6 +92,7 @@ class WorkerSettings(BaseSettings):
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
     recipe: Path
+    """JSON file containing the frozen FitRecipe executed by this worker."""
 
 
 if __name__ == "__main__":

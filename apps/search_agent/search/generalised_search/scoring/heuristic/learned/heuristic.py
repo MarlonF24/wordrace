@@ -41,11 +41,17 @@ class PredictedCostHeuristic(Heuristic):
         if math.isnan(not_found_value):
             raise ValueError("Missing-prediction priority cannot be NaN.")
         self.predictor = predictor
+        """Prepared model provider used for cost and reachability estimates."""
         self.session, self.not_found_value, self.unreachable_penalty = (
             session,
             not_found_value,
             unreachable_penalty,
         )
+        """session: Caller-managed session used while preparing and scoring word features.
+
+        not_found_value: Score assigned when the predictor returns no estimate for a word.
+
+        unreachable_penalty: Nonnegative cost units added in proportion to predicted unreachability."""
 
     async def bind_target(
         self, target: LookupWord, constraints: LinkLookupConstraints

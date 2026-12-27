@@ -22,10 +22,6 @@ class ResidualBlock(nn.Module):
 
     The output is the input plus a normalized two-layer update. This lets the block
     refine useful information without having to reconstruct the whole input vector.
-
-    Attributes:
-        update: Layer normalization, two linear layers, GELU activation, and optional
-            training dropout used to calculate the correction.
     """
 
     def __init__(self, width: int, dropout: float) -> None:
@@ -44,6 +40,8 @@ class ResidualBlock(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(width, width),
         )
+        """Layer normalization, two linear layers, GELU activation, and optional
+        training dropout used to calculate the correction."""
 
     def forward(self, state: Tensor) -> Tensor:
         """Add the learned correction to a batch of internal vectors.
@@ -59,26 +57,22 @@ class ResidualBlock(nn.Module):
 
 
 class ResidualCostModel(NeuralCostModel[ResidualMLPSettings]):
-    """Refine a representation of all selected inputs through additive corrections.
-
-    Attributes:
-        settings: Model dimensions, feature choices and output representation.
-        columns: Retained indices in each complete base-plus-graph input row.
-        input_width: Number of retained inputs passed to the first linear layer.
-        trunk: Initial projection followed by residual blocks and normalization.
-        cost_head: Output layer for direct cost or cost-group scores.
-        reachability_head: Output layer for the untransformed reachability score.
-    """
+    """Refine a representation of all selected inputs through additive corrections."""
 
     columns: Tensor
+    """Retained indices in each complete base-plus-graph input row."""
 
     def __init__(self, settings: ResidualMLPSettings) -> None:
-        """Construct a residual network from validated hidden sizes and feature choices."""
+        """Construct a residual network from validated hidden sizes and feature choices.
+
+        Args:
+            settings: Model dimensions, feature choices and output representation."""
         # Select inputs once so inference and training use identical feature removal.
         super().__init__(settings)
         columns = selected_columns(settings)
         self.register_buffer("columns", torch.tensor(columns), persistent=False)
         self.input_width = len(columns)
+        """Number of retained inputs passed to the first linear layer."""
         # Refine the projected input vector while preserving its width.
         self.trunk = nn.Sequential(
             nn.Linear(self.input_width, settings.width),
@@ -89,9 +83,12 @@ class ResidualCostModel(NeuralCostModel[ResidualMLPSettings]):
             ],
             nn.LayerNorm(settings.width),
         )
+        """Initial projection followed by residual blocks and normalization."""
         # Predict cost and reachability from the same internal representation.
         self.cost_head = nn.Linear(settings.width, settings.cost_categories or 1)
+        """Output layer for direct cost or cost-group scores."""
         self.reachability_head = nn.Linear(settings.width, 1)
+        """Output layer for the untransformed reachability score."""
 
     def forward(self, features: Tensor) -> CostPredictionBatch:
         """Predict complete base-plus-graph rows using the selected numerical inputs."""

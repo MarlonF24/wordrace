@@ -47,23 +47,34 @@ from search_agent.search.contracts import (
 )
 
 logger = logging.getLogger(__name__)
+"""Logger for messages emitted by this module."""
 
 # Keep scalar constraints consistent across case metadata and collected measurements.
 type NonemptyString = Annotated[str, StringConstraints(strict=True, min_length=1)]
+"""A string containing at least one character; whitespace is preserved."""
 type SearchMode = Literal["regular", "collide"]
+"""Whether the query seeks a directed route or a common outgoing meeting."""
 type SearchResult = RegularSearchResult | CollideSearchResult
+"""Public regular or Collide path result returned by a benchmark operation."""
 type BenchmarkStatus = Literal["success", "no_route", "invalid", "error"]
+"""Outcome of an operation after checking its returned path structure and legality."""
 type ReferenceStatus = Literal["reachable", "unreachable", "unavailable"]
+"""Whether an exact reference proves reachability, proves unreachability, or supplies no answer."""
 type ReferenceComparison = ReferenceStatus | Literal["incomparable"]
+"""Reference status, including incomparable when the candidate uses a different graph or move rules."""
 
 
 class ConfiguredAlgorithm(StrEnum):
     """Select a built-in benchmark preset without loading unselected backends."""
 
     ARRAY = "array"
+    """Search the saved tagged graph arrays with the production uniform-cost configuration."""
     DATABASE = "database"
+    """Read legal neighbors directly from the live dictionary database."""
     IGRAPH = "igraph"
+    """Run exact graph search over the configured snapshot."""
     LEARNED = "learned"
+    """Order graph search with the explicitly configured trained model."""
 
 
 class BenchmarkReference(BaseModel):
@@ -76,8 +87,11 @@ class BenchmarkReference(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
     status: ReferenceStatus = "unavailable"
+    """What the exact reference establishes about this query."""
     cost: Finite[NonNegativeFloat] | None = None
+    """Exact cheapest solution cost for a reachable query; otherwise None."""
     snapshot_id: NonemptyString | None = None
+    """Identity of the graph used for the reference, or None when unspecified."""
 
     @model_validator(mode="after")
     def require_cost_for_reachable_reference(self) -> Self:
@@ -98,11 +112,17 @@ class BenchmarkCase(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
     identifier: NonemptyString
+    """Unique name for this case, including repeated queries with the same endpoints."""
     start: LookupWord
+    """Normalized initial word of the first search path."""
     target: LookupWord
+    """Normalized destination for regular search, or initial word of the second Collide path."""
     mode: SearchMode
+    """Objective to solve: a directed route or two outgoing paths to a shared word."""
     constraints: EdgeConstraints
+    """Complete word-form, dictionary-field, and POS rules for this query."""
     reference: BenchmarkReference = Field(default_factory=BenchmarkReference)
+    """Independent exact answer used to assess route quality."""
 
 
 class BenchmarkTelemetry(BaseModel):
@@ -117,10 +137,15 @@ class BenchmarkTelemetry(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
     first_solution_seconds: Finite[NonNegativeFloat] | None = None
+    """Seconds from operation start until its first solution; None when unobserved."""
     expansions: NonNegativeInt | None = None
+    """Words whose neighbors were read across both frontiers; None when unobserved."""
     scored_words: NonNegativeInt | None = None
+    """Words submitted to heuristic scoring; None when unobserved."""
     feature_seconds: Finite[NonNegativeFloat] | None = None
+    """Seconds spent constructing model inputs; None when unobserved."""
     inference_seconds: Finite[NonNegativeFloat] | None = None
+    """Seconds spent predicting with the model; None when unobserved."""
 
 
 class QueryMeasurement(BenchmarkTelemetry):
@@ -136,17 +161,29 @@ class QueryMeasurement(BenchmarkTelemetry):
     """
 
     case: BenchmarkCase
+    """Frozen query and exact-reference metadata used for this measurement."""
     algorithm: NonemptyString
+    """Name of the configured operation that handled this query."""
     status: BenchmarkStatus
+    """Accepted route, absent route, invalid returned route, or operation error."""
     elapsed_seconds: Finite[NonNegativeFloat]
+    """Seconds spent executing the operation, before independent path validation."""
     result: SearchResult | None = None
+    """Returned paths, or None when no result was obtained."""
     cost: Finite[NonNegativeFloat] | None = None
+    """Combined move cost of a returned result, or None when unavailable."""
     legal: bool | None = None
+    """Result of independent edge validation; None if no path or validator was available."""
     error: str | None = None
+    """Description of an operation or validation failure, or None."""
     reference_status: ReferenceComparison
+    """Whether the exact answer is available and comparable with this operation."""
     extra_cost: float | None = Field(default=None, allow_inf_nan=False)
+    """Returned cost minus the comparable exact cost; None when that comparison is unavailable."""
     max_expansions: NonNegativeInt | None = None
+    """Configured shared word-expansion allowance, or None when unspecified or unbounded."""
     timeout_seconds: NonNegativeFloat | None = None
+    """Configured operation timeout in seconds, or None when unspecified or unbounded."""
 
     @property
     def success(self) -> bool:
@@ -165,8 +202,11 @@ class QueryMeasurement(BenchmarkTelemetry):
 type BenchmarkOperation = Callable[
     [BenchmarkCase], Awaitable[SearchResult | MeetingResult | None]
 ]
+"""Asynchronous operation that solves one frozen case; None means no route was found."""
 type PathValidator = Callable[[BenchmarkCase, SearchResult], Awaitable[bool]]
+"""Asynchronously check whether a returned path follows the case rules."""
 type TelemetryReader = Callable[[], BenchmarkTelemetry]
+"""Read observations belonging to the operation currently being measured."""
 
 
 class BenchmarkAlgorithm(NamedTuple):
@@ -178,11 +218,17 @@ class BenchmarkAlgorithm(NamedTuple):
     """
 
     name: str
+    """Stable label used in measurements and summary groups."""
     search: BenchmarkOperation
+    """Already configured asynchronous operation that enforces its own execution limits."""
     reference_comparable: bool = True
+    """Whether this operation uses the reference graph vocabulary and legal moves."""
     validate_path: PathValidator | None = None
+    """Optional independent edge validator, called after operation timing."""
     max_expansions: int | None = None
+    """Expansion allowance reported as metadata; the operation must enforce it."""
     timeout_seconds: float | None = None
+    """Timeout in seconds reported as metadata; the operation must enforce it."""
 
 
 def result_paths(result: SearchResult) -> tuple[tuple[str, ...], ...]:
@@ -382,25 +428,45 @@ class BenchmarkSummary(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
     aggregation: Literal["pooled", "per_rule"]
+    """Whether this row pools every rule set or describes one exact rule set."""
     algorithm: str
+    """Name of the operation whose measurements are summarized."""
     mode: SearchMode
+    """Regular or Collide objective shared by the summarized measurements."""
     rules: str | None
+    """Serialized rule set for a per-rule row; None for a pooled row."""
     queries: int
+    """Number of measured queries, including unsuccessful operations."""
     successes: int
+    """Queries that returned an accepted complete route."""
     no_routes: int
+    """Queries for which the bounded operation returned no route."""
     invalid: int
+    """Queries whose returned route failed structure or legality checks."""
     errors: int
+    """Queries whose operation or validation raised an error."""
     reference_reachable: int
+    """Queries with a comparable exact reference proving a route exists."""
     reference_unreachable: int
+    """Queries with a comparable exact reference proving no route exists."""
     reference_unavailable: int
+    """Queries without an exact reference answer."""
     reference_incomparable: int
+    """Queries whose candidate graph or moves differ from the reference."""
     reachable_success_rate: float | None
+    """Fraction of reference-reachable queries that returned an accepted route; None for an empty denominator."""
     mean_seconds: float
+    """Mean operation duration in seconds across all queries, including failures."""
     p50_seconds: float
+    """Median operation duration in seconds across all queries, including failures."""
     p95_seconds: float
+    """95th percentile of operation duration in seconds across all queries, including failures."""
     mean_cost: float | None
+    """Mean combined move cost of successful results; None when none succeeded."""
     mean_extra_cost: float | None
+    """Mean excess over the exact cost where a successful comparable reference exists."""
     mean_expansions: float | None
+    """Mean observed number of neighbor reads; missing observations are excluded."""
 
 
 def _rule_description(rules: EdgeConstraints) -> str:
@@ -550,10 +616,15 @@ class BenchmarkSettings(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
     cases: Path
+    """JSON file containing the frozen benchmark query catalogue."""
     output: Path
+    """Directory in which query measurements and summary files are written."""
     algorithms: tuple[ConfiguredAlgorithm, ...] = (ConfiguredAlgorithm.ARRAY,)
+    """Distinct backend presets to construct and compare."""
     max_expansions: NonNegativeInt | None = None
+    """Override the shared expansion allowance; None uses the production setting."""
     timeout_seconds: NonNegativeFloat | None = None
+    """Override the cooperative timeout in seconds; None uses the production setting."""
 
     @model_validator(mode="after")
     def require_selected_algorithms(self) -> Self:

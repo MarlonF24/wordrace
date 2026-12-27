@@ -40,32 +40,30 @@ ALLOWED_NEIGHBOUR_FEATURE_NAMES = (
     "no_predecessors",
     "no_successors",
 )
+"""Ordered names for legal predecessor/successor counts and zero-degree indicators."""
 
 
 class GraphFeatureSettings(BaseModel, frozen=True):
-    """Select inputs that remain defined for every valid set of game rules.
-
-    Attributes:
-        landmarks: Number of fixed reference words whose distances are read from
-            each background graph. The same ordered references are used for every request.
-        witness_references: Number of reference words with labeled path witnesses.
-            Zero omits these features. See `PathWitnesses`.
-        relation_histograms: Add counts of allowed labeled relations grouped by
-            field and POS. See `RelationHistograms` for clipping and duplicates.
-        target_neighbourhood: Add bounded observations of legal routes of up to
-            three moves near the requested target. Truncation flags distinguish
-            incomplete scans from complete scans. See TargetNeighbourhood.
-        filtered_local: Include the number of distinct legal predecessors and
-            successors of each word, plus indicators that either count is zero.
-            Predecessors link to a word. Successors can be reached from that word.
-    """
+    """Select inputs that remain defined for every valid set of game rules."""
 
     model_config = ConfigDict(extra="forbid")
     landmarks: int = Field(default=32, ge=1)
+    """Number of fixed reference words whose distances are read from
+    each background graph. The same ordered references are used for every request."""
     filtered_local: bool = True
+    """Include the number of distinct legal predecessors and
+    successors of each word, plus indicators that either count is zero.
+    Predecessors link to a word. Successors can be reached from that word."""
     relation_histograms: bool = False
+    """Add counts of allowed labeled relations grouped by
+    field and POS. See `RelationHistograms` for clipping and duplicates."""
     witness_references: int = Field(default=0, ge=0)
+    """Number of reference words with labeled path witnesses.
+    Zero omits these features. See `PathWitnesses`."""
     target_neighbourhood: bool = False
+    """Add bounded observations of legal routes of up to
+    three moves near the requested target. Truncation flags distinguish
+    incomplete scans from complete scans. See TargetNeighbourhood."""
 
     @model_validator(mode="after")
     def require_reference_prefix(self) -> Self:
@@ -159,17 +157,7 @@ def _load_background(path: Path, count: int) -> GraphFeatureIndex:
 
 
 class GraphFeatureLookup:
-    """Gather shared background information and rule-filtered local measurements.
-
-    Attributes:
-        raw: Distances to/from fixed reference words and groups of mutually
-            reachable words in the background graph for displayed words.
-        lemma: The same measurements for word base forms, such as eat for eats.
-        incoming: Tagged reverse adjacency, memory mapped rather than fully copied.
-        outgoing: Tagged forward adjacency, using the same joint-tag definition.
-        settings: Number of reference words and whether to count neighbours allowed
-            by the current rules. See `GraphFeatureSettings`.
-    """
+    """Gather shared background information and rule-filtered local measurements."""
 
     def __init__(
         self,
@@ -186,10 +174,23 @@ class GraphFeatureLookup:
         raw.schema(settings.landmarks)
         lemma.schema(settings.landmarks)
         self.raw, self.lemma = raw, lemma
+        """raw: Distances to/from fixed reference words and groups of mutually
+        reachable words in the background graph for displayed words.
+
+        lemma: The same measurements for word base forms, such as eat for eats."""
         self.incoming, self.outgoing, self.settings = incoming, outgoing, settings
+        """incoming: Tagged reverse adjacency, memory mapped rather than fully copied.
+
+        outgoing: Tagged forward adjacency, using the same joint-tag definition.
+
+        settings: Number of reference words and whether to count neighbours allowed
+        by the current rules. See `GraphFeatureSettings`."""
         self.relations: RelationHistograms | None = None
+        """Optional labeled-relation histograms used by selected features."""
         self.paths: PathWitnesses | None = None
+        """Optional bounded reference-path witnesses."""
         self.neighbourhood = TargetNeighbourhood(incoming, outgoing)
+        """Optional observations gathered near each requested target."""
 
     @classmethod
     def load(
@@ -348,17 +349,14 @@ class GraphFeatureLookup:
 
 @dataclass
 class RelationHistograms:
-    """Memory-map counts of labeled relations for arbitrary rule projections.
-
-    Attributes:
-        incoming: Counts indexed by vertex, word form, field and POS for incoming links.
-        outgoing: Corresponding outgoing counts. Each joint-labeled neighbour is
-            counted once per label, so one neighbour can contribute several times.
-            Counts per joint label are clipped at uint16's maximum before storage.
-    """
+    """Memory-map counts of labeled relations for arbitrary rule projections."""
 
     incoming: np.ndarray
+    """Counts indexed by vertex, word form, field and POS for incoming links."""
     outgoing: np.ndarray
+    """Corresponding outgoing counts. Each joint-labeled neighbour is
+    counted once per label, so one neighbour can contribute several times.
+    Counts per joint label are clipped at uint16's maximum before storage."""
 
     @staticmethod
     def width() -> int:

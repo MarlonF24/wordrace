@@ -52,118 +52,108 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.serving.pr
 )
 
 logger = logging.getLogger(__name__)
+"""Logger for messages emitted by this module."""
 
 
 class ProductionCase(BaseModel):
-    """Describe one frozen validation query used for the production resource check.
-
-    Attributes:
-        start: Source dictionary word.
-        target: Fixed destination or second Collide root.
-        mode: Directed destination search or two outgoing routes to a common word.
-        constraints: Dictionary fields, contextual POS and word-form selection.
-        exact: Offline exact cost, with -1 for unreachable pairs.
-    """
+    """Describe one frozen validation query used for the production resource check."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     start: str
+    """Source dictionary word."""
     target: str
+    """Fixed destination or second Collide root."""
     mode: Literal["regular", "collide"]
+    """Directed destination search or two outgoing routes to a common word."""
     constraints: EdgeConstraints
+    """Dictionary fields, contextual POS and word-form selection."""
     exact: float
+    """Offline exact cost, with -1 for unreachable pairs."""
 
 
 class QueryMeasurement(ProductionCase):
-    """Record one outcome, retaining failures in latency and success statistics.
-
-    Attributes:
-        elapsed_seconds: Execution time after admission to the process.
-        response_seconds: Execution time plus the wait for the concurrency limit.
-        length: Total moves in returned paths, or None when no route was returned.
-        extra_moves: Returned moves minus the offline exact minimum, or None for
-            an unsuccessful or reference-unreachable query. Interpret this against
-            the snapshot whose parity is checked by the report.
-        success: A complete route was returned. Optimality is separate.
-        legal: Every returned move passed live-database validation. True also
-            represents no returned path, with success distinguishing that case.
-        error: Exception class name when execution failed, otherwise None.
-        result: Complete word paths, or None when no route was returned.
-    """
+    """Record one outcome, retaining failures in latency and success statistics."""
 
     elapsed_seconds: float
+    """Execution time after admission to the process."""
     response_seconds: float
+    """Execution time plus the wait for the concurrency limit."""
     length: int | None
+    """Total moves in returned paths, or None when no route was returned."""
     extra_moves: float | None
+    """Returned moves minus the offline exact minimum, or None for
+    an unsuccessful or reference-unreachable query. Interpret this against
+    the snapshot whose parity is checked by the report."""
     success: bool
+    """A complete route was returned. Optimality is separate."""
     legal: bool
+    """Every returned move passed live-database validation. True also
+    represents no returned path, with success distinguishing that case."""
     error: str | None
+    """Exception class name when execution failed, otherwise None."""
     result: RegularSearchResult | CollideSearchResult | None
+    """Complete word paths, or None when no route was returned."""
 
 
 class ProductionReport(BaseModel):
-    """Summarize startup, query outcomes and snapshot agreement on one host.
-
-    Attributes:
-        load_seconds: Time to validate and load the serving package.
-        method: Implementation selected for this execution.
-        concurrency: Maximum admitted queries sharing this process.
-        expansions: Maximum expanded words per query, summed across lanes.
-        timeout_seconds: Cooperative traversal limit for the selected algorithm.
-        batch_seconds: Time to execute the complete batch, excluding validation.
-        queries: Timed outcomes including failed and timed-out operations.
-        snapshot_mismatches: Sampled source/rule sets differing from the live database.
-        peak_rss_mib: Peak resident process memory in this execution.
-        cgroup_peak_mib: Container's charged memory peak, including file pages,
-            when Linux exposes this counter. One MiB is 1024 squared bytes.
-        validation_pass: Input parity and legal-result checks passed without infrastructure errors.
-            Search success rates still require separate quality interpretation.
-    """
+    """Summarize startup, query outcomes and snapshot agreement on one host."""
 
     load_seconds: float
+    """Time to validate and load the serving package."""
     method: str
+    """Implementation selected for this execution."""
     concurrency: int
+    """Maximum admitted queries sharing this process."""
     expansions: int
+    """Maximum expanded words per query, summed across lanes."""
     timeout_seconds: float
+    """Cooperative traversal limit for the selected algorithm."""
     batch_seconds: float = 0
+    """Time to execute the complete batch, excluding validation."""
     queries: list[QueryMeasurement] = Field(default_factory=list)
+    """Timed outcomes including failed and timed-out operations."""
     snapshot_mismatches: int = 0
+    """Sampled source/rule sets differing from the live database."""
     peak_rss_mib: float = 0
+    """Peak resident process memory in this execution."""
     cgroup_peak_mib: float | None = None
+    """Container's charged memory peak, including file pages,
+    when Linux exposes this counter. One MiB is 1024 squared bytes."""
     validation_pass: bool = False
+    """Input parity and legal-result checks passed without infrastructure errors.
+    Search success rates still require separate quality interpretation."""
 
 
 class ProductionSettings(BaseSettings):
-    """Locate a bundle, fixed queries and the resource-check report.
-
-    Attributes:
-        manifest: Checksummed serving manifest for one fitted model and its policies.
-        cases: JSON array of ProductionCase objects, selected before this check.
-        output: JSON report path, including any query failure or snapshot mismatch.
-        expansions: Maximum expanded words per query across both lanes.
-        seconds: Cooperative traversal timeout passed to the public search method.
-            Target preparation and synchronous work can increase elapsed_seconds.
-            The search returns its best result when its own traversal timeout expires.
-        method: Compare live DB links, saved links with DB embeddings, compact
-            regular BFS, or model-free Collide with saved links. All methods share
-            the expansion allowance and cooperative traversal timeout.
-        concurrency: Maximum admitted operations sharing one process and CPU budget.
-    """
+    """Locate a bundle, fixed queries and the resource-check report."""
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
     manifest: Path
+    """Checksummed serving manifest for one fitted model and its policies."""
     cases: Path
+    """JSON array of ProductionCase objects, selected before this check."""
     output: Path
+    """JSON report path, including any query failure or snapshot mismatch."""
     expansions: NonNegativeInt = 256
+    """Maximum expanded words per query across both lanes."""
     seconds: NonNegativeFloat = 3
+    """Cooperative traversal timeout passed to the public search method.
+    Target preparation and synchronous work can increase elapsed_seconds.
+    The search returns its best result when its own traversal timeout expires."""
     method: Literal[
         "learned-database", "learned-snapshot", "compact", "collide-snapshot"
     ] = "learned-database"
+    """Compare live DB links, saved links with DB embeddings, compact
+    regular BFS, or model-free Collide with saved links. All methods share
+    the expansion allowance and cooperative traversal timeout."""
     concurrency: PositiveInt = 1
+    """Maximum admitted operations sharing one process and CPU budget."""
 
 
 type ProductionOperation = Callable[
     [ProductionCase], Awaitable[RegularSearchResult | CollideSearchResult | None]
 ]
+"""Asynchronous operation used to evaluate a production-style route query."""
 
 
 async def measure_query(

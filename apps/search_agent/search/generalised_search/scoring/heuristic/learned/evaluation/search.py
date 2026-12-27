@@ -43,22 +43,23 @@ def dataset_digest(path: Path) -> str:
 
 
 class Candidate(BaseModel):
-    """Record how to reconstruct a completed candidate's numerical inputs.
-
-    Attributes:
-        directory: Completed training directory with candidate_model.pt and identity.json.
-        features: Shared input specification. None represents a rule-only model.
-        language: Whether fixed language vectors are included during training and scoring.
-    """
+    """Record how to reconstruct a completed candidate's numerical inputs."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     directory: Path
+    """Completed training directory with candidate_model.pt and identity.json."""
     features: GraphFeatureSettings | None
+    """Shared input specification. None represents a rule-only model."""
     language: bool = False
+    """Whether fixed language vectors are included during training and scoring."""
     weights: Path = Path("candidate_model.pt")
+    """Model artifact path, resolved relative to directory when not absolute."""
     control: bool = False
+    """Whether this candidate is designated as the control for comparisons."""
     search: SearchPolicies = Field(default_factory=SearchPolicies)
+    """Ordering and execution choices for regular and Collide evaluation."""
     missing_language_vectors: Literal["zero", "unavailable"] = "zero"
+    """Whether absent vectors are replaced by zeros or their words receive unavailable scores."""
 
 
 def load_candidate(directory: Path) -> Candidate:

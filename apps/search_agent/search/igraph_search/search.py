@@ -42,6 +42,7 @@ from search_agent.search.graph.artifacts import (
 
 # Validate public word inputs once, preserving the already-typed game constraints.
 CALL_VALIDATION = ConfigDict(strict=True)
+"""Pydantic call-validation options for project objects and public search inputs."""
 
 
 class IgraphSearch:
@@ -50,21 +51,10 @@ class IgraphSearch:
     Graphs are loaded on first use and shared across instances. Each exported edge
     costs one move. Filtered copies retain all vertices even when rules remove their
     incident links; the bounded cache avoids rebuilding frequently used profiles.
-
-    Attributes:
-        _graphs: Complete graphs indexed by the boolean displayed/base-form setting.
-        _filtered_graphs: Graph copies keyed by mode, allowed dictionary fields, and
-            allowed token POS. Dictionary insertion order tracks least-recent use;
-            ENV.max_filtered_graph_cache_size limits these copies, not _graphs.
-        _word_to_id: Shared lowercase-word to vertex-ID mapping from the node file.
-        _id_to_word: Reverse mapping used to turn returned vertex paths into words.
-        _artifacts_validated: Whether the required edge columns and POS values have
-            already been checked during this process's graph loading.
-        _lexical_field_to_id: Enum-order mapping from SelectableLexicalKey to the
-            small integer edge_type values written by search.graph.export.export_graph.
     """
 
     _graphs: ClassVar[dict[bool, ig.Graph]] = {}
+    """Complete graphs indexed by the boolean displayed/base-form setting."""
     _filtered_graphs: ClassVar[
         dict[
             tuple[
@@ -75,12 +65,21 @@ class IgraphSearch:
             ig.Graph,
         ]
     ] = {}
+    """Graph copies keyed by mode, allowed dictionary fields, and
+    allowed token POS. Dictionary insertion order tracks least-recent use;
+    ENV.max_filtered_graph_cache_size limits these copies, not _graphs."""
     _word_to_id: ClassVar[dict[str, int]] = {}
+    """Shared lowercase-word to vertex-ID mapping from the node file."""
     _id_to_word: ClassVar[dict[int, str]] = {}
+    """Reverse mapping used to turn returned vertex paths into words."""
     _artifacts_validated: ClassVar[bool] = False
+    """Whether the required edge columns and POS values have
+    already been checked during this process's graph loading."""
     _lexical_field_to_id: ClassVar[dict[SelectableLexicalKey, int]] = {
         lexical_field: index for index, lexical_field in enumerate(SelectableLexicalKey)
     }
+    """Enum-order mapping from SelectableLexicalKey to the
+    small integer edge_type values written by search.graph.export.export_graph."""
 
     def _load_graph(self, lemmatized: bool) -> None:
         """Load and cache one displayed-word or base-form graph from disk.

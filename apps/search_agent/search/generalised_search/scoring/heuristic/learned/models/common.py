@@ -57,10 +57,6 @@ class CostModel(Protocol):
 class NeuralCostModel[Settings: NeuralSettings](nn.Module):
     """Keep a neural family's checked settings with its ordinary PyTorch layers.
 
-    Attributes:
-        settings: Family-specific architecture and input choices saved with weights.
-            Configure the model's device through PyTorch's normal to() method.
-
     Subclasses define layers and forward(). This base introduces no layers or
     parameter names, so their saved state dictionaries retain the same structure.
     """
@@ -69,6 +65,8 @@ class NeuralCostModel[Settings: NeuralSettings](nn.Module):
         """Initialize PyTorch state and retain the family's validated settings."""
         super().__init__()
         self.settings = settings
+        """Family-specific architecture and input choices saved with weights.
+        Configure the model's device through PyTorch's normal to() method."""
 
     @property
     def features(self) -> FeatureInputs:

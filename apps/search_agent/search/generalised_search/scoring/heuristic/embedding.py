@@ -45,6 +45,11 @@ class WordEmbeddingSimilarityHeuristic(Heuristic):
             use_global_mean,
             not_found_value,
         )
+        """session: Caller-managed session used to fetch source and target vectors.
+
+        use_global_mean: Whether to subtract the dictionary-wide mean vector before comparing vectors.
+
+        not_found_value: Ordering score assigned when an embedding is missing; infinity is allowed."""
 
     async def bind_target(
         self, target: LookupWord, constraints: LinkLookupConstraints

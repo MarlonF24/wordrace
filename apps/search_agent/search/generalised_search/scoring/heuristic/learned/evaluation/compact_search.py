@@ -34,9 +34,12 @@ class MeasuredLookup:
     def __init__(self, lookup: ArrayLinkLookup) -> None:
         """Start a query-local expansion counter over the supplied traversal direction."""
         self.lookup = lookup
+        """Direction-configured array provider being measured."""
         self.expansions = 0
+        """Number of source words requested since this query-local counter was created."""
 
     def estimate_work(self, words: Collection[str]) -> int:
+        """Estimate inspected relations through the wrapped array provider, without changing counters."""
         return self.lookup.estimate_work(words)
 
     def bind_constraints(self, rules: EdgeConstraints) -> BoundLinkLookup:
@@ -50,7 +53,11 @@ class MeasuredReader:
     def __init__(self, owner: MeasuredLookup, reader: BoundLinkLookup) -> None:
         """Share the query counter while retaining the reader and its fixed constraints."""
         self.owner, self.reader = owner, reader
+        """owner: Query-local object accumulating the expansion count.
+
+        reader: Original rule-bound reader to which batches are forwarded."""
         self.constraints = reader.constraints
+        """Authoritative rules of the wrapped reader."""
 
     async def __call__(self, words: Collection[str]) -> LinkBatch:
         """Count requested source words, then forward the batch to the original reader."""

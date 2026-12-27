@@ -30,40 +30,36 @@ class AnalysisSettings(BaseModel, extra="forbid", frozen=True):
     A profile is one EdgeConstraints configuration. Reusing the same endpoint IDs
     across profiles measures how their allowed moves differ without changing words.
     Sampled endpoints are not intended to represent choices made by human players.
-
-    Attributes:
-        graph_dir: Directory containing the node and edge Parquets for one snapshot.
-        seed: Seed for reproducible endpoint/neighborhood comparison choices.
-        sampled_pairs: Positive number of distinct-endpoint pairs to sample. A pair
-            is ordered; individual words can reappear in different pairs.
-        neighborhood_vertices: Maximum vertices retained around a chosen root for
-            expensive local analyses. This is a local BFS sample, not a random graph
-            sample or a maximum route length.
-        null_replicates: Number of randomized reference graphs for each null-model
-            family. More replicates improve comparisons but require more work.
     """
 
     graph_dir: Path = GRAPH_DATA_DIR
+    """Directory containing the node and edge Parquets for one snapshot."""
     seed: int = 42
+    """Seed for reproducible endpoint/neighborhood comparison choices."""
     sampled_pairs: PositiveInt = 16
+    """Positive number of distinct-endpoint pairs to sample. A pair
+    is ordered; individual words can reappear in different pairs."""
     neighborhood_vertices: PositiveInt = 1000
+    """Maximum vertices retained around a chosen root for
+    expensive local analyses. This is a local BFS sample, not a random graph
+    sample or a maximum route length."""
     null_replicates: PositiveInt = 5
+    """Number of randomized reference graphs for each null-model
+    family. More replicates improve comparisons but require more work."""
 
 
 class RouteSample(NamedTuple):
     """Keep exact route lengths aligned with a supplied sequence of endpoint pairs.
-
-    Attributes:
-        normal: Directed moves from each pair's start to its target, in pair order.
-        collide: Smallest combined move count from both roots to a common descendant,
-            in that same order. Both lanes follow outgoing links.
 
     Infinity means no route under the selected profile. These are move counts, not
     path arrays; paths include an extra initial word per lane.
     """
 
     normal: np.ndarray
+    """Directed moves from each pair's start to its target, in pair order."""
     collide: np.ndarray
+    """Smallest combined move count from both roots to a common descendant,
+    in that same order. Both lanes follow outgoing links."""
 
 
 def load_network(

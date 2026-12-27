@@ -15,6 +15,7 @@ from search_agent.search.benchmark import (
 )
 
 cli = typer.Typer(no_args_is_help=True)
+"""Typer command-line application exposing this module's commands."""
 
 
 @cli.command()

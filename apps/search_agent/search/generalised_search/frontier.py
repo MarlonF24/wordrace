@@ -21,7 +21,9 @@ from search_agent.search.generalised_search.contracts import (
 )
 
 type LinkBatch = dict[LookupWord, tuple[SearchLink, ...]]
+"""Neighbor links indexed by the normalized source words requested from a reader."""
 type Scores[T] = dict[T, float]
+"""Queue priorities indexed by the exact candidate objects that were scored."""
 
 
 @runtime_checkable
@@ -102,16 +104,14 @@ class FrontierView(Protocol):
 
 
 class ExpansionBatch(NamedTuple):
-    """Count expanded words independently of the children admitted from their links.
-
-    Attributes:
-        expanded_count: Number of source words whose links were requested,
-            including sources with no neighbors.
-        admitted_nodes: Children that strictly improved the stored path for
-            their word and met the admission cost limit."""
+    """Count expanded words independently of the children admitted from their links."""
 
     expanded_count: int
+    """Number of source words whose links were requested,
+    including sources with no neighbors."""
     admitted_nodes: tuple[SearchNode, ...]
+    """Children that strictly improved the stored path for
+    their word and met the admission cost limit."""
 
 
 class Frontier(FrontierView):
@@ -124,9 +124,20 @@ class Frontier(FrontierView):
     """
 
     def __init__(self, root_word: LookupWord, link_lookup: BoundLinkLookup) -> None:
-        """Seed discovered state without reading links, scoring, or queueing the root."""
+        """Record the root at cost zero without reading links or queueing it.
+
+        Args:
+            root_word: Normalized dictionary key at which this path begins.
+            link_lookup: Reader bound to the rules for this frontier. The two
+                search readers must use the same graph and edge costs.
+
+        Attach a scorer after both frontier objects exist. This lets a scorer
+        inspect either frontier while binding. A stationary frontier needs no
+        scorer because it contributes discovered paths but never expands.
+        """
         self._root_word = root_word
         self.link_lookup = link_lookup
+        """Reader whose constraints describe every permitted step from this root."""
         self._scorer: BoundScorer | None = None
         self._open: pqdict[LookupWord, float] = pqdict()
         self._best_by_word = {root_word: SearchNode(root_word, 0.0, 0)}
@@ -184,7 +195,15 @@ class Frontier(FrontierView):
     def _score_cutoff(
         self, continuation_cost_limit: float, fixed_target_score_limit: float | None
     ) -> float | None:
-        """Select the strongest applicable cutoff from the bound scorer's promises."""
+        """Translate scorer guarantees into an exclusive priority cutoff.
+
+        continuation_cost_limit reserves enough cost for another step. A score
+        at least that large proves the path cannot continue when score <= cost.
+        fixed_target_score_limit instead caps the complete solution. The caller
+        supplies it only when the reader relationship makes the scorer's
+        opposite-root estimate a lower bound for meeting solutions.
+        None means scores can order the queue without ruling out continuations.
+        """
 
         # A priority above the continuation cutoff also bounds accumulated cost when f <= g.
         if self.scorer.is_upper_bounded_by_current_cost:
@@ -200,9 +219,13 @@ class Frontier(FrontierView):
     ) -> tuple[SearchNode, ...]:
         """Record strict cost improvements below the supplied admission limit.
 
-        Remove an old OPEN entry immediately, so no queued priority can describe
-        an obsolete path while scoring or the algorithm's meeting checks run.
-        Return only the final cheapest improvement per word in this batch.
+        admission_cost_limit is exclusive. A path at that cost cannot improve
+        the current solution or satisfy the per-path limit. Among the remaining
+        nodes, retain only a strict improvement over the stored cost for its word.
+
+        Remove its old OPEN entry immediately. The algorithm checks the new path
+        for meetings before deciding whether to enqueue it. Return only the final
+        cheapest improvement per word in this batch.
         """
         admitted: dict[LookupWord, SearchNode] = {}
         for node in nodes:
@@ -228,11 +251,14 @@ class Frontier(FrontierView):
     ) -> None:
         """Score current admitted continuations and insert them without another await.
 
-        Terminal and boundary paths stay available for meetings. Missing scores or
+        Boundary paths stay available for meetings. Missing scores or
         NaN raise ValueError. Existing priorities are never refreshed merely because
         the frontier context changes.
-        """
 
+        nodes must already be recorded in best_by_word. Superseded nodes and
+        paths that cannot take another step are skipped. The two limits are
+        exclusive; see _score_cutoff for how their guarantees differ.
+        """
         # Exclude superseded batch entries as well as paths with no useful continuation.
         candidates = tuple(
             node
@@ -272,7 +298,6 @@ class Frontier(FrontierView):
         batch: list[SearchNode] = []
         while self._open and len(batch) < count:
             word, score = self._open.popitem()
-
             # All subsequent priorities fail too when the minimum exceeds a proven cutoff.
             if cutoff is not None and score >= cutoff:
                 self._open.clear()
@@ -294,7 +319,14 @@ class Frontier(FrontierView):
 
         expanded_count counts words whose links were requested, including dead ends.
         Admission uses its own limit because a child can complete a meeting even
-        when it cannot be expanded. Provider failures propagate to the search runner.
+        when it cannot be expanded. size=None reads the whole eligible queue;
+        otherwise read at most size words. See _score_cutoff for the two
+        continuation limits. Return every newly improved child for meeting
+        checks, including children that cannot take another step.
+
+        Provider failures propagate. A nonfinite edge cost, a cost below
+        MIN_EDGE_COST, or accumulated-cost overflow raises ValueError before
+        any children from that batch are admitted.
         """
         batch = self._pop_batch(
             size,
@@ -346,7 +378,6 @@ class Frontier(FrontierView):
         retained: list[tuple[LookupWord, float]] = []
         while self._open and len(retained) < limit:
             word, score = self._open.popitem()
-
             # Ordered priorities permit stopping at the first failed score bound.
             if cutoff is not None and score >= cutoff:
                 break

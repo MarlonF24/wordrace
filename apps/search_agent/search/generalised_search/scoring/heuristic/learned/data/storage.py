@@ -31,7 +31,9 @@ from torch.utils.data import (
 
 # Generic storage describes batch shape independently of any sampling implementation.
 type FeatureBatch = Float[t.Tensor, "batch_size n_features"]
+"""Floating-point feature rows with one column per model input."""
 type LabelBatch = Float[t.Tensor, " batch_size"]
+"""Floating-point labels aligned with feature rows."""
 
 
 def make_index_batch_sampler(
@@ -52,6 +54,7 @@ def make_index_batch_sampler(
 
 
 DATASET_FORMAT_VERSION = 3
+"""Version of the saved dataset archive layout checked when loading."""
 
 
 class DatasetArchive(BaseModel):
@@ -59,38 +62,41 @@ class DatasetArchive(BaseModel):
 
     model_config = ConfigDict(arbitrary_types_allowed=True, frozen=True, extra="forbid")
     kind: str
+    """Dataset contract identifier, such as cost_approximation."""
     format_version: Literal[3] = 3
+    """Version of the serialized dataset layout."""
     features: t.Tensor
+    """Feature tensor containing one row per example."""
     labels: t.Tensor
+    """Labels in the same example order as features."""
     feature_count: NonNegativeInt
+    """Expected number of numerical columns in each feature row."""
     input_schema: InputSchema | None
+    """Ordered feature meaning recorded with the tensors, or None when unspecified."""
 
 
 class NumericStats(NamedTuple):
-    """Summarize numeric values while separating NaN and infinity from usable data.
-
-    Attributes:
-        value_count: Total number of tensor values, after flattening all dimensions.
-        finite_count: Number of values that are neither NaN nor infinite.
-        nonfinite_count: Remaining values excluded from numeric calculations.
-        min: Smallest finite value, or None when no finite values exist.
-        max: Largest finite value, or None when no finite values exist.
-        mean: Arithmetic mean of finite values, or None for an empty finite set.
-        std: Sample standard deviation (n-1 denominator), with 0 for one finite value
-            and None for none. This differs from population residual deviation in
-            `training.CostMetrics`.
-        quantiles: Finite-value cutoffs keyed by fractions such as 0.5 for the median.
-            Empty when no finite values exist.
-    """
+    """Summarize numeric values while separating NaN and infinity from usable data."""
 
     value_count: int
+    """Total number of tensor values, after flattening all dimensions."""
     finite_count: int
+    """Number of values that are neither NaN nor infinite."""
     nonfinite_count: int
+    """Remaining values excluded from numeric calculations."""
     min: float | None
+    """Smallest finite value, or None when no finite values exist."""
     max: float | None
+    """Largest finite value, or None when no finite values exist."""
     mean: float | None
+    """Arithmetic mean of finite values, or None for an empty finite set."""
     std: float | None
+    """Sample standard deviation (n-1 denominator), with 0 for one finite value
+    and None for none. This differs from population residual deviation in
+    `training.CostMetrics`."""
     quantiles: dict[float, float]
+    """Finite-value cutoffs keyed by fractions such as 0.5 for the median.
+    Empty when no finite values exist."""
 
 
 class LabelDescription(NamedTuple):
@@ -98,63 +104,57 @@ class LabelDescription(NamedTuple):
 
     A sentinel is a label value with a special meaning rather than an ordinary
     numeric target. For cost datasets, -1 means unreachable.
-
-    Attributes:
-        stats: Numeric summary of all labels, including any sentinel value.
-        sentinel_label: Special marker being counted, or None if none is configured.
-        sentinel_count: Number of labels equal to the marker, or None without one.
-        sentinel_ratio: Fraction of all labels equal to the marker. Zero for an empty
-            dataset, or None when no marker is configured.
-        non_sentinel: Numeric summary excluding the special marker, or None when
-            no marker is configured.
     """
 
     stats: NumericStats
+    """Numeric summary of all labels, including any sentinel value."""
     sentinel_label: float | None = None
+    """Special marker being counted, or None if none is configured."""
     sentinel_count: int | None = None
+    """Number of labels equal to the marker, or None without one."""
     sentinel_ratio: float | None = None
+    """Fraction of all labels equal to the marker. Zero for an empty
+    dataset, or None when no marker is configured."""
     non_sentinel: NumericStats | None = None
+    """Numeric summary excluding the special marker, or None when
+    no marker is configured."""
 
 
 class FeatureDescription(NamedTuple):
-    """Describe the size and numeric validity of a complete feature tensor.
-
-    Attributes:
-        shape: All tensor dimensions, normally (examples, feature_count).
-        feature_count: Number of feature columns in each example.
-        finite_count: Number of individual numeric values that are finite.
-        nonfinite_count: Number of NaN or infinite values, counted across all rows
-            and columns. These are value counts, not counts of affected examples.
-    """
+    """Describe the size and numeric validity of a complete feature tensor."""
 
     shape: tuple[int, ...]
+    """All tensor dimensions, normally (examples, feature_count)."""
     feature_count: int
+    """Number of feature columns in each example."""
     finite_count: int
+    """Number of individual numeric values that are finite."""
     nonfinite_count: int
+    """Number of NaN or infinite values, counted across all rows
+    and columns. These are value counts, not counts of affected examples."""
 
 
 class TensorDatasetDescription(NamedTuple):
-    """Combine dataset identity, size, and optional numeric diagnostics.
-
-    Attributes:
-        kind: Dataset-type identifier written by MapTensorDataset.save, such as
-            cost_approximation. It distinguishes different feature/label contracts.
-        examples: Number of feature/label rows.
-        feature_count: Number of input values per example.
-        labels: Numeric and optional sentinel-class summary from LabelDescription.
-        features: Full feature-tensor validity summary, or None when that potentially
-            expensive scan was not requested.
-    """
+    """Combine dataset identity, size, and optional numeric diagnostics."""
 
     kind: str
+    """Dataset-type identifier written by MapTensorDataset.save, such as
+    cost_approximation. It distinguishes different feature/label contracts."""
     examples: int
+    """Number of feature/label rows."""
     feature_count: int
+    """Number of input values per example."""
     labels: LabelDescription
+    """Numeric and optional sentinel-class summary from LabelDescription."""
     features: FeatureDescription | None = None
+    """Full feature-tensor validity summary, or None when that potentially
+    expensive scan was not requested."""
 
 
 type TensorSample = tuple[Float[t.Tensor, " n_features"], Float[t.Tensor, ""]]
+"""One feature vector paired with its scalar label."""
 type TensorIndexBatch = Sequence[int] | slice | t.Tensor | np.ndarray
+"""Row indices or a slice used to fetch a batch from a tensor dataset."""
 
 
 def describe_numeric_tensor(values: t.Tensor) -> NumericStats:
@@ -211,22 +211,19 @@ def describe_numeric_tensor(values: t.Tensor) -> NumericStats:
 class MapTensorDataset[TF: FeatureBatch, TL: LabelBatch](Dataset[TensorSample]):
     """Store aligned feature and label tensors with row or batch indexing.
 
-    Attributes:
-        KIND: Dataset-type identifier checked when reading a saved tensor file.
-            Subclasses provide their own value when their feature contract differs.
-        SENTINEL_LABEL: Optional special label value, such as -1 for unreachable.
-            Summary/plot methods use it by default. None treats all labels numerically.
-        features: Float32 matrix (examples, feature_columns).
-        labels: Float32 labels aligned to the first dimension of features.
-
     Example:
         dataset[3] returns one feature vector and one label. dataset[2:5] returns
         three feature rows and their three labels without per-row collation.
     """
 
     INPUT_SCHEMA: ClassVar[InputSchema | None] = None
+    """Expected input layout for this dataset class, or None when subclasses define it."""
     KIND = "base_map_dataset"
+    """Dataset-type identifier checked when reading a saved tensor file.
+    Subclasses provide their own value when their feature contract differs."""
     SENTINEL_LABEL: float | None = None
+    """Optional special label value, such as -1 for unreachable.
+    Summary/plot methods use it by default. None treats all labels numerically."""
 
     @classmethod
     def validate_feature_count(cls, feature_count: int) -> None:
@@ -255,7 +252,9 @@ class MapTensorDataset[TF: FeatureBatch, TL: LabelBatch](Dataset[TensorSample]):
 
         # Persist tensors in the dtype expected by PyTorch modules and losses.
         self.features: TF = cast(TF, features.to(dtype=t.float32))
+        """Float32 matrix (examples, feature_columns)."""
         self.labels: TL = cast(TL, labels.to(dtype=t.float32))
+        """Float32 labels aligned to the first dimension of features."""
 
     def __len__(self) -> int:
         """Return the number of examples in the dataset."""
@@ -513,8 +512,11 @@ class MapCostDataset(MapTensorDataset[CostFeatureBatch, CostLabelBatch]):
     """
 
     KIND = "cost_approximation"
+    """Saved dataset identifier for remaining-path-cost examples."""
     SENTINEL_LABEL = UNREACHABLE_COST_LABEL
+    """Negative label marking unreachable pairs rather than a numeric path cost."""
     INPUT_SCHEMA: ClassVar[InputSchema | None] = InputSchema()
+    """Base feature layout required by remaining-path-cost examples."""
 
     @classmethod
     def validate_feature_count(cls, feature_count: int) -> None:

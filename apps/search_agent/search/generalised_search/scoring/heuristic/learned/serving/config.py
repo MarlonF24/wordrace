@@ -16,16 +16,13 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.features.g
 
 
 class SavedFile(BaseModel):
-    """Locate a file and verify that it has the contents selected for serving.
-
-    Attributes:
-        path: Absolute path, or path relative to the containing manifest file.
-        sha256: SHA-256 digest of the complete file, written during preparation.
-    """
+    """Locate a file and verify that it has the contents selected for serving."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     path: Path
+    """Absolute path, or path relative to the containing manifest file."""
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    """SHA-256 digest of the complete file, written during preparation."""
 
     def resolve(self, manifest_dir: Path) -> Path:
         """Resolve the path and reject contents that differ from the manifest."""
@@ -36,22 +33,19 @@ class SavedFile(BaseModel):
 
 
 class ServingManifest(BaseModel):
-    """Record one model and the rule-independent assets that supply its inputs.
-
-    Attributes:
-        format_version: Version of the general-serving manifest schema.
-        model: Neural bundle, including the semantic names of its input columns.
-        nodes: Vertex-ID/word Parquet shared by all feature tables.
-        tables: Checksummed raw/lemma background and tagged adjacency files.
-        search: Selected regular/Collide ordering for this one fitted model.
-        features: Reference count and use of exact rule-filtered local measurements.
-            None describes the rule-only baseline and requires no graph inputs.
-    """
+    """Record one model and the rule-independent assets that supply its inputs."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     format_version: Literal[3] = 3
+    """Version of the general-serving manifest schema."""
     model: SavedFile
+    """Neural bundle, including the semantic names of its input columns."""
     nodes: SavedFile
+    """Vertex-ID/word Parquet shared by all feature tables."""
     tables: tuple[SavedFile, ...]
+    """Checksummed raw/lemma background and tagged adjacency files."""
     features: GraphFeatureSettings | None
+    """Reference count and use of exact rule-filtered local measurements.
+    None describes the rule-only baseline and requires no graph inputs."""
     search: SearchPolicies = Field(default_factory=SearchPolicies)
+    """Selected regular/Collide ordering for this one fitted model."""

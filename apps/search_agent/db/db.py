@@ -19,9 +19,11 @@ from search_agent.db.ML import driver_setup as ml_driver_setup
 from search_agent.environment import ENV
 
 ASYNC_ENGINE = create_async_engine(ENV.database_url(), echo=False, pool_pre_ping=True)
+"""Shared asynchronous PostgreSQL engine used by request-scoped sessions."""
 SYNC_ENGINE = create_engine(
     ENV.database_url(driver="psycopg2"), echo=False, pool_pre_ping=True
 )
+"""Shared synchronous PostgreSQL engine used by offline processing."""
 
 
 @event.listens_for(ASYNC_ENGINE.sync_engine, "connect")
@@ -54,4 +56,6 @@ def sync_driver_setup(
 
 
 ASYNC_SESSION_MAKER = async_sessionmaker(bind=ASYNC_ENGINE)
+"""Factory for asynchronous sessions; callers manage each session's lifetime."""
 SYNC_SESSION_MAKER = sessionmaker(bind=SYNC_ENGINE)
+"""Factory for synchronous sessions used by offline processing."""

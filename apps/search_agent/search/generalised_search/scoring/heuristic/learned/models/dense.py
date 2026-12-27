@@ -29,22 +29,17 @@ class DenseCostNetwork(nn.Module):
     A shared sequence processes each row, then separate heads produce the two
     CostPredictionBatch outputs. The default width and parameter names must match the
     tensors stored in plain serving-weight files.
-
-    Attributes:
-        SHARED_WIDTH_FLOOR: Stop halving shared-layer widths once a width is at most
-            this threshold. A final width can therefore be smaller than the threshold.
-        HEAD_WIDTH_FLOOR: Corresponding stopping threshold for prediction-head widths.
-        WIDTH_SHRINK_FACTOR: Divisor used when creating the next narrower hidden layer.
-        OUTPUT_WIDTH: One scalar output per head and example.
-        model: Shared feature-processing layers.
-        cost_head: Layers producing the remaining-cost estimate.
-        reachable_head: Layers producing the raw reachability logit.
     """
 
     SHARED_WIDTH_FLOOR = 256
+    """Stop halving shared-layer widths once a width is at most
+    this threshold. A final width can therefore be smaller than the threshold."""
     HEAD_WIDTH_FLOOR = 64
+    """Corresponding stopping threshold for prediction-head widths."""
     WIDTH_SHRINK_FACTOR = 2
+    """Divisor used when creating the next narrower hidden layer."""
     OUTPUT_WIDTH = 1
+    """One scalar output per head and example."""
 
     def __init__(self, input_feature_count: int = COST_FEATURE_COUNT) -> None:
         """Construct dense layers for a declared feature width.
@@ -63,12 +58,15 @@ class DenseCostNetwork(nn.Module):
 
         # Attribute names are part of the persisted state-dict key layout.
         self.model = self._mlp(input_feature_count, shared_widths)
+        """Shared feature-processing layers."""
         self.cost_head = self._mlp(
             shared_output_width, [*head_widths[1:], self.OUTPUT_WIDTH]
         )
+        """Layers producing the remaining-cost estimate."""
         self.reachable_head = self._mlp(
             shared_output_width, [*head_widths[1:], self.OUTPUT_WIDTH]
         )
+        """Layers producing the raw reachability logit."""
 
     @classmethod
     def _halving_widths(cls, input_width: int, floor: int) -> list[int]:
@@ -115,25 +113,24 @@ class DenseCostNetwork(nn.Module):
 
 
 class DenseCostModel(NeuralCostModel[DenseMLPSettings]):
-    """Apply the dense network to the input columns selected by DenseMLPSettings.
-
-    Attributes:
-        settings: Architecture and feature choices saved with the model's weights.
-        columns: Retained indices in the complete input row, on the model's device.
-        input_width: Number of retained numeric inputs.
-        network: DenseCostNetwork predicting the route cost and reachability.
-    """
+    """Apply the dense network to the input columns selected by DenseMLPSettings."""
 
     columns: Tensor
+    """Retained indices in the complete input row, on the model's device."""
 
     def __init__(self, settings: DenseMLPSettings) -> None:
-        """Construct dense layers at the width implied by the selected input columns."""
+        """Construct dense layers at the width implied by the selected input columns.
+
+        Args:
+            settings: Architecture and feature choices saved with the model's weights."""
         # Preserve the input layout even when an experiment removes selected features.
         super().__init__(settings)
         columns = selected_columns(settings)
         self.register_buffer("columns", torch.tensor(columns), persistent=False)
         self.input_width = len(columns)
+        """Number of retained numeric inputs."""
         self.network = DenseCostNetwork(input_feature_count=self.input_width)
+        """DenseCostNetwork predicting the route cost and reachability."""
 
     def forward(self, features: Tensor) -> CostPredictionBatch:
         """Predict complete base-plus-graph rows after applying the recorded selection."""

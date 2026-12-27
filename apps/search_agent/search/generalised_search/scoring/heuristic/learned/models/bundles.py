@@ -40,6 +40,7 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.models.res
 )
 
 type NeuralModel = DenseCostModel | ResidualCostModel | EndpointCostModel | IQECostModel
+"""Supported neural cost-model implementations accepted by artifact export and loading."""
 
 
 def build_model(settings: ModelSettings) -> NeuralModel:
@@ -59,20 +60,17 @@ def build_model(settings: ModelSettings) -> NeuralModel:
 
 
 class NeuralArtifact(BaseModel):
-    """Store current model settings, input meaning and trained tensors together.
-
-    Attributes:
-        format_version: Version of this artifact's field definitions.
-        model_settings: Family-specific settings needed to reconstruct the layers.
-        input_schema: Meaning and order of all columns supplied during training.
-        state_dict: PyTorch parameter names and tensors, using PyTorch's own format.
-    """
+    """Store current model settings, input meaning and trained tensors together."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
     format_version: Literal[5] = 5
+    """Version of this artifact's field definitions."""
     model_settings: ModelSettings
+    """Family-specific settings needed to reconstruct the layers."""
     input_schema: InputSchema
+    """Meaning and order of all columns supplied during training."""
     state_dict: dict[str, torch.Tensor]
+    """PyTorch parameter names and tensors, using PyTorch's own format."""
 
 
 def export_model(

@@ -22,10 +22,15 @@ COLLIDE_FORBIDDEN_POS = frozenset(
         WinkPosTag.SCONJ,
     }
 )
+"""Function-word POS tags excluded from Collide moves."""
 ALL_POS = frozenset(WinkPosTag)
+"""Every supported token POS tag."""
 COLLIDE_AVAILABLE_POS = ALL_POS.difference(COLLIDE_FORBIDDEN_POS)
+"""POS tags permitted in the standard Collide rule profile."""
 GLOSSES_ONLY = frozenset({SelectableLexicalKey.GLOSSES})
+"""Rule mask selecting definition-text links."""
 ALL_LEXICAL_FIELDS = frozenset(SelectableLexicalKey)
+"""Rule mask selecting every supported dictionary field."""
 
 
 def game_profiles() -> dict[str, EdgeConstraints]:

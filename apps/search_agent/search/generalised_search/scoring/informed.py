@@ -32,7 +32,13 @@ class _HeuristicBinding(BoundScorer):
         formula: Callable[[float, int, float], float],
         lower_bound: bool,
     ) -> None:
+        """Retain the prepared heuristic, candidate formula, and total-cost guarantee."""
         self.heuristic, self.formula, self.lower_bound = heuristic, formula, lower_bound
+        """heuristic: Remaining-cost predictor prepared for one fixed target and rule set.
+
+        formula: Function combining candidate cost, move count, and the heuristic estimate.
+
+        lower_bound: Whether this formula preserves the prepared heuristic's total-cost guarantee."""
 
     async def __call__(self, nodes: Collection[SearchNode]) -> Scores[SearchNode]:
         """Predict distinct words once and associate estimates with their path nodes."""
@@ -51,7 +57,9 @@ class HeuristicScorer(InformedScorer):
     """Prepare h(word, opposite_root) and apply a candidate-metric formula."""
 
     def __init__(self, heuristic: Heuristic) -> None:
+        """Retain a heuristic provider for separate binding to each frontier's rules and opposite root."""
         self.heuristic = heuristic
+        """Provider prepared for the opposite root under each owning frontier's rules."""
 
     @abstractmethod
     def score_metrics(
@@ -108,6 +116,7 @@ class AStarScorer(HeuristicScorer):
                 one may favor fast progress over finding the cheapest route."""
         super().__init__(heuristic)
         self.heuristic_weight = heuristic_weight
+        """Finite positive multiplier of the remaining-cost estimate; values above one can sacrifice cheapest-route guarantees."""
 
     def score_metrics(
         self, candidate_cost: float, candidate_depth: int, heuristic_score: float

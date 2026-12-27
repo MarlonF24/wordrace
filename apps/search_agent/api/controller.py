@@ -75,41 +75,36 @@ def _build_search_algorithm() -> SearchAlgorithms:
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
-    """Prepare the selected backend when serving starts, rather than at import."""
+    """Prepare the selected search algorithm when serving starts, rather than at import."""
     application.state.search_algorithm = _build_search_algorithm()
     yield
 
 
 app = FastAPI(lifespan=lifespan)
+"""HTTP application that prepares the selected search algorithm during startup."""
 
 
 class HealthResponse(BaseModel):
-    """Indicate that the HTTP process can answer a health request.
-
-    Attributes:
-        status: Fixed "ok" value. It does not certify PostgreSQL access, graph files,
-            model availability, or that a route search would succeed.
-    """
+    """Indicate that the HTTP process can answer a health request."""
 
     status: Literal["ok"] = "ok"
+    """Fixed "ok" value. It does not certify PostgreSQL access, graph files,
+    model availability, or that a route search would succeed."""
 
 
 class SearchRequest(BaseModel):
-    """Request a route using persisted game endpoints and legal-link rules.
-
-    Attributes:
-        start: Initial word for the first lane. LookupWord converts it to lowercase.
-            The game resolves its base form before requesting when needed.
-        target: Destination in regular mode, or initial word of the second lane in
-            collide mode. LookupWord converts it to lowercase. It is not necessarily
-            the meeting word in collide mode.
-        constraints: Which displayed/base-form links, dictionary sections, and token
-            parts of speech may be followed. See `EdgeConstraints` for their meaning.
-    """
+    """Request a route using persisted game endpoints and legal-link rules."""
 
     start: LookupWord
+    """Initial word for the first lane. LookupWord converts it to lowercase.
+    The game resolves its base form before requesting when needed."""
     target: LookupWord
+    """Destination in regular mode, or initial word of the second lane in
+    collide mode. LookupWord converts it to lowercase. It is not necessarily
+    the meeting word in collide mode."""
     constraints: EdgeConstraints
+    """Which displayed/base-form links, dictionary sections, and token
+    parts of speech may be followed. See `EdgeConstraints` for their meaning."""
 
 
 @app.get("/health", include_in_schema=False)

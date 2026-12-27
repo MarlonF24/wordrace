@@ -37,24 +37,22 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.training.o
 from torch import Tensor
 
 type TensorBatch = tuple[Tensor, ...]
+"""Feature and label tensors passed together to a training or evaluation step."""
 
 
 class CheckpointSettings(BaseModel):
-    """Validate the project-specific metadata stored by Lightning.
-
-    Attributes:
-        recipe: Optimization and execution settings used for the saved training run.
-        identity: Dataset hashes, column names and partition settings.
-        model_settings: Current family settings validated by the architecture discriminator.
-        model_settings_version: Version of the model settings saved in this checkpoint.
-        objective: Rules combining cost and reachability errors during training.
-    """
+    """Validate the project-specific metadata stored by Lightning."""
 
     recipe: TrainingSettings
+    """Optimization and execution settings used for the saved training run."""
     identity: ExperimentIdentity
+    """Dataset hashes, column names and partition settings."""
     model_settings: ModelSettings
+    """Current family settings validated by the architecture discriminator."""
     model_settings_version: Literal[4] = 4
+    """Version of the model settings saved in this checkpoint."""
     objective: ObjectiveSettings
+    """Rules combining cost and reachability errors during training."""
 
     @field_validator("model_settings", mode="before")
     @classmethod
@@ -64,20 +62,7 @@ class CheckpointSettings(BaseModel):
 
 
 class CostTask(LightningModule):
-    """Connect a configured model and loss to Lightning's training lifecycle.
-
-    Attributes:
-        recipe: Optimizer, epoch, device, and randomness settings.
-        identity: Dataset hashes, input-column names, and partition settings checked
-            when a full checkpoint is loaded.
-        model_settings: Settings used to build `model`.
-        objective_settings: Settings used to build `loss`.
-        model: `models.bundles.NeuralModel` producing cost and reachability outputs.
-        loss: `objectives.CostObjective` combining the two training errors.
-        validation_metrics: Accumulated statistics for choosing a checkpoint.
-        test_metrics: Separate statistics for final assessment. These do not select
-            the checkpoint.
-    """
+    """Connect a configured model and loss to Lightning's training lifecycle."""
 
     def __init__(
         self,
@@ -99,6 +84,9 @@ class CostTask(LightningModule):
         """
         super().__init__()
         self.model_settings, self.objective_settings = model_settings, objective
+        """model_settings: Settings used to build `model`.
+
+        objective_settings: Settings used to build `loss`."""
         self.save_hyperparameters(
             CheckpointSettings(
                 recipe=recipe,
@@ -108,9 +96,19 @@ class CostTask(LightningModule):
             ).model_dump(mode="json")
         )
         self.recipe, self.identity = recipe, identity
+        """recipe: Optimizer, epoch, device, and randomness settings.
+
+        identity: Dataset hashes, input-column names, and partition settings checked
+        when a full checkpoint is loaded."""
         self.model = build_model(model_settings)
+        """`models.bundles.NeuralModel` producing cost and reachability outputs."""
         self.loss = CostObjective(objective, weights)
+        """`objectives.CostObjective` combining the two training errors."""
         self.validation_metrics, self.test_metrics = CostMetrics(), CostMetrics()
+        """validation_metrics: Accumulated statistics for choosing a checkpoint.
+
+        test_metrics: Separate statistics for final assessment. These do not select
+        the checkpoint."""
 
     def forward(self, features: Tensor) -> CostPredictionBatch:
         """Predict one cost and reachability logit for each input row.

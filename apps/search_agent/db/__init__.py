@@ -22,7 +22,9 @@ from search_agent.db.ML.schema import (
 )
 
 NUM_SELECTABLE_LEXICAL_KEYS = len(SelectableLexicalKey)
+"""Number of selectable dictionary fields, in SelectableLexicalKey declaration order."""
 NUM_WINK_POS_TAGS = len(WinkPosTag)
+"""Number of token POS tags, in WinkPosTag declaration order."""
 
 __all__ = [
     "EMBEDDINGS_INDEX_NAME",

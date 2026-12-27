@@ -40,22 +40,19 @@ from search_agent.search.generalised_search.frontier import Frontier
 from search_agent.search.generalised_search.link_lookup.contracts import LinkLookup
 from search_agent.search.generalised_search.scoring import Scorer, UniformCostScorer
 
-
 # Estimates compare traversal work, independently of the cost of a game move.
 type WorkEstimate = Callable[[Collection[str]], int]
+"""Estimate expansion work for queued words; both frontier callbacks must use the same units."""
 
 
 class SearchNodePair(NamedTuple):
-    """Pair paths reached from the start and target roots.
-
-    Attributes:
-        start: Path node reached from the start root.
-        target: Path node reached from the target root. At a meeting, both nodes
-            refer to the same word. The initial roots may be different words.
-    """
+    """Pair paths reached from the start and target roots."""
 
     start: SearchNode
+    """Path node reached from the start root."""
     target: SearchNode
+    """Path node reached from the target root. At a meeting, both nodes
+    refer to the same word. The initial roots may be different words."""
 
     @property
     def cost(self) -> float:
@@ -64,16 +61,13 @@ class SearchNodePair(NamedTuple):
 
 
 class FrontierPair(NamedTuple):
-    """Keep the discovered paths and expansion queues for two search roots.
-
-    Attributes:
-        start_frontier: Frontier whose paths begin at the game's start word.
-        target_frontier: Frontier rooted at the target word. Its reader determines whether
-            paths follow outgoing links or predecessors in the original graph.
-    """
+    """Keep the discovered paths and expansion queues for two search roots."""
 
     start_frontier: Frontier
+    """Frontier whose paths begin at the game's start word."""
     target_frontier: Frontier
+    """Frontier rooted at the target word. Its reader determines whether
+    paths follow outgoing links or predecessors in the original graph."""
 
     def opposite(self, frontier: Frontier) -> Frontier:
         """Return the frontier rooted at the other endpoint."""
@@ -85,20 +79,23 @@ class FrontierPair(NamedTuple):
 
 
 class FrontierSelection(Enum):
-    """Choose which nonempty lane expands next.
+    """Choose which frontier may expand and how to select its next turn.
 
-    START expands only the start_frontier lane, keeping the target_frontier stationary.
-    LOWEST_SCORE compares the lanes' best_meeting queued scores, alternating on ties.
-    ALTERNATE takes turns while both lanes have work.
-    LEAST_WORK compares the configured estimates for their queued words.
+    A lane is a path grown from one of the two roots. START keeps the target
+    stationary. The other policies allow both lanes to grow.
     """
 
     START = auto()
+    """Expand the start frontier while retaining the target root for meetings."""
     LOWEST_SCORE = auto()
+    """Choose the smaller queued priority; alternate when the priorities tie."""
     ALTERNATE = auto()
+    """Take turns while both frontiers still have queued words."""
     LEAST_WORK = auto()
+    """Choose the frontier with less estimated work across its queued words."""
 
     def active_frontiers(self, frontiers: FrontierPair) -> tuple[Frontier, ...]:
+        """Return the frontiers this policy permits to expand during the search."""
         return (
             (frontiers.start_frontier,)
             if self is FrontierSelection.START
@@ -107,41 +104,23 @@ class FrontierSelection(Enum):
 
 
 class GeneralisedShortestPathSearch:
-    """Find meetings between two searches using configurable readers and ordering.
+    """Grow paths from two roots and report each cheaper shared-word meeting.
 
-    Attributes:
-        scorer: Order candidate paths within each lane.
-        start_lookup: Reader for the start_frontier lane.
-        target_lookup: Reader for the target_frontier lane. Directed search requires
-            predecessors in the same graph. Collide requires successors.
-        frontier_selection: Rule for choosing the next lane.
-        remaining_cost_bound: Bound the cost of any still undiscovered solution
-            from the pending queues. See FrontierPair.forward_reverse_cost_bound
-            for reverse-graph assumptions. The default minimum also supports
-            two outgoing Collide readers.
-            Applied only when the scorer declares a suitable bound and queues
-            are unrestricted.
-        start_work: Estimate of work to expand the start_frontier lane's queued words.
-        target_work: Corresponding estimate for the target_frontier lane. Defaults count words.
-        stop_when_either_lane_exhausted: For two active lanes, end when one complete
-            lane is exhausted. START always follows its own queue. This
-            is valid for forward/reverse traversal of the same graph.
-        queue_limit: Maximum queued words retained per lane, or None for all.
-        batch_size: Maximum words read together, or None for the complete queue.
-        max_cost: Exclusive maximum combined cost of a returned meeting.
-        max_lane_cost: Exclusive maximum cost of either individual path.
-        solution_callback: Called once when the first solution is published.
-        max_solutions: Maximum number of strictly improving meetings to publish,
-            or None to continue until the queues or resource limits are exhausted.
-            The first answer counts as one. Equal-cost and worse meetings are
-            discarded, and each expansion batch publishes at most one answer.
-            A finite value can stop before the cheapest meeting is proved.
+    Each frontier records the cheapest path it has discovered to each word.
+    The selection policy chooses a frontier, its reader supplies neighbors,
+    and its scorer orders the resulting paths. A solution joins paths that
+    reach the same word. The readers determine how those paths can be used:
+    outgoing/incoming finds regular routes; outgoing/outgoing finds Collide
+    meetings. Both readers must use the same graph and edge costs.
 
+    Scores can always guide ordering. They prune work only when their declared
+    guarantees and the two readers' rules justify a cost bound. Trimming a queue
+    can discard useful paths, so a finite queue limit sacrifices completeness.
+    Resource limits and stopping after a fixed number of solutions can also
+    leave a cheaper route undiscovered.
 
-    max_cost bounds the complete route exclusively. max_lane_cost bounds either
-    lane independently. Limits count move costs, with each dictionary move costing 1.
-    A one-way search keeps the target_frontier as a discovered node and selects only START.
-    Use one_way(), collide(), directed() or bidirectional_uniform_cost() for standard configurations.
+    Use one_way(), collide(), directed(), or bidirectional_uniform_cost() for
+    common configurations. All use the same traversal loop.
     """
 
     @validate_call(config=CALL_VALIDATION)
@@ -161,19 +140,53 @@ class GeneralisedShortestPathSearch:
         max_lane_cost: PositiveFloat = math.inf,
         solution_callback: Callable[[], None] | None = None,
     ) -> None:
-        """Configure traversal directly, checking the assumptions needed by layer scheduling."""
+        """Configure readers, ordering, and limits without preparing a search.
+
+        Args:
+            scorer: Factory bound separately to each active frontier.
+            start_lookup: Reader for paths from the start root.
+            target_lookup: Reader for paths from the target root. It must use
+                the same graph and edge costs as start_lookup.
+            frontier_selection: Which frontiers can expand and how turns are chosen.
+            start_work: Estimate the work of reading the start queue. Used only
+                by LEAST_WORK. The default counts queued words; an array reader's
+                estimate_work counts stored links. Both callbacks must use the
+                same units. These estimates affect scheduling, never route cost.
+            target_work: Corresponding estimate for the target queue.
+            max_solutions: Stop after this many strictly improving answers,
+                including the first answer. None allows further improvements.
+            queue_limit: Keep at most this many queued words per frontier.
+                None keeps every eligible word.
+            batch_size: Maximum words read per turn. None reads the whole chosen
+                queue, subject to the remaining expansion allowance.
+            max_cost: Exclusive limit on the combined cost of both meeting paths.
+            max_lane_cost: Exclusive limit on each path independently.
+            solution_callback: Called once when the first solution is published.
+        """
         self.scorer = scorer
+        """Factory that prepares priorities and guarantees for each active frontier."""
         self.start_lookup = start_lookup
+        """Provider of legal steps from the start root."""
         self.target_lookup = target_lookup
+        """Provider of legal steps from the target root, using the same graph."""
         self.frontier_selection = frontier_selection
+        """Policy that chooses which frontier expands next."""
         self.start_work = start_work
+        """Estimate the start queue's expansion work for LEAST_WORK scheduling."""
         self.target_work = target_work
+        """Estimate the target queue's expansion work in the same units as start_work."""
         self.queue_limit = queue_limit
+        """Maximum queued words per frontier; None retains all eligible words."""
         self.batch_size = batch_size
+        """Maximum words read per turn; None permits the whole chosen queue."""
         self.max_cost = max_cost
+        """Exclusive limit on the sum of the two meeting-path costs."""
         self.max_lane_cost = max_lane_cost
+        """Exclusive limit on either individual meeting-path cost."""
         self.solution_callback = solution_callback
+        """Observer called when the first solution is published, if supplied."""
         self.max_solutions = max_solutions
+        """Maximum strictly improving answers, or None to continue searching."""
 
     @classmethod
     def one_way(
@@ -261,9 +274,10 @@ class GeneralisedShortestPathSearch:
     ) -> GeneralisedShortestPathSearch:
         """Follow successors and predecessors, using score ordering and retaining improvements.
 
-        Both readers must describe the same graph and legal-link rules. A scorer
-        can guide either lane's ordering. Queue scores are not used as bounds on
-        a complete route, so correctness does not assume an admissible heuristic.
+        Both readers must describe the same graph and legal-link rules. Scores
+        guide ordering; declared lower bounds can also prune work because each
+        reader can reverse the other reader's paths. An arbitrary scorer remains
+        usable without declaring any bound.
         """
         return cls(
             scorer,
@@ -336,7 +350,6 @@ class GeneralisedShortestPathSearch:
         Caller cancellation and lookup failures, including their TimeoutError,
         propagate normally.
         """
-
         # Retain results outside traversal so interrupting its next await cannot lose them.
         best_solution: SearchNodePair | None = None
         solution_count = 0
@@ -353,7 +366,6 @@ class GeneralisedShortestPathSearch:
                         if best_solution is None and self.solution_callback is not None:
                             self.solution_callback()
                         best_solution = solution
-
                         # The generator publishes its first answer and cheaper replacements.
                         # Counting equal or worse meetings would not measure useful answers.
                         solution_count += 1
@@ -363,7 +375,7 @@ class GeneralisedShortestPathSearch:
                         ):
                             break
             except TimeoutError:
-                # Check that the error was raised by the local timer here and not something else
+                # Provider timeouts must reach the caller; only our own deadline ends traversal.
                 if not timer.expired():
                     raise
 
@@ -405,14 +417,12 @@ class GeneralisedShortestPathSearch:
             if frontier
         ]
         if not available:
-            # Directed search needs both sides to remain reachable. Collide can keep
-            # finding meetings against the completed side's already discovered words.
             return None
         if len(available) == 1:
             return available[0]
 
+        # Lane selection is independent of node scoring within the chosen lane.
         if self.frontier_selection is FrontierSelection.ALTERNATE:
-            # Lane selection is independent of node scoring within the chosen lane.
             return frontiers.opposite(previous)
         if self.frontier_selection is FrontierSelection.LEAST_WORK:
             start_work = self.start_work(frontiers.start_frontier.queued_words)
@@ -423,6 +433,7 @@ class GeneralisedShortestPathSearch:
                 else frontiers.start_frontier
             )
 
+        # Equal priorities alternate so neither frontier monopolizes equal-score work.
         if (
             frontiers.start_frontier.minimum_queue_score
             == frontiers.target_frontier.minimum_queue_score
@@ -449,6 +460,25 @@ class GeneralisedShortestPathSearch:
         active: tuple[Frontier, ...],
         fixed_target_frontiers: frozenset[Frontier],
     ) -> float:
+        """Bound the cost of any solution still requiring expansion.
+
+        A fixed-root score bounds the whole solution when this reader can reverse
+        the other lane. A stationary opposite root also satisfies that condition.
+        Each qualifying frontier supplies its own complete-solution bound; use
+        the largest of them, since adding them would count the route twice.
+
+        A scorer declaring is_upper_bounded_by_current_cost supplies priorities
+        no greater than the cost already spent. The minimum across all active
+        queues therefore bounds the cost of a new meeting in any traversal.
+        When each reader permits exactly the reversed steps of the other, an
+        undiscovered route must cross another edge between pending path prefixes.
+        Every shared discovered word has already been checked for a meeting.
+        The sum of the two scores plus MIN_EDGE_COST is then a stronger bound.
+
+        The caller must retain all route prefixes before using these queue-wide
+        bounds. A beam or a restrictive per-lane limit breaks that assumption.
+        Negative infinity means no useful score bound is available.
+        """
         bounds = [
             frontier.minimum_queue_score
             for frontier in fixed_target_frontiers
@@ -456,9 +486,11 @@ class GeneralisedShortestPathSearch:
             or frontier.scorer.is_upper_bounded_by_current_cost
         ]
 
+        # Any undiscovered meeting needs at least one further path expansion.
         if all(frontier.scorer.is_upper_bounded_by_current_cost for frontier in active):
             bounds.append(min(frontier.minimum_queue_score for frontier in active))
 
+            # Mutual reversal lets the two pending prefixes bound one connecting route.
             if len(active) == 2 and len(fixed_target_frontiers) == 2:
                 bounds.append(
                     sum(frontier.minimum_queue_score for frontier in active)
@@ -473,12 +505,24 @@ class GeneralisedShortestPathSearch:
     ) -> AsyncGenerator[SearchNodePair]:
         """Publish cheaper meetings before suspending to score their continuations.
 
-        Admission retains boundary meetings, while the stricter continuation
-        limit avoids expanding paths that cannot add another permitted move.
-        Every requested source consumes one shared expansion allowance.
+        Both roots are recorded before scoring begins. On each turn, select a
+        nonempty frontier, read a batch of its queued words, and check its newly
+        discovered paths against all words recorded by the opposite frontier.
+        Publish an improved meeting before awaiting scores for further work.
+
+        The admission limit keeps paths that can complete a meeting. Expansion
+        needs a stricter limit because another step costs at least MIN_EDGE_COST.
+        For example, with exclusive max_cost=8 and unit edges, a path costing 7
+        can finish a meeting but cannot usefully take another step.
+
+        max_expansions counts words whose links are requested across both
+        frontiers, including dead ends. Scores remain fixed in the queue until
+        a cheaper path to that word is discovered and scored again.
         """
         active = self.frontier_selection.active_frontiers(frontiers)
 
+        # Reversing the other lane turns a meeting into a route to its root.
+        # When that lane is stationary, the meeting itself must be at its root.
         fixed_target_frontiers = frozenset(
             frontier
             for frontier in active
@@ -491,7 +535,7 @@ class GeneralisedShortestPathSearch:
         previous = frontiers.target_frontier
         remaining = max_expansions
 
-        # All active roots exist before the first score call observes either view.
+        # Leave room for another step when queueing work. Retain all roots for meetings.
         solution_limit = self.max_cost
         admission_limit = min(solution_limit, self.max_lane_cost)
         continuation_limit = admission_limit - MIN_EDGE_COST
@@ -517,7 +561,7 @@ class GeneralisedShortestPathSearch:
                 if pending_bound >= best_meeting.cost:
                     return
 
-            # The algorithm alone translates complete-solution caps into path limits.
+            # A better meeting tightens both path limits, since costs are nonnegative.
             admission_limit = min(solution_limit, self.max_lane_cost)
             continuation_limit = admission_limit - MIN_EDGE_COST
             expansion = await frontier.expand_batch(

@@ -26,8 +26,11 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from search_agent.db.generated.dictionary import Words
 
 ML_SCHEMA_NAME = "ml"
+"""PostgreSQL schema containing semantic-vector tables."""
 EMBEDDINGS_INDEX_NAME = "idx_embeddings_embedding"
+"""Database index name used for approximate cosine-neighbor lookup."""
 EMBEDDING_DIMENSION = 384
+"""Number of float32 values in each stored language embedding."""
 
 
 class MLBase(DeclarativeBase, AsyncAttrs):
@@ -35,14 +38,7 @@ class MLBase(DeclarativeBase, AsyncAttrs):
 
 
 class Embeddings(MLBase):
-    """Associate one dictionary vocabulary key with its semantic vector.
-
-    Attributes:
-        word: Primary key referencing dictionary.words.word. Whitespace is allowed.
-        embedding: Float32 vector with EMBEDDING_DIMENSION values. The HNSW index
-            supports approximate cosine-neighbor queries; features also read the
-            vector directly.
-    """
+    """Associate one dictionary vocabulary key with its semantic vector."""
 
     __tablename__ = "embeddings"
     __table_args__ = (
@@ -58,9 +54,13 @@ class Embeddings(MLBase):
     )
 
     word: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    """Primary key referencing dictionary.words.word. Whitespace is allowed."""
     embedding: Mapped[npt.NDArray[np.float32]] = mapped_column(
         Vector(EMBEDDING_DIMENSION)
     )
+    """Float32 vector with EMBEDDING_DIMENSION values. The HNSW index
+    supports approximate cosine-neighbor queries; features also read the
+    vector directly."""
 
 
 @event.listens_for(MLBase.metadata, "before_create")

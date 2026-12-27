@@ -10,3 +10,4 @@ import logging
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("search_agent")
+"""Logger for messages emitted by this module."""

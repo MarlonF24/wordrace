@@ -25,16 +25,13 @@ from torch import Tensor, nn
 
 
 class PredictionHeads(nn.Module):
-    """Adapt named prediction outputs into the two-column tensor Captum expects.
-
-    Attributes:
-        model: Trained neural model whose weights are inspected without updates.
-    """
+    """Adapt named prediction outputs into the two-column tensor Captum expects."""
 
     def __init__(self, model: NeuralModel) -> None:
         """Store the already-trained model without changing its parameters."""
         super().__init__()
         self.model = model
+        """Trained neural model whose weights are inspected without updates."""
 
     def forward(self, features: Tensor) -> Tensor:
         """Keep the two outputs in a fixed order for per-head ablation.

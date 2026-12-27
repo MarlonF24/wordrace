@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 # The generated JSON is form -> dictionary field -> contextual POS -> token strings.
 type StoredLinks = dict[str, dict[str, dict[str, list[str]]]]
+"""Stored dictionary-field/POS link arrays read before applying traversal rules."""
 _STORED_LINKS = TypeAdapter(StoredLinks)
 
 
@@ -35,6 +36,7 @@ class BoundDatabaseLinkLookup(BoundLinkLookup):
     ) -> None:
         """Retain the request-scoped session and the rules used by every batch."""
         self.session = session
+        """Open database session used for every neighbor batch in this binding."""
         self._constraints = constraints
 
     @property
@@ -89,6 +91,7 @@ class DatabaseLinkLookup(LinkLookup):
     def __init__(self, session: AsyncSession) -> None:
         """Retain the session supplied by the request's assembly boundary."""
         self.session = session
+        """Caller-managed database session shared by rule-specific readers."""
 
     def bind_constraints(self, rules: EdgeConstraints) -> BoundDatabaseLinkLookup:
         return BoundDatabaseLinkLookup(

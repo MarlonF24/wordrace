@@ -8,21 +8,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 
 class CostPrediction(NamedTuple):
-    """Describe one ordered word pair.
-
-    Attributes:
-        cost: Estimated sum of move costs to the target. Training currently gives
-            every move cost 1, so predictions represent the number of moves.
-        reachable_probability: Estimated probability in [0, 1] that a route exists.
-    """
+    """Describe one ordered word pair."""
 
     cost: float
+    """Estimated sum of move costs to the target. Training currently gives
+    every move cost 1, so predictions represent the number of moves."""
     reachable_probability: float
+    """Estimated probability in [0, 1] that a route exists."""
 
 
 type TargetBoundCostPredictor = Callable[
     [Collection[LookupWord]], Awaitable[dict[LookupWord, CostPrediction]]
 ]
+"""Predict costs and reachability for source words against one already prepared target."""
 
 
 @runtime_checkable

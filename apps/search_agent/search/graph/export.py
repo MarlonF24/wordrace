@@ -194,6 +194,7 @@ def export_graph_for_gephi(output_dir: Path) -> None:
 
 
 cli = typer.Typer(no_args_is_help=True)
+"""Typer command-line application exposing this module's commands."""
 
 
 @cli.command("export")

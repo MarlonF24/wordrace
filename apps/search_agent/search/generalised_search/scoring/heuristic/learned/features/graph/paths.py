@@ -37,8 +37,10 @@ from search_agent.search.profiles import (
 
 # This value marks an absent path in uint16 storage. Longer paths remain unknown.
 ABSENT_PATH = np.iinfo(np.uint16).max
+"""Stored marker indicating that no bounded reference-path witness was recorded."""
 # Longer witnesses remain unknown, bounding offline propagation work.
 MAX_WITNESS_MOVES = 128
+"""Maximum number of moves recorded in each bounded reference-path witness."""
 
 
 def required_bits(
@@ -60,19 +62,16 @@ def required_bits(
 
 @dataclass
 class PathWitnesses:
-    """Map bounded reference paths for each dictionary vertex.
-
-    Attributes:
-        requirements: uint32 array indexed by vertex, word form, direction,
-            reference and construction graph. Direction 0 goes from reference to
-            word. Direction 1 goes from word to reference.
-        lengths: Matching uint16 path lengths, with ABSENT_PATH for missing paths.
-        references: Reference vertex IDs for raw and base-form graphs, in background order.
-    """
+    """Map bounded reference paths for each dictionary vertex."""
 
     requirements: np.ndarray
+    """uint32 array indexed by vertex, word form, direction,
+    reference and construction graph. Direction 0 goes from reference to
+    word. Direction 1 goes from word to reference."""
     lengths: np.ndarray
+    """Matching uint16 path lengths, with ABSENT_PATH for missing paths."""
     references: np.ndarray
+    """Reference vertex IDs for raw and base-form graphs, in background order."""
 
     @classmethod
     def load(cls, directory: Path) -> PathWitnesses:

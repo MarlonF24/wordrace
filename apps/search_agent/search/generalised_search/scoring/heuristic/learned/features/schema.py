@@ -19,35 +19,33 @@ from search_agent.search.contracts import EdgeDirection
 class FeatureGroup(StrEnum):
     """Name the regions of a numerical word-pair row.
 
-    Attributes:
-        CURRENT_EMBEDDING: Stored language vector of the source word.
-        TARGET_EMBEDDING: Stored language vector of the target word.
-        DIFFERENCE_VECTOR: Target vector minus source vector, value by value.
-        COSINE_SIMILARITY: Dot product divided by the product of vector lengths.
-        EUCLIDEAN_DISTANCE: Straight-line distance between the language vectors.
-        DOT_PRODUCT: Sum of the elementwise products of the language vectors.
-        LEMMATIZED: Flag indicating that clicked words lead to their base forms.
-        LEXICAL_FIELD_MASK: Enabled dictionary fields in SelectableLexicalKey order.
-        POS_MASK: Allowed parts of speech in WinkPosTag order.
-        TRAVERSAL_DIRECTION: One-hot traversal direction in EdgeDirection declaration order.
-        GRAPH_FEATURES: Appended graph measurements, whose width and ordered names
-            are supplied by InputSchema.graph_columns rather than the base layout.
-
     Values are stable names used in saved schemas and reports. Python code uses
     the enum members so misspelled feature names can be caught by the type checker.
     """
 
     CURRENT_EMBEDDING = "current_embedding"
+    """Stored language vector of the source word."""
     TARGET_EMBEDDING = "target_embedding"
+    """Stored language vector of the target word."""
     DIFFERENCE_VECTOR = "difference_vector"
+    """Target vector minus source vector, value by value."""
     COSINE_SIMILARITY = "cosine_similarity"
+    """Dot product divided by the product of vector lengths."""
     EUCLIDEAN_DISTANCE = "euclidean_distance"
+    """Straight-line distance between the language vectors."""
     DOT_PRODUCT = "dot_product"
+    """Sum of the elementwise products of the language vectors."""
     LEMMATIZED = "lemmatized"
+    """Flag indicating that clicked words lead to their base forms."""
     LEXICAL_FIELD_MASK = "lexical_field_mask"
+    """Enabled dictionary fields in SelectableLexicalKey order."""
     POS_MASK = "pos_mask"
+    """Allowed parts of speech in WinkPosTag order."""
     TRAVERSAL_DIRECTION = "traversal_direction"
+    """One-hot traversal direction in EdgeDirection declaration order."""
     GRAPH_FEATURES = "graph_features"
+    """Appended graph measurements, whose width and ordered names
+    are supplied by InputSchema.graph_columns rather than the base layout."""
 
 
 # Each group contributes these numbers of columns to one source/target feature row.
@@ -67,6 +65,7 @@ COST_FEATURE_WIDTHS: dict[FeatureGroup, int] = {
     FeatureGroup.POS_MASK: NUM_WINK_POS_TAGS,
     FeatureGroup.TRAVERSAL_DIRECTION: len(EdgeDirection),
 }
+"""Number of columns contributed by each base feature group, in storage order."""
 _feature_offsets = (0, *accumulate(COST_FEATURE_WIDTHS.values()))
 COST_FEATURE_SLICES: dict[FeatureGroup, slice] = {
     name: slice(start, stop)
@@ -74,39 +73,45 @@ COST_FEATURE_SLICES: dict[FeatureGroup, slice] = {
         COST_FEATURE_WIDTHS, _feature_offsets[:-1], _feature_offsets[1:], strict=True
     )
 }
+"""Column slices locating each base feature group within a complete input row."""
 COST_FEATURE_COUNT = sum(COST_FEATURE_WIDTHS.values())
+"""Number of columns in the base feature row before optional graph measurements."""
 # Serialize plain strings so tensor bundles remain readable with weights_only=True.
 COST_FEATURE_LAYOUT = tuple(
     (group.value, width) for group, width in COST_FEATURE_WIDTHS.items()
 )
+"""Ordered feature-group names and widths saved with model inputs."""
 TARGET_EMBEDDING_COLUMNS = COST_FEATURE_SLICES[FeatureGroup.TARGET_EMBEDDING]
+"""Slice locating the target word's language vector in a base input row."""
 GRAPH_SETTING_COLUMNS = slice(
     COST_FEATURE_SLICES[FeatureGroup.LEMMATIZED].start, COST_FEATURE_COUNT
 )
+"""Slice containing the word-form, dictionary-field, POS, and traversal-direction flags."""
 UNREACHABLE_COST_LABEL = -1.0
+"""Negative label reserved for pairs with no legal path."""
 # Shortest-path costs are non-negative, so negative labels are reserved for
 # unreachable pairs and can be masked out of cost-regression terms.
 REACHABLE_COST_LABEL_MIN = 0.0
+"""Lowest numeric label for a reachable pair; zero means identical endpoints."""
 
 # Shape strings describe tensor dimensions. A leading space keeps a single
 # dimension name from being interpreted as a Python type by static tools.
 type CostFeatureBatch = Float[t.Tensor, f"batch_size {COST_FEATURE_COUNT}"]
+"""Floating-point tensor of base feature rows in COST_FEATURE_LAYOUT order."""
 type CostLabelBatch = Float[t.Tensor, " batch_size"]
+"""One scalar path-cost label per example, including the unreachable sentinel."""
 
 
 class InputSchema(BaseModel):
-    """Record the numerical inputs supplied to a trained model.
-
-    Attributes:
-        base_groups: Ordered pairs of feature-group name and number of columns.
-            For example, the first pair describes the current word's language vector.
-        graph_columns: Names of the appended graph measurements in column order.
-            Reference-word identities are recorded by the serving manifest's index files.
-    """
+    """Record the numerical inputs supplied to a trained model."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     base_groups: tuple[tuple[str, int], ...] = COST_FEATURE_LAYOUT
+    """Ordered pairs of feature-group name and number of columns.
+    For example, the first pair describes the current word's language vector."""
     graph_columns: tuple[str, ...] = ()
+    """Names of the appended graph measurements in column order.
+    Reference-word identities are recorded by the serving manifest's index files."""
 
     def require_layout(self, graph_feature_count: int) -> None:
         """Reject a different base layout or an incorrect number of graph columns."""

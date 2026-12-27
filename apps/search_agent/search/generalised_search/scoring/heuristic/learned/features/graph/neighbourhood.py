@@ -15,19 +15,7 @@ from search_agent.search.graph.adjacency import TaggedNeighbours, allowed_tags
 
 
 class TargetNeighbourhood:
-    """Gather directed route evidence using immutable tagged adjacency arrays.
-
-    Attributes:
-        incoming: Relations grouped by destination word.
-        outgoing: Relations grouped by source word.
-        scan_limit: Maximum stored relations inspected per word and stored direction.
-        reverse_words: Maximum target predecessors expanded for three-move evidence.
-        NAMES: Ordered output columns. Two-move counts identify retained source
-            successors that link to the target. Three-move counts identify successors
-            that reach the target in one or two further moves. Coverage divides
-            those counts by the retained source or predecessor count. Completion
-            flags report whether every stored relation in the relevant scan was read.
-    """
+    """Gather directed route evidence using immutable tagged adjacency arrays."""
 
     NAMES = (
         "target_direct_route_found",
@@ -40,6 +28,11 @@ class TargetNeighbourhood:
         "target_predecessor_scan_complete",
         "target_reverse_expansion_complete",
     )
+    """Ordered output columns. Two-move counts identify retained source
+    successors that link to the target. Three-move counts identify successors
+    that reach the target in one or two further moves. Coverage divides
+    those counts by the retained source or predecessor count. Completion
+    flags report whether every stored relation in the relevant scan was read."""
 
     def __init__(
         self,
@@ -50,7 +43,13 @@ class TargetNeighbourhood:
     ) -> None:
         """Bind arrays and deterministic per-word/per-target work limits."""
         self.incoming, self.outgoing = incoming, outgoing
+        """incoming: Relations grouped by destination word.
+
+        outgoing: Relations grouped by source word."""
         self.scan_limit, self.reverse_words = scan_limit, reverse_words
+        """scan_limit: Maximum stored relations inspected per word and stored direction.
+
+        reverse_words: Maximum target predecessors expanded for three-move evidence."""
 
     def _read(
         self, adjacency: TaggedNeighbours, vertex: int, permitted: np.ndarray

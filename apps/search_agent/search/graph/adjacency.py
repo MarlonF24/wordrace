@@ -24,6 +24,7 @@ TAGGED_LAYOUT_FILENAME = "layout.json"
 
 # Tag axes follow NumPy row order. False is displayed form, True is base form.
 RELATION_TAG_SHAPE = (2, len(SelectableLexicalKey), len(WinkPosTag))
+"""Number of dictionary fields and POS tags represented by joint relation tags."""
 
 
 def allowed_tags(rules: EdgeConstraints) -> npt.NDArray[np.bool_]:
@@ -44,7 +45,9 @@ class TaggedAdjacencyLayout(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
     format_version: Literal[1] = 1
+    """Version of the saved tagged-adjacency array layout."""
     graph: GraphIdentity
+    """Identity of the graph from which these adjacency arrays were built."""
 
     @classmethod
     def read(cls, directory: Path) -> TaggedAdjacencyLayout:
@@ -58,19 +61,16 @@ class TaggedAdjacencyLayout(BaseModel):
 
 
 class TaggedNeighbours(NamedTuple):
-    """Store one traversal direction grouped by source vertex.
-
-    Attributes:
-        offsets: int64 boundaries, length vertex_count + 1; vertex v occupies
-            neighbours[offsets[v]:offsets[v + 1]].
-        neighbours: int32 IDs of adjacent vertices for each stored relation.
-        tags: uint16 joint relation codes aligned with neighbours. Several labels
-            can describe one neighbor; degree() counts that neighbor once.
-    """
+    """Store one traversal direction grouped by source vertex."""
 
     offsets: npt.NDArray[np.int64]
+    """int64 boundaries, length vertex_count + 1; vertex v occupies
+    neighbours[offsets[v]:offsets[v + 1]]."""
     neighbours: npt.NDArray[np.int32]
+    """int32 IDs of adjacent vertices for each stored relation."""
     tags: npt.NDArray[np.uint16]
+    """uint16 joint relation codes aligned with neighbours. Several labels
+    can describe one neighbor; degree() counts that neighbor once."""
 
     def degree(
         self, vertices: npt.NDArray[np.int64], allowed: npt.NDArray[np.bool_]

@@ -13,6 +13,7 @@ from sklearn.metrics.pairwise import cosine_similarity as pairwise_cosine_simila
 
 # Stabilize cosine division for absent or zero-length language vectors.
 COSINE_NORM_EPSILON = 1e-12
+"""Minimum vector-length denominator used to avoid division by zero in cosine similarity."""
 
 
 def write_pair_interactions(

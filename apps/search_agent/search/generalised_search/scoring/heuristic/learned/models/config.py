@@ -28,116 +28,95 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.features.g
 
 
 class FeatureInputs(BaseModel):
-    """Select groups from the common numerical input row.
-
-    Attributes:
-        language: Include endpoint language vectors, their difference and scalar similarities.
-        graph_feature_count: Number of graph columns appended after the base row.
-            Zero requires no graph inputs. Their ordered names and reference-word
-            identities are recorded and validated by the model's serving bundle.
-    """
+    """Select groups from the common numerical input row."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     language: bool = True
+    """Include endpoint language vectors, their difference and scalar similarities."""
     graph_feature_count: NonNegativeInt = 0
+    """Number of graph columns appended after the base row.
+    Zero requires no graph inputs. Their ordered names and reference-word
+    identities are recorded and validated by the model's serving bundle."""
 
 
 class EndpointProjection(BaseModel):
-    """Configure the numerical representations of source, target and context.
-
-    Attributes:
-        width: Number of values in each of the three projected representations.
-        include_graph: Include each word's own graph measurements alongside its
-            language vector. Shared measurements remain in the context representation.
-        shared_weights: Apply the same learned projection to source and target.
-            False learns separate projections for their different directed-route roles.
-    """
+    """Configure the numerical representations of source, target and context."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     width: PositiveInt = 128
+    """Number of values in each of the three projected representations."""
     include_graph: bool = False
+    """Include each word's own graph measurements alongside its
+    language vector. Shared measurements remain in the context representation."""
     shared_weights: bool = True
+    """Apply the same learned projection to source and target.
+    False learns separate projections for their different directed-route roles."""
 
 
 class AttentionLayers(BaseModel):
-    """Choose how endpoint/context representations exchange information.
-
-    Attributes:
-        layers: Number of transformer layers applied to each word pair.
-        heads: Number of parallel attention comparisons. Must divide projection width.
-        dropout: Fraction of hidden values randomly omitted during training, in [0, 1).
-            Prediction keeps all values.
-    """
+    """Choose how endpoint/context representations exchange information."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     layers: PositiveInt = 2
+    """Number of transformer layers applied to each word pair."""
     heads: PositiveInt = 4
+    """Number of parallel attention comparisons. Must divide projection width."""
     dropout: Annotated[float, Field(ge=0, lt=1)] = 0.1
+    """Fraction of hidden values randomly omitted during training, in [0, 1).
+    Prediction keeps all values."""
 
 
 class NeuralSettings(BaseModel, frozen=True):
-    """Common feature selection and output meaning for neural cost models.
-
-    Attributes:
-        features: Information selected from complete base-plus-graph input rows.
-        cost_categories: None predicts cost directly. An integer adds one
-            score per cost group. With 17 groups, indices 0 through 15 mean
-            those integer cost values and index 16 includes every larger cost.
-            Averaging group indices by predicted probabilities gives the estimate,
-            so 17 groups cannot estimate a cost above 16 cost units. Reachability
-            is always a separate output. DenseMLPSettings requires direct regression.
-    """
+    """Common feature selection and output meaning for neural cost models."""
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     features: FeatureInputs = Field(default_factory=FeatureInputs)
+    """Information selected from complete base-plus-graph input rows."""
     cost_categories: Annotated[int, Field(ge=2)] | None = None
+    """None predicts cost directly. An integer adds one
+    score per cost group. With 17 groups, indices 0 through 15 mean
+    those integer cost values and index 16 includes every larger cost.
+    Averaging group indices by predicted probabilities gives the estimate,
+    so 17 groups cannot estimate a cost above 16 cost units. Reachability
+    is always a separate output. DenseMLPSettings requires direct regression."""
 
 
 class DenseMLPSettings(NeuralSettings, frozen=True):
-    """Choose the dense MLP whose layer widths halve from its selected input size.
-
-    Attributes:
-        architecture: Select the original dense network implementation.
-        cost_categories: This family predicts a scalar cost directly.
-    """
+    """Choose the dense MLP whose layer widths halve from its selected input size."""
 
     architecture: Literal["dense_mlp"] = "dense_mlp"
+    """Select the original dense network implementation."""
 
     cost_categories: None = None
+    """This family predicts a scalar cost directly."""
 
 
 class ResidualMLPSettings(NeuralSettings, frozen=True):
-    """Choose a projection followed by additive corrections to its hidden vector.
-
-    Attributes:
-        architecture: Select the residual MLP implementation.
-        width: Number of hidden values retained across correction blocks.
-        blocks: Number of additive correction blocks.
-        dropout: Fraction of hidden values omitted during block training. Prediction
-            keeps all values.
-    """
+    """Choose a projection followed by additive corrections to its hidden vector."""
 
     architecture: Literal["residual_mlp"] = "residual_mlp"
+    """Select the residual MLP implementation."""
     width: PositiveInt = 256
+    """Number of hidden values retained across correction blocks."""
     blocks: PositiveInt = 2
+    """Number of additive correction blocks."""
     dropout: Annotated[float, Field(ge=0, lt=1)] = 0.1
+    """Fraction of hidden values omitted during block training. Prediction
+    keeps all values."""
 
 
 class EndpointSettings(NeuralSettings, frozen=True):
-    """Common inputs and hidden sizes for models that represent words separately.
-
-    Attributes:
-        endpoint: How source, target and shared context become numerical vectors.
-        width: Number of hidden values after joining the three representations.
-        graph_feature_setting: Explicit layout for per-word graph measurements.
-        include_pair_features: Include similarities and joint graph measurements in
-            context. False retains rule flags alone for a matched IQE input comparison.
-    """
+    """Common inputs and hidden sizes for models that represent words separately."""
 
     endpoint: EndpointProjection = Field(default_factory=EndpointProjection)
+    """How source, target and shared context become numerical vectors."""
     width: PositiveInt = 256
+    """Number of hidden values after joining the three representations."""
     graph_feature_setting: GraphFeatureSettings | None = None
+    """Explicit layout for per-word graph measurements."""
     include_pair_features: bool = True
+    """Include similarities and joint graph measurements in
+    context. False retains rule flags alone for a matched IQE input comparison."""
 
     @model_validator(mode="after")
     def require_endpoint_inputs(self) -> Self:
@@ -162,25 +141,19 @@ class EndpointSettings(NeuralSettings, frozen=True):
 
 
 class EndpointMLPSettings(EndpointSettings, frozen=True):
-    """Join projected source, target and context vectors without attention.
-
-    Attributes:
-        architecture: Select the endpoint MLP implementation.
-    """
+    """Join projected source, target and context vectors without attention."""
 
     architecture: Literal["endpoint_mlp"] = "endpoint_mlp"
+    """Select the endpoint MLP implementation."""
 
 
 class EndpointAttentionSettings(EndpointSettings, frozen=True):
-    """Exchange information between source, target and context before joining them.
-
-    Attributes:
-        architecture: Select the endpoint-attention implementation.
-        attention: Layer count, head count and training dropout.
-    """
+    """Exchange information between source, target and context before joining them."""
 
     architecture: Literal["endpoint_attention"] = "endpoint_attention"
+    """Select the endpoint-attention implementation."""
     attention: AttentionLayers = Field(default_factory=AttentionLayers)
+    """Layer count, head count and training dropout."""
 
     @model_validator(mode="after")
     def require_equal_attention_heads(self) -> Self:
@@ -198,25 +171,23 @@ class IQESettings(NeuralSettings, frozen=True):
     An interval quasimetric embedding (IQE) represents asymmetric costs while
     obeying the triangle inequality. These constraints apply separately for each
     fixed set of rules. They do not guarantee accurate or admissible graph costs.
-
-    Attributes:
-        architecture: Select the official torchqmet IQE cost component.
-        graph_feature_setting: Layout of independent per-word graph inputs, or None without graph inputs.
-            Pair-dependent graph values are excluded from the cost encoder.
-        width: Number of values in the shared encoder's hidden layer.
-        latent_width: Number of encoded values describing a word under fixed rules.
-        dimensions_per_component: Number of latent coordinates combined into one IQE
-            component. Must divide latent_width. See torchqmet.IQE.
-        reduction: Combine component costs by their sum or the library's learned
-            convex combination of their maximum and mean.
     """
 
     architecture: Literal["iqe"] = "iqe"
+    """Select the official torchqmet IQE cost component."""
     graph_feature_setting: GraphFeatureSettings | None = None
+    """Layout of independent per-word graph inputs, or None without graph inputs.
+    Pair-dependent graph values are excluded from the cost encoder."""
     width: PositiveInt = 128
+    """Number of values in the shared encoder's hidden layer."""
     latent_width: PositiveInt = 128
+    """Number of encoded values describing a word under fixed rules."""
     dimensions_per_component: PositiveInt = 16
+    """Number of latent coordinates combined into one IQE
+    component. Must divide latent_width. See torchqmet.IQE."""
     reduction: Literal["sum", "maxmean"] = "maxmean"
+    """Combine component costs by their sum or the library's learned
+    convex combination of their maximum and mean."""
 
     @model_validator(mode="after")
     def require_cost_inputs(self) -> Self:
@@ -252,4 +223,6 @@ type ModelSettings = Annotated[
     | IQESettings,
     Field(discriminator="architecture"),
 ]
+"""Discriminated union selecting and validating one supported neural architecture."""
 MODEL_SETTINGS = TypeAdapter(ModelSettings)
+"""Pydantic adapter used to parse the complete discriminated model configuration."""

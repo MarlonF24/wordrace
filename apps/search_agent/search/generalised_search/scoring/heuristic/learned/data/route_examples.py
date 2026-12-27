@@ -87,10 +87,15 @@ class SourceCohort(IntEnum):
     """
 
     UNIFORM = 0
+    """Source word sampled directly from the vocabulary."""
     COST_STRATIFIED = 1
+    """Source sampled after choosing its exact route-cost group."""
     NEXT_WORD_CHOICES = 2
+    """Two next-word choices from a shared parent, used for ranking."""
     UNIFORM_FALLBACK = 3
+    """Random source replacing an unavailable next-word choice."""
     SEARCH_FRONTIER = 4
+    """Source observed while the teacher scores an actual search frontier."""
 
 
 def collect_scored_words(
@@ -112,28 +117,25 @@ def collect_scored_words(
 
 
 class ExampleMetadata(TypedDict):
-    """Describe rows without trying to recover word identities from their vectors.
-
-    Attributes:
-        dataset_sha256: Content hash of the matching base feature/label file.
-        node_pairs: Integer tensor (rows, 2), with exported source ID then target ID.
-        profile_ids: Rule-case ID for each row, matching `RuleCase.identifier`.
-        profiles: String rule-case IDs in `RuleCase.identifier` order. The stored
-            field name is shared with existing datasets. It does not limit serving rules.
-        kinds: SourceCohort code describing how each row's source word was chosen.
-        ranking_partner: Row index of the other next-word choice from the same
-            parent, goal and rules. A row points to itself without a comparison.
-        ranking_parent: Exported vertex ID of that shared parent, or -1 without
-            a recorded comparison. Both candidate words are its outgoing neighbours.
-    """
+    """Describe rows without trying to recover word identities from their vectors."""
 
     dataset_sha256: str
+    """Content hash of the matching base feature/label file."""
     node_pairs: torch.Tensor
+    """Integer tensor (rows, 2), with exported source ID then target ID."""
     profile_ids: torch.Tensor
+    """Rule-case ID for each row, matching `RuleCase.identifier`."""
     profiles: list[str]
+    """String rule-case IDs in `RuleCase.identifier` order. The stored
+    field name is shared with existing datasets. It does not limit serving rules."""
     kinds: torch.Tensor
+    """SourceCohort code describing how each row's source word was chosen."""
     ranking_partner: torch.Tensor
+    """Row index of the other next-word choice from the same
+    parent, goal and rules. A row points to itself without a comparison."""
     ranking_parent: torch.Tensor
+    """Exported vertex ID of that shared parent, or -1 without
+    a recorded comparison. Both candidate words are its outgoing neighbours."""
 
 
 def sample_goal_rows(
@@ -219,71 +221,65 @@ def sample_goal_rows(
 
 
 class RuleCase(BaseModel):
-    """Record one complete mask and the role of its labels in model development.
-
-    Attributes:
-        identifier: Stable numeric case ID used in row metadata and file names.
-        stage: Training includes known-rule target partitions. Validation/test cases
-            contain rule families absent from training and from each other.
-        family_identifier: Field/POS family shared across forms and directions.
-        cohort: Explicit source of the family, used for evaluation selection.
-        constraints: Complete allowed field/POS masks, word form and traversal direction.
-        target_count: Number of shared goal IDs sampled for this case. Random
-            training masks use fewer targets so more distinct masks fit the budget.
-    """
+    """Record one complete mask and the role of its labels in model development."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
     identifier: NonNegativeInt
+    """Stable numeric case ID used in row metadata and file names."""
     family_identifier: NonNegativeInt
+    """Field/POS family shared across forms and directions."""
     cohort: Literal["standard", "single_field", "single_pos", "mixed", "empty"]
+    """Explicit source of the family, used for evaluation selection."""
     stage: Literal["training", "validation", "test"]
+    """Training includes known-rule target partitions. Validation/test cases
+    contain rule families absent from training and from each other."""
     constraints: LinkLookupConstraints
+    """Complete allowed field/POS masks, word form and traversal direction."""
     target_count: int = Field(ge=3)
+    """Number of shared goal IDs sampled for this case. Random
+    training masks use fewer targets so more distinct masks fit the budget."""
 
 
 class RouteDataSettings(BaseSettings):
-    """Locate archived inputs and choose the size of one reproducible experiment round.
-
-    Attributes:
-        graph_dir: Corrected node/edge Parquets used for exact route labels.
-        embeddings: Vertex-aligned language vectors used by the language controls.
-        background_dir: Existing normal-all-raw/lemma directories with index.npz.
-        output_dir: New or interrupted directory containing frozen inputs and shards.
-        goals: Distinct goals shared across rule cases, split by target during fitting.
-        rows_per_goal: Number of examples per goal/case, divisible by eight.
-        landmarks: Reference count available in the shared background indices.
-        mixed_training_families: Additional multi-field masks alongside standard and single-field cases.
-        heldout_families: New mask families for each of validation and final test.
-        rules_path: Optional frozen RuleCase list for a final fresh-target assessment.
-        exclude_goals: Optional saved goal IDs excluded when sampling fresh targets.
-        seed: Seed for frozen masks, goals and row sampling.
-        shared_tables: Read-only existing background/tagged arrays copied without recomputing graph measurements.
-        include_path_witnesses: Add bounded, labeled reference paths that can be
-            checked against arbitrary request masks. See features.graph.paths.PathWitnesses.
-        include_relation_histograms: Prepare projected relation-count feature comparisons.
-        teacher_model: Frozen previous graph-only model for collecting search examples.
-        traced_targets_per_rule: Targets whose first quarter of random rows is replaced
-            by candidates considered during an actual teacher-guided search.
-    """
+    """Locate archived inputs and choose the size of one reproducible experiment round."""
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
     graph_dir: Path
+    """Corrected node/edge Parquets used for exact route labels."""
     embeddings: Path
+    """Vertex-aligned language vectors used by the language controls."""
     background_dir: Path
+    """Existing normal-all-raw/lemma directories with index.npz."""
     output_dir: Path
+    """New or interrupted directory containing frozen inputs and shards."""
     goals: int = Field(default=128, ge=3)
+    """Distinct goals shared across rule cases, split by target during fitting."""
     rows_per_goal: int = Field(default=64, ge=8, multiple_of=8)
+    """Number of examples per goal/case, divisible by eight."""
     landmarks: int = Field(default=32, ge=1)
+    """Reference count available in the shared background indices."""
     mixed_training_families: int = Field(default=32, ge=0)
+    """Additional multi-field masks alongside standard and single-field cases."""
     heldout_families: int = Field(default=8, ge=1)
+    """New mask families for each of validation and final test."""
     rules_path: Path | None = None
+    """Optional frozen RuleCase list for a final fresh-target assessment."""
     exclude_goals: Path | None = None
+    """Optional saved goal IDs excluded when sampling fresh targets."""
     seed: int = 3127
+    """Seed for frozen masks, goals and row sampling."""
     shared_tables: Path | None = None
+    """Read-only existing background/tagged arrays copied without recomputing graph measurements."""
     include_relation_histograms: bool = False
+    """Prepare projected relation-count feature comparisons."""
     include_path_witnesses: bool = False
+    """Add bounded, labeled reference paths that can be
+    checked against arbitrary request masks. See features.graph.paths.PathWitnesses."""
     teacher_model: Path | None = None
+    """Frozen graph-only teacher used to collect examples from actual searches."""
     traced_targets_per_rule: int = Field(default=0, ge=0)
+    """Targets whose first quarter of random rows is replaced
+    by candidates considered during an actual teacher-guided search."""
 
 
 def validate_rule_cases(cases: list[RuleCase]) -> list[RuleCase]:

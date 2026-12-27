@@ -24,15 +24,23 @@ from pydantic import (
 from search_agent.db.generated.dictionary import SelectableLexicalKey, WinkPosTag
 
 GRAPH_DATA_DIR = Path(__file__).parent / "data"
+"""Default directory holding the exported dictionary graph snapshot."""
 GRAPH_NODES_FILENAME = "nodes.parquet"
+"""Filename of the exported vertex table within a graph directory."""
 GRAPH_EDGES_FILENAME = "edges.parquet"
+"""Filename of the exported edge table within a graph directory."""
 GRAPH_IDENTITY_FILENAME = "graph.json"
+"""Filename of the graph version and content-digest manifest."""
 GRAPH_WORD_WHITESPACE_PATTERN = r"\s"
+"""Whitespace pattern used to exclude vocabulary keys from the playable graph."""
 REQUIRED_NODE_COLUMNS = frozenset({"node_id", "word"})
+"""Columns every exported vertex table must provide."""
 REQUIRED_EDGE_COLUMNS = frozenset(
     {"source_id", "target_id", "edge_type", "lemmatized", "target_pos"}
 )
+"""Columns every exported edge table must provide."""
 type Sha256Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+"""Lowercase hexadecimal SHA-256 digest identifying an artifact's contents."""
 
 
 def sha256_file(path: Path) -> str:
@@ -82,28 +90,27 @@ def read_graph_nodes(path: Path) -> pl.DataFrame:
 class GraphIdentity(BaseModel):
     """Describe the exact graph files and numeric relation-label vocabulary.
 
-    Attributes:
-        nodes_sha256: Digest of the node Parquet, including its word-to-ID mapping.
-        edges_sha256: Digest of the tagged edge Parquet from the same DB snapshot.
-        vertex_count: Number of exported words, including isolated vertices.
-        relation_count: Number of stored tagged edge rows before traversal deduplication.
-        lexical_fields: Dictionary field names in numeric edge_type order.
-        parts_of_speech: Contextual POS names in the order used by relation tags.
-
     Compact and model bundles can omit the edge Parquet while retaining its digest
     as provenance. They verify their node file and derived arrays against this identity.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
     format_version: Literal[1] = 1
+    """Version of the graph identity and export contract."""
     nodes_sha256: Sha256Digest
+    """Digest of the node Parquet, including its word-to-ID mapping."""
     edges_sha256: Sha256Digest
+    """Digest of the tagged edge Parquet from the same DB snapshot."""
     vertex_count: NonNegativeInt
+    """Number of exported words, including isolated vertices."""
     relation_count: NonNegativeInt
+    """Number of stored tagged edge rows before traversal deduplication."""
     lexical_fields: tuple[str, ...] = tuple(
         field.value for field in SelectableLexicalKey
     )
+    """Dictionary field names in numeric edge_type order."""
     parts_of_speech: tuple[str, ...] = tuple(pos.value for pos in WinkPosTag)
+    """Contextual POS names in the order used by relation tags."""
 
     @model_validator(mode="after")
     def require_current_label_order(self) -> Self:

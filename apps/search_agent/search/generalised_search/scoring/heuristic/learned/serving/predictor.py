@@ -40,13 +40,7 @@ from ..contracts import CostPrediction, CostPredictor, TargetBoundCostPredictor
 
 
 class LearnedCostPredictor(CostPredictor):
-    """Predict word-pair costs and reachability with one prepared model.
-
-    Attributes:
-        model: Numerical predictor and its own input requirements.
-        feature_lookup: Prepared word-pair lookup using the same column meanings and device
-            as the model. Owns word IDs, providers and numerical input construction.
-    """
+    """Predict word-pair costs and reachability with one prepared model."""
 
     def __init__(
         self,
@@ -66,7 +60,10 @@ class LearnedCostPredictor(CostPredictor):
 
         # Depend on two prepared services. Construction belongs to load() or the caller.
         self.model = model
+        """Numerical predictor and its own input requirements."""
         self.feature_lookup = feature_lookup
+        """Prepared word-pair lookup using the same column meanings and device
+        as the model. Owns word IDs, providers and numerical input construction."""
         self._is_lower_bound_on_remaining_cost = is_lower_bound_on_remaining_cost
 
     @property

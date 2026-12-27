@@ -341,22 +341,25 @@ The search Dockerfile uses uv to install the locked Python environment and Docke
 
 ## Credits And Data Sources
 
-This project uses Open English WordNet and Kaikki/Wiktionary-derived dictionary data.
+Dictionary entries come from [English Wiktionary](https://en.wiktionary.org/),
+extracted into JSONL by [Wiktextract](https://github.com/tatuylonen/wiktextract)
+and distributed through [Kaikki.org](https://kaikki.org/dictionary/English/index.html).
+The seed pipeline processes those entries into the text, lexical fields, and links
+used by the game. The exported search graph is derived from those processed links.
 
-The dictionary data was obtained from: https://kaikki.org/dictionary/English/index.html
+Kaikki requests the following citation when its data is used in academic research:
 
-### Citations
+Tatu Ylonen (2022). *Wiktextract: Wiktionary as Machine-Readable Structured Data*.
+Proceedings of the 13th Language Resources and Evaluation Conference (LREC),
+pp. 1317–1325.
 
-- Open English WordNet: John P. McCrae, Alexandre Rademaker, Francis Bond, Ewa Rudnicka and Christiane Fellbaum (2019) _English WordNet 2019 - An Open-Source WordNet for English_. In Proceedings of the 10th Global WordNet Conference (GWC 2019), Wroclaw, Poland.
-  [Website: https://en-word.net/](https://en-word.net/)
+### Licenses
 
-- Princeton WordNet (Original):
-  Christiane Fellbaum (1998, ed.) _WordNet: An Electronic Lexical Database_. Cambridge, MA: MIT Press.
-
-### License
-
-The data is provided under the [Creative Commons Attribution 4.0 International (CC-BY 4.0)](https://creativecommons.org/licenses/by/4.0/) license.
-
+The project's source code uses the [MIT License](LICENSE). Dictionary content retains
+its upstream licensing and attribution requirements; see
+[Wiktionary's copyright information](https://en.wiktionary.org/wiki/Wiktionary:Copyrights).
+The code license does not replace the terms for imported dictionary content, models,
+or other third-party assets.
 
 ### Database migration baselines
 

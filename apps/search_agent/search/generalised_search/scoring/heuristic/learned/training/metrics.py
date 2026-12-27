@@ -15,6 +15,7 @@ from torchmetrics.classification import BinaryPrecision, BinaryRecall, BinarySpe
 from torchmetrics.regression import MeanAbsoluteError, MeanSquaredError, R2Score
 
 VALIDATION_COST_MAE = "val/reachable_cost_mae"
+"""Metric name used to select checkpoints by validation cost error."""
 
 
 class CostMetrics(nn.Module):
@@ -24,18 +25,6 @@ class CostMetrics(nn.Module):
     predicts reachable when the logit is >= 0, equivalent to probability >= 0.5.
     Metrics are computed after all batches so short batches receive the correct
     weight. Undefined regression values are NaN. `metrics_json` writes them as null.
-
-    Attributes:
-        regression: Running absolute-error and squared-error statistics.
-        r2: State for R², which compares squared error with a constant-mean predictor.
-        macro_mae: Equal-weight average of error across observed cost groups.
-            See `objectives.CostGroupMAE`.
-        bias: Running mean of predicted cost minus true cost.
-        reachable_count: Number of reachable examples accumulated so far.
-        classification: Counts used for precision, recall, and specificity.
-            Precision asks how many predicted reachable pairs are reachable. Recall
-            asks how many reachable pairs are found. Specificity concerns unreachable
-            pairs correctly classified as unreachable.
     """
 
     def __init__(self) -> None:
@@ -47,10 +36,16 @@ class CostMetrics(nn.Module):
                 "reachable_cost_mse": MeanSquaredError(),
             }
         )
+        """Running absolute-error and squared-error statistics."""
         self.r2 = R2Score()
+        """State for R², which compares squared error with a constant-mean predictor."""
         self.macro_mae = CostGroupMAE()
+        """Equal-weight average of error across observed cost groups.
+        See `objectives.CostGroupMAE`."""
         self.bias = MeanMetric()
+        """Running mean of predicted cost minus true cost."""
         self.reachable_count = SumMetric()
+        """Number of reachable examples accumulated so far."""
         self.classification = MetricCollection(
             {
                 "reachability_precision": BinaryPrecision(),
@@ -58,6 +53,10 @@ class CostMetrics(nn.Module):
                 "reachability_specificity": BinarySpecificity(),
             }
         )
+        """Counts used for precision, recall, and specificity.
+        Precision asks how many predicted reachable pairs are reachable. Recall
+        asks how many reachable pairs are found. Specificity concerns unreachable
+        pairs correctly classified as unreachable."""
 
     def update(self, prediction: CostPredictionBatch, labels: Tensor) -> None:
         """Add one batch to the metric totals without retaining prediction gradients.
