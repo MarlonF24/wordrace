@@ -81,3 +81,40 @@ success rate, path cost, expansions, time to first solution, total latency, and 
 load/memory costs. Production selection also requires held-out rule combinations and
 actual regular and Collide searches on the production platform. Use one explicitly
 configured model and preserve each feature's graph scope when serving it.
+
+## Compare search policies
+
+A `Candidate` describes a model and its evaluation settings. Create several candidates
+from the same fitted model with distinct `name` values and different `search` policies.
+The existing `experiments.comparison.assess` runs them on identical frozen queries and
+uses the shared `search.benchmark.measure_query` for each operation. Its `modes` argument
+can restrict assessment to regular or Collide search.
+
+```python
+# Compare the same fitted model with ordinary and deliberately asserted bounds.
+ordinary = candidate.model_copy(
+    update={
+        "name": "model-w1",
+        "search": SearchPolicies(regular=SearchPolicy(heuristic_weight=1)),
+    }
+)
+asserted = ordinary.model_copy(
+    update={
+        "name": "model-w1-asserted",
+        "is_admissible": True,
+    }
+)
+```
+
+The candidate's `is_admissible` and `is_consistent` values configure the final heuristic,
+using the contracts defined by `BoundHeuristic`. They are caller assertions; training
+and finite evaluation samples do not prove them. Penalties and missing-value handling
+are part of the final heuristic and must satisfy the asserted contract too. Assertions
+are false by default. A-star weights above one do not preserve an admissibility claim.
+The search currently reopens improved paths regardless of the consistency declaration.
+
+Choose weights on validation evidence before assessing held-out outcomes. Retain the
+ordinary and asserted variants at the same weights, and compare failures, exact path
+costs, expansions, scored words, and feature/inference timings. A false bound can make
+search return a longer route or miss a route entirely. Faster termination alone does
+not establish that the assertion is useful.

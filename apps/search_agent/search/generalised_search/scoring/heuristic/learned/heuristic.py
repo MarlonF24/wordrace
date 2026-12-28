@@ -32,14 +32,24 @@ class PredictedCostHeuristic(Heuristic):
         session: AsyncSession,
         not_found_value: float = math.inf,
         unreachable_penalty: Finite[NonNegativeFloat] = 0.0,
+        *,
+        is_admissible: bool = False,
+        is_consistent: bool = False,
     ) -> None:
         """Retain the predictor and request session without loading target features.
 
         not_found_value orders words for which the predictor returns no estimate.
         unreachable_penalty adds cost units in proportion to predicted unreachability;
-        it must be finite and nonnegative. NaN missing-value priorities are rejected."""
+        it must be finite and nonnegative. NaN missing-value priorities are rejected.
+        is_admissible and is_consistent assert the BoundHeuristic contracts for the
+        final scores after those transformations. Training does not verify them.
+        """
         if math.isnan(not_found_value):
             raise ValueError("Missing-prediction priority cannot be NaN.")
+        self.is_admissible = is_admissible
+        """Caller assertion about final estimates, including penalties and missing values."""
+        self.is_consistent = is_consistent
+        """Caller assertion of the edge inequality for final estimates under bound rules."""
         self.predictor = predictor
         """Prepared model provider used for cost and reachability estimates."""
         self.session, self.not_found_value, self.unreachable_penalty = (
@@ -72,4 +82,8 @@ class PredictedCostHeuristic(Heuristic):
                 for word in words
             }
 
-        return CallableHeuristic(score_words)
+        return CallableHeuristic(
+            score_words,
+            is_admissible=self.is_admissible,
+            is_consistent=self.is_consistent,
+        )

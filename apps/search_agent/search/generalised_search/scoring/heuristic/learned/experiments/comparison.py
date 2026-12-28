@@ -167,10 +167,22 @@ def prepare_partition(settings: Settings) -> None:
 
 
 def assess_worker(
-    arguments: tuple[list[Candidate], Settings, int, str, int, Path | None, int, int],
+    arguments: tuple[
+        list[Candidate],
+        Settings,
+        int,
+        str,
+        int,
+        Path | None,
+        int,
+        int,
+        tuple[str, ...] | None,
+    ],
 ) -> str:
     """Run one rule shard in a process with independently loaded immutable assets."""
-    candidates, settings, partition, name, limit, fresh, worker, workers = arguments
+    candidates, settings, partition, name, limit, fresh, worker, workers, modes = (
+        arguments
+    )
     torch.set_num_threads(1)
     # Retain the matched feature control even after selecting a smaller finalist list.
     if not any(
@@ -190,7 +202,7 @@ def assess_worker(
         partition,
         output,
         500,
-        ("regular", "collide") if fresh else ("regular",),
+        modes or (("regular", "collide") if fresh else ("regular",)),
         fresh=fresh,
         case_limit=limit or None,
         case_shard=(worker, workers),
@@ -205,6 +217,7 @@ def assess(
     name: str,
     limit: int = 0,
     fresh: Path | None = None,
+    modes: tuple[str, ...] | None = None,
 ) -> pl.DataFrame:
     """Parallelize independent rule cases and merge them with the standard report writer."""
     workers = min(available_workers(settings), limit or settings.workers)
@@ -217,7 +230,7 @@ def assess(
         if not destination.exists():
             path.rename(destination)
     jobs = [
-        (candidates, settings, partition, name, limit, fresh, worker, workers)
+        (candidates, settings, partition, name, limit, fresh, worker, workers, modes)
         for worker in range(workers)
     ]
     with ProcessPoolExecutor(

@@ -12,6 +12,7 @@ import numpy as np
 import polars as pl
 import torch
 from pydantic import BaseModel, ConfigDict, Field
+from search_agent.search.benchmark import BenchmarkReference
 from search_agent.search.contracts import SearchPolicies
 from search_agent.search.generalised_search.scoring.heuristic.learned.artifacts import (
     sha256_file,
@@ -46,6 +47,12 @@ class Candidate(BaseModel):
     """Record how to reconstruct a completed candidate's numerical inputs."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
+    name: str | None = None
+    """Report label; None uses the training directory's name. Labels must be unique."""
+    is_admissible: bool = False
+    """Caller assertion about the final heuristic estimates used by this evaluation."""
+    is_consistent: bool = False
+    """Caller assertion of consistency for those final estimates and query rules."""
     directory: Path
     """Completed training directory with candidate_model.pt and identity.json."""
     features: GraphFeatureSettings | None
@@ -265,6 +272,15 @@ def route_report(
     Exact reference computations and model/table loading are excluded from timing.
     """
 
+    names = [candidate.name or candidate.directory.name for candidate in candidates]
+    if len(names) != len(set(names)) or set(names) & {
+        "breadth-first",
+        "exact-cost-oracle",
+    }:
+        raise ValueError(
+            "Candidate report names must be distinct and cannot name built-in controls."
+        )
+
     # Restrict the directed-distance diagnostic to its regular-search objective.
     if include_oracle and modes != ("regular",):
         raise ValueError("The directed-cost oracle is a regular-search diagnostic.")
@@ -428,7 +444,7 @@ def route_report(
         experiments = [
             ("breadth-first", None, None),
             *[
-                (candidate.directory.name, candidate, model)
+                (candidate.name or candidate.directory.name, candidate, model)
                 for candidate, model in prepared
             ],
         ]
@@ -467,6 +483,12 @@ def route_report(
                         scorer = lambda sources, goal: np.zeros(
                             len(sources), dtype=np.float32
                         )
+                    exact = oracles[(source, target)][mode]
+                    reference = (
+                        BenchmarkReference(status="reachable", cost=exact)
+                        if exact >= 0
+                        else BenchmarkReference(status="unreachable")
+                    )
                     result = asyncio.run(
                         search_case(
                             graph,
@@ -480,16 +502,17 @@ def route_report(
                             2.0,
                             policy,
                             lookup_constraints=case.constraints,
+                            is_admissible=candidate.is_admissible
+                            if candidate
+                            else False,
+                            is_consistent=candidate.is_consistent
+                            if candidate
+                            else False,
+                            reference=reference,
                         )
                     )
 
-                    # Retain the model-specific timings after the shared search measurement completes.
-                    if isinstance(scorer, VertexHeuristic):
-                        result.update(
-                            feature_seconds=scorer.feature_seconds,
-                            inference_seconds=scorer.inference_seconds,
-                        )
-                    exact = oracles[(source, target)][mode]
+                    # Add dataset identity; timing, validation, and excess cost come from the shared benchmark.
                     result.update(
                         model=name,
                         case=case.identifier,
@@ -506,9 +529,6 @@ def route_report(
                         exact=exact,
                         reachable=exact >= 0,
                         cohort=int(rows["kinds"][row]),
-                        extra_moves=(result["length"] - exact)
-                        if result["success"] and exact >= 0
-                        else None,
                     )
                     records.append(result)
         frame = pl.DataFrame(records)

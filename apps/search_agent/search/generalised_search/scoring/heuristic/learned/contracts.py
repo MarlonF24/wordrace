@@ -27,11 +27,6 @@ type TargetBoundCostPredictor = Callable[
 class CostPredictor(Protocol):
     """Prepare one target and rules, then predict batches of source words."""
 
-    @property
-    def is_lower_bound_on_remaining_cost(self) -> bool:
-        """Return True if the predictor never overestimates the remaining cost to the target."""
-        ...
-
     async def bind_target(
         self, target: str, session: AsyncSession, constraints: LinkLookupConstraints
     ) -> TargetBoundCostPredictor:

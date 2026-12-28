@@ -127,6 +127,8 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
                 patience=settings.training.patience,
             )
         )
+    # Short runs still emit training metrics within each epoch.
+    logging_interval = min(50, max(1, len(data.train_dataloader())))
     trainer = Trainer(
         accelerator=settings.training.accelerator,
         devices=1,
@@ -136,7 +138,7 @@ def run(settings: ExperimentSettings) -> list[Mapping[str, float]]:
         gradient_clip_val=settings.training.gradient_clip_val,
         callbacks=callbacks,
         logger=CSVLogger(settings.output_dir, name="metrics"),
-        log_every_n_steps=50,
+        log_every_n_steps=logging_interval,
         enable_progress_bar=False,
     )
     # Explicit evaluation loads a checkpoint without entering the weight-update loop.

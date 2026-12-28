@@ -52,6 +52,9 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.features.s
     COST_FEATURE_COUNT,
     InputSchema,
 )
+from search_agent.search.generalised_search.scoring.heuristic.learned.heuristic import (
+    PredictedCostHeuristic,
+)
 from search_agent.search.generalised_search.scoring.heuristic.learned.models.bundles import (
     build_model,
     export_model,
@@ -140,6 +143,21 @@ def test_predictor_uses_injected_providers_and_fetches_target_once() -> None:
         assert embeddings.fetch.await_count == 2
         assert embeddings.fetch.await_args_list[0].args[0] == ["target"]
         assert embeddings.fetch.await_args_list[1].args[0] == ("source", "unknown")
+
+        # The final heuristic carries the caller's assertions; raw predictions carry no bound flag.
+        for declared in (False, True):
+            with patch.object(predictor, "bind_target", AsyncMock(return_value=bound)):
+                heuristic = PredictedCostHeuristic(
+                    predictor, session, is_admissible=declared, is_consistent=declared
+                )
+                prepared = await heuristic.bind_target(
+                    "target",
+                    LinkLookupConstraints.from_rules(
+                        EdgeConstraints(), EdgeDirection.OUTGOING
+                    ),
+                )
+                assert prepared.is_admissible is declared
+                assert prepared.is_consistent is declared
 
     asyncio.run(predict())
 

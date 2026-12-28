@@ -25,7 +25,6 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.models.out
     CostPredictionBatch,
 )
 from torch import Tensor, nn
-from torchqmet import IQE
 
 
 class IQECostModel(NeuralCostModel[IQESettings]):
@@ -76,6 +75,9 @@ class IQECostModel(NeuralCostModel[IQESettings]):
             nn.Linear(settings.width, settings.latent_width),
         )
         """One deterministic network used for both words and every pair."""
+        # Load the optional IQE implementation only when this family is selected.
+        from torchqmet import IQE
+
         self.quasimetric = IQE(
             input_size=settings.latent_width,
             dim_per_component=settings.dimensions_per_component,

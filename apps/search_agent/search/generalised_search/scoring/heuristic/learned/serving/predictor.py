@@ -46,7 +46,6 @@ class LearnedCostPredictor(CostPredictor):
         self,
         model: CostModel,
         feature_lookup: PairFeatureLookup,
-        is_lower_bound_on_remaining_cost: bool = False,
     ) -> None:
         """Check input width and bind prepared model/feature objects without file lookup."""
         # Reject a model/table mismatch before a request can reach the network.
@@ -64,11 +63,6 @@ class LearnedCostPredictor(CostPredictor):
         self.feature_lookup = feature_lookup
         """Prepared word-pair lookup using the same column meanings and device
         as the model. Owns word IDs, providers and numerical input construction."""
-        self._is_lower_bound_on_remaining_cost = is_lower_bound_on_remaining_cost
-
-    @property
-    def is_lower_bound_on_remaining_cost(self) -> bool:
-        return self._is_lower_bound_on_remaining_cost
 
     @classmethod
     def load(cls, path: Path, device: torch.device) -> LearnedCostPredictor:

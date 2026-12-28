@@ -715,3 +715,39 @@ def test_reverse_rule_inclusion_requires_matching_forms_and_contained_masks() ->
     assert not broad.model_copy(
         update={"available_lexical_fields": frozenset()}
     ).permits_reverse_of(narrow)
+
+
+def test_forced_admissibility_diagnostic_can_return_a_more_expensive_route() -> None:
+    """The evaluation override must expose the quality risk of trusting learned bounds."""
+    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.engine import (
+        search_case,
+    )
+
+    async def check() -> None:
+        """Delay a cheap branch until a longer incumbent makes the false bound prune it."""
+        graph = ig.Graph(
+            n=6, edges=[(0, 1), (1, 2), (2, 3), (3, 5), (0, 4), (4, 5)], directed=True
+        )
+        words = ["s", "a", "b", "c", "d", "t"]
+
+        def estimate(sources: np.ndarray, target: int) -> np.ndarray:
+            """Overestimate the cheap branch while preferring the longer branch."""
+            return np.where(sources == 4, 10.0, 0.0)
+
+        for assumed, expected in ((False, 2), (True, 4)):
+            result = await search_case(
+                graph,
+                words,
+                {word: index for index, word in enumerate(words)},
+                0,
+                5,
+                estimate,
+                100,
+                "regular",
+                10,
+                is_admissible=assumed,
+            )
+            assert result["success"]
+            assert result["length"] == expected
+
+    asyncio.run(check())

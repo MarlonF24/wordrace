@@ -130,7 +130,12 @@ async def _benchmark_case(
         reference=reference,
     )
     measured = await measure_query(
-        case, run, algorithm="compact-bidirectional", telemetry=telemetry
+        case,
+        run,
+        algorithm="compact-bidirectional",
+        telemetry=telemetry,
+        max_expansions=500,
+        timeout_seconds=2,
     )
     return {
         **query,
@@ -145,6 +150,9 @@ async def _benchmark_case(
         "feature_seconds": 0.0,
         "inference_seconds": 0.0,
         "error": measured.error,
+        "status": measured.status,
+        "max_expansions": measured.max_expansions,
+        "timeout_seconds": measured.timeout_seconds,
     }
 
 

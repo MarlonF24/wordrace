@@ -10,6 +10,7 @@ from typing import NamedTuple
 import igraph as ig
 import numpy as np
 import torch
+from search_agent.search.benchmark import BenchmarkReference
 from search_agent.search.contracts import (
     CollideSearchPolicy,
     CollideSearchResult,
@@ -17,6 +18,7 @@ from search_agent.search.contracts import (
     EdgeDirection,
     LinkLookupConstraints,
     LookupWord,
+    MeetingResult,
     RegularSearchResult,
     SearchPolicy,
 )
@@ -147,9 +149,18 @@ class ArrayHeuristic(Heuristic):
     """Adapt numerical vertex scoring to the production engine's word-node interface."""
 
     def __init__(
-        self, predict: Callable[[np.ndarray, int], np.ndarray], word_ids: dict[str, int]
+        self,
+        predict: Callable[[np.ndarray, int], np.ndarray],
+        word_ids: dict[str, int],
+        *,
+        is_admissible: bool = False,
+        is_consistent: bool = False,
     ) -> None:
         """Store CPU predictions and the exported word mapping without database access."""
+        self.is_admissible = is_admissible
+        """Caller assertion of BoundHeuristic.is_admissible for the adapted estimates."""
+        self.is_consistent = is_consistent
+        """Caller assertion of BoundHeuristic.is_consistent for the adapted estimates."""
         self.predict, self.word_ids = predict, word_ids
         """predict: Numerical predictor accepting source vertex IDs and one target vertex ID.
 
@@ -171,7 +182,11 @@ class ArrayHeuristic(Heuristic):
             )
             return dict(zip(ordered, map(float, values), strict=True))
 
-        return CallableHeuristic(score_words)
+        return CallableHeuristic(
+            score_words,
+            is_admissible=self.is_admissible,
+            is_consistent=self.is_consistent,
+        )
 
 
 class BoundMemoryLookup(NamedTuple):
@@ -249,12 +264,18 @@ async def search_case(
     observer: Callable[[np.ndarray], None] | None = None,
     *,
     lookup_constraints: LinkLookupConstraints | None = None,
+    is_admissible: bool = False,
+    is_consistent: bool = False,
+    reference: BenchmarkReference | None = None,
 ) -> dict[str, object]:
     """Measure the production engine through the shared benchmark runner.
 
     The supplied graph is already projected into the requested traversal direction.
     Numerical heuristic and expansion observers remain local to this query; model
     selection and teacher collection share exactly the production frontier logic.
+    The guarantee arguments declare the final heuristic's BoundHeuristic
+    contracts. Defaults make no claim. Empirical accuracy does not prove either
+    contract; knowingly false declarations are useful only as diagnostics.
     """
     from search_agent.search.benchmark import (
         BenchmarkCase,
@@ -292,7 +313,15 @@ async def search_case(
 
     # Bind ordinary providers; the generalized engine has no database dependency.
     lookup = MemoryLookup(graph, words, word_ids, constraints, record_expansion)
-    scorer = make_policy_scorer(ArrayHeuristic(observe_and_score, word_ids), policy)
+    scorer = make_policy_scorer(
+        ArrayHeuristic(
+            observe_and_score,
+            word_ids,
+            is_admissible=is_admissible,
+            is_consistent=is_consistent,
+        ),
+        policy,
+    )
     if mode == "regular":
         search = GeneralisedShortestPathSearch.one_way(
             scorer,
@@ -313,17 +342,10 @@ async def search_case(
     else:
         raise ValueError(f"Unknown search mode: {mode}.")
 
-    async def operation(
-        case: BenchmarkCase,
-    ) -> RegularSearchResult | CollideSearchResult | None:
-        """Run one configured search and interpret its paths according to the game objective."""
-        result = await search.search(
+    async def operation(case: BenchmarkCase) -> MeetingResult | None:
+        """Use the common benchmark's conversion of neutral meeting paths."""
+        return await search.search(
             case.start, case.target, constraints, budget, timeout_seconds=seconds
-        )
-        return (
-            (result.regular_result() if mode == "regular" else result.collide_result())
-            if result
-            else None
         )
 
     async def validate(
@@ -359,6 +381,7 @@ async def search_case(
         target=words[target],
         mode=mode,
         constraints=constraints,
+        reference=reference or BenchmarkReference(),
     )
     measurement = await measure_query(
         case,
@@ -366,6 +389,8 @@ async def search_case(
         algorithm="offline",
         telemetry=telemetry,
         validate_path=validate,
+        max_expansions=budget,
+        timeout_seconds=seconds,
     )
     return {
         "first_solution_seconds": measurement.first_solution_seconds,
@@ -377,4 +402,8 @@ async def search_case(
         "feature_seconds": measurement.feature_seconds,
         "inference_seconds": measurement.inference_seconds,
         "error": measurement.error,
+        "status": measurement.status,
+        "extra_moves": measurement.extra_cost,
+        "max_expansions": measurement.max_expansions,
+        "timeout_seconds": measurement.timeout_seconds,
     }
