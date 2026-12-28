@@ -28,7 +28,7 @@ from search_agent.search.generalised_search.link_lookup.array_lookup import (
 )
 
 
-class MeasuredLookup:
+class MeasuredLinkLookup:
     """Count reads through an otherwise unchanged direction-configured lookup."""
 
     def __init__(self, lookup: ArrayLinkLookup) -> None:
@@ -44,13 +44,13 @@ class MeasuredLookup:
 
     def bind_constraints(self, rules: EdgeConstraints) -> BoundLinkLookup:
         """Keep the original reader's constraints while measuring its batch sizes."""
-        return MeasuredReader(self, self.lookup.bind_constraints(rules))
+        return BoundMeasuredLinkLookup(self, self.lookup.bind_constraints(rules))
 
 
-class MeasuredReader:
+class BoundMeasuredLinkLookup:
     """Count expanded words independently of returned edges or admitted children."""
 
-    def __init__(self, owner: MeasuredLookup, reader: BoundLinkLookup) -> None:
+    def __init__(self, owner: MeasuredLinkLookup, reader: BoundLinkLookup) -> None:
         """Share the query counter while retaining the reader and its fixed constraints."""
         self.owner, self.reader = owner, reader
         """owner: Query-local object accumulating the expansion count.
@@ -79,7 +79,7 @@ async def _benchmark_case(
         EdgeDirection.BIDIRECTIONAL: (graph.bidirectional, graph.bidirectional),
     }
     outgoing, incoming = (
-        MeasuredLookup(lookup) for lookup in directions[rules.edge_direction]
+        MeasuredLinkLookup(lookup) for lookup in directions[rules.edge_direction]
     )
     first_solution: float | None = None
     started = time.perf_counter()

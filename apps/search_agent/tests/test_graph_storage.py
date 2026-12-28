@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from search_agent.db import SelectableLexicalKey, WinkPosTag
 from search_agent.search.contracts import EdgeConstraints
 from search_agent.search.generalised_search.link_lookup.array_lookup import ArrayGraph
-from search_agent.search.generalised_search.link_lookup.db_lookup import (
+from search_agent.search.generalised_search.link_lookup.database_lookup import (
     DatabaseLinkLookup,
 )
 from search_agent.search.graph.adjacency import prepare_tagged_edges
@@ -100,7 +100,7 @@ def test_database_lowercases_tokens_without_enforcing_snapshot_membership() -> N
     session = AsyncMock(spec=AsyncSession)
     result = MagicMock()
     result.__iter__.return_value = [
-        ("source", {"w": {"glosses": {"NOUN": ["Having", "having", "unlisted"]}}})
+        ("source", {"word": {"glosses": {"NOUN": ["Having", "having", "unlisted"]}}})
     ]
     session.execute.return_value = result
 

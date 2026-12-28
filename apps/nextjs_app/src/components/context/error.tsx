@@ -3,7 +3,7 @@
 import { createContext, useContext, useState, ReactNode } from "react";
 
 /** Shared error message for the current game view, independent of saved game state. */
-type ErrorContextType = {
+type ErrorContextValue = {
     /** Public message shown by ErrorDisplay, or null when no error should be visible. */
     error: string | null;
     /**
@@ -13,7 +13,7 @@ type ErrorContextType = {
     setError: (error: string | null) => void;
 };
 
-const ErrorContext = createContext<ErrorContextType | undefined>(undefined);
+const ErrorContext = createContext<ErrorContextValue | undefined>(undefined);
 
 /**
  * Provide one client-side error message to the game components below it.
@@ -34,7 +34,7 @@ export function ErrorProvider({ children }: { children: ReactNode }) {
 /**
  * Read the current game's error message and setter.
  *
- * @returns ErrorContextType from the nearest ErrorProvider.
+ * @returns ErrorContextValue from the nearest ErrorProvider.
  * @throws Error when no ErrorProvider wraps this component.
  */
 export function useError() {

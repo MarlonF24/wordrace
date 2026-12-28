@@ -9,8 +9,8 @@ import uvicorn
 
 from search_agent.environment import ENV
 from search_agent.search.benchmark import (
+    BenchmarkPreset,
     BenchmarkSettings,
-    ConfiguredAlgorithm,
     run_configured_benchmark,
 )
 
@@ -28,7 +28,7 @@ def serve() -> None:
 def benchmark(
     cases: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
     output: Annotated[Path, typer.Option(file_okay=False)],
-    algorithm: Annotated[list[ConfiguredAlgorithm] | None, typer.Option()] = None,
+    algorithm: Annotated[list[BenchmarkPreset] | None, typer.Option()] = None,
     max_expansions: Annotated[int | None, typer.Option(min=0)] = None,
     timeout_seconds: Annotated[float | None, typer.Option(min=0)] = None,
 ) -> None:
@@ -38,10 +38,10 @@ def benchmark(
     limits use production configuration. Models load only when learned is selected.
     """
     # Resolve the deployment's uniform-cost name to the array benchmark preset.
-    default: ConfiguredAlgorithm = (
-        ConfiguredAlgorithm.ARRAY
+    default: BenchmarkPreset = (
+        BenchmarkPreset.ARRAY
         if ENV.search_algorithm == "uniform_cost"
-        else ConfiguredAlgorithm(ENV.search_algorithm)
+        else BenchmarkPreset(ENV.search_algorithm)
     )
     settings = BenchmarkSettings(
         cases=cases,

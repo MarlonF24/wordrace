@@ -19,15 +19,16 @@ from pydantic import (
     TypeAdapter,
     model_validator,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.index import (
-    landmarks_from_width,
+
+from ..features.graph.index import (
+    landmark_count_from_feature_width,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.lookup import (
+from ..features.graph.lookup import (
     GraphFeatureSettings,
 )
 
 
-class FeatureInputs(BaseModel):
+class FeatureInputSettings(BaseModel):
     """Select groups from the common numerical input row."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -39,7 +40,7 @@ class FeatureInputs(BaseModel):
     identities are recorded and validated by the model's serving bundle."""
 
 
-class EndpointProjection(BaseModel):
+class EndpointProjectionSettings(BaseModel):
     """Configure the numerical representations of source, target and context."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -53,7 +54,7 @@ class EndpointProjection(BaseModel):
     False learns separate projections for their different directed-route roles."""
 
 
-class AttentionLayers(BaseModel):
+class AttentionLayerSettings(BaseModel):
     """Choose how endpoint/context representations exchange information."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -66,11 +67,11 @@ class AttentionLayers(BaseModel):
     Prediction keeps all values."""
 
 
-class NeuralSettings(BaseModel, frozen=True):
+class NeuralModelSettings(BaseModel, frozen=True):
     """Common feature selection and output meaning for neural cost models."""
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    features: FeatureInputs = Field(default_factory=FeatureInputs)
+    features: FeatureInputSettings = Field(default_factory=FeatureInputSettings)
     """Information selected from complete base-plus-graph input rows."""
     cost_categories: Annotated[int, Field(ge=2)] | None = None
     """None predicts cost directly. An integer adds one
@@ -81,7 +82,7 @@ class NeuralSettings(BaseModel, frozen=True):
     is always a separate output. DenseMLPSettings requires direct regression."""
 
 
-class DenseMLPSettings(NeuralSettings, frozen=True):
+class DenseMLPSettings(NeuralModelSettings, frozen=True):
     """Choose the dense MLP whose layer widths halve from its selected input size."""
 
     architecture: Literal["dense_mlp"] = "dense_mlp"
@@ -91,7 +92,7 @@ class DenseMLPSettings(NeuralSettings, frozen=True):
     """This family predicts a scalar cost directly."""
 
 
-class ResidualMLPSettings(NeuralSettings, frozen=True):
+class ResidualMLPSettings(NeuralModelSettings, frozen=True):
     """Choose a projection followed by additive corrections to its hidden vector."""
 
     architecture: Literal["residual_mlp"] = "residual_mlp"
@@ -105,10 +106,12 @@ class ResidualMLPSettings(NeuralSettings, frozen=True):
     keeps all values."""
 
 
-class EndpointSettings(NeuralSettings, frozen=True):
+class EndpointModelSettings(NeuralModelSettings, frozen=True):
     """Common inputs and hidden sizes for models that represent words separately."""
 
-    endpoint: EndpointProjection = Field(default_factory=EndpointProjection)
+    endpoint: EndpointProjectionSettings = Field(
+        default_factory=EndpointProjectionSettings
+    )
     """How source, target and shared context become numerical vectors."""
     width: PositiveInt = 256
     """Number of hidden values after joining the three representations."""
@@ -136,23 +139,23 @@ class EndpointSettings(NeuralSettings, frozen=True):
                 "Endpoint graph settings differ from the declared feature width."
             )
         if self.endpoint.include_graph and self.graph_feature_setting is None:
-            landmarks_from_width(self.features.graph_feature_count)
+            landmark_count_from_feature_width(self.features.graph_feature_count)
         return self
 
 
-class EndpointMLPSettings(EndpointSettings, frozen=True):
+class EndpointMLPSettings(EndpointModelSettings, frozen=True):
     """Join projected source, target and context vectors without attention."""
 
     architecture: Literal["endpoint_mlp"] = "endpoint_mlp"
     """Select the endpoint MLP implementation."""
 
 
-class EndpointAttentionSettings(EndpointSettings, frozen=True):
+class EndpointAttentionSettings(EndpointModelSettings, frozen=True):
     """Exchange information between source, target and context before joining them."""
 
     architecture: Literal["endpoint_attention"] = "endpoint_attention"
     """Select the endpoint-attention implementation."""
-    attention: AttentionLayers = Field(default_factory=AttentionLayers)
+    attention: AttentionLayerSettings = Field(default_factory=AttentionLayerSettings)
     """Layer count, head count and training dropout."""
 
     @model_validator(mode="after")
@@ -165,7 +168,7 @@ class EndpointAttentionSettings(EndpointSettings, frozen=True):
         return self
 
 
-class IQESettings(NeuralSettings, frozen=True):
+class IQESettings(NeuralModelSettings, frozen=True):
     """Estimate directed costs with a rule-conditioned shared word encoder.
 
     An interval quasimetric embedding (IQE) represents asymmetric costs while

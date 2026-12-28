@@ -95,7 +95,7 @@ export const WINK_POS_TAGS = [
 ] as const;
 
 /**
- * One contextual tag returned by Wink NLP and stored in RichToken.p.
+ * One contextual tag returned by Wink NLP and stored in RichToken.pos.
  * Game and search masks must use these values, not WiktionaryPosTag names.
  */
 export type WinkPosTag = (typeof WINK_POS_TAGS)[number];

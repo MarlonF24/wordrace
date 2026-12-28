@@ -23,7 +23,7 @@ from sqlalchemy.engine import AdaptedConnection
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-from search_agent.db.generated.dictionary import Words
+from ..generated.dictionary import Words
 
 ML_SCHEMA_NAME = "ml"
 """PostgreSQL schema containing semantic-vector tables."""

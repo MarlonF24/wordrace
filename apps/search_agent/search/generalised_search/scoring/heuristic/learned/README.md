@@ -33,7 +33,7 @@ Search reports distinguish finding a legal route from finding a shortest route:
 | `scored_words` | Number of candidate words passed to the heuristic, including repeated scoring. |
 | `feature_seconds`, `inference_seconds` | Time constructing model inputs and evaluating the model, respectively. These exclude database costs in offline evaluation. |
 
-`evaluation.search.write_route_report` first summarizes reachable queries within
+`evaluation.search_evaluation.write_route_report` first summarizes reachable queries within
 each rule case, then averages those summaries with equal weight per case. In
 `summary.csv`, `p95_ms` therefore means the **mean of the individual rule cases'
 95th-percentile times**. It is not the 95th percentile of all requests pooled
@@ -41,7 +41,7 @@ together. Failed searches remain in timing statistics. `extra_moves` averages
 successful routes, so read it alongside success rate.
 
 Offline route timing excludes graph construction, asset loading, HTTP and database
-access. It cannot establish production throughput. `evaluation.production` measures
+access. It cannot establish production throughput. `evaluation.production_evaluation` measures
 asset loading, live-database searches, saved-link searches and compact regular BFS
 in separate resource-limited executions. Its JSON reports retain execution time,
 time including admission waits, batch duration, query errors and peak memory.
@@ -107,15 +107,15 @@ comparisons here. NumPy and Torch already provide the row-wise norms and product
 | `features/graph/paths.py` | Build and filter bounded real paths through reference words. |
 | `features/language/lookup.py` | Define the embedding-provider interface and retrieve aligned PostgreSQL vectors. |
 | `features/language/vectors.py` | Calculate vector comparisons used by language features. |
-| `features/lookup.py` | Combine injected language and graph providers into aligned word-pair inputs. |
+| `features/pair_lookup.py` | Combine injected language and graph providers into aligned word-pair inputs. |
 | `features/assembly.py`, `schema.py` | Assemble numerical rows and define their shared column meanings and label conventions. |
-| `models/` | Define neural architectures, typed settings, tree artifacts and weight loading. |
-| `training/` | Fit neural or tree models, calculate losses and save checkpoints. |
+| `models/` | Define neural architectures, typed settings, classical-model artifacts and weight loading. |
+| `training/` | Fit neural or classical models, calculate losses and save checkpoints. |
 | `evaluation/` | Assess predictions, actual search and feature contributions. |
-| `experiments/suite.py` | Prepare graph inputs, fit the teacher, and run the complete model comparison. |
-| `experiments/data.py` | Generate resumable rule shards and assemble their training, validation, and test stages. |
-| `experiments/comparison.py` | Fit the seven matched recipes and assess selected candidates on fresh rules and targets. |
-| `experiments/runner.py` | Execute frozen recipes in separate processes and package selected serving artifacts. |
+| `experiments/training_suite.py` | Prepare graph inputs, fit the teacher, and run the complete model comparison. |
+| `experiments/data_preparation.py` | Generate resumable rule shards and assemble their training, validation, and test stages. |
+| `experiments/model_comparison.py` | Fit the seven matched recipes and assess selected candidates on fresh rules and targets. |
+| `experiments/candidate_execution.py` | Execute frozen recipes in separate processes and package selected serving artifacts. |
 | `serving/predictor.py`, `config.py` | Load one model and its assets, then accept words and rules through one predictor interface. |
 | `notebooks/` | Explore training and the contribution of feature groups interactively. |
 | `runs/`, `artifacts/` | Store results, frozen source, datasets and weights outside source control. |
@@ -139,7 +139,7 @@ Project code owns legal-link filtering, exact labels, the separation of complete
 or rule groups between partitions, and experiment selection. These rules describe
 WordRace's learning task. For example, bootstrap resampling must keep every row of
 one held-out group together and preserve the contribution of differently sized groups.
-The SciPy call in `evaluation.predictions.grouped_error_interval` applies that rule.
+The SciPy call in `evaluation.prediction_evaluation.grouped_error_interval` applies that rule.
 
 ## Models and configuration
 
@@ -155,7 +155,7 @@ are rejected.
 | `endpoint_attention` | Let those representations exchange information before combining them. |
 | `iqe` | Encode both words with shared rule-conditioned weights, then apply the official asymmetric-distance component. |
 
-`FeatureInputs` selects language groups and the number of appended graph columns.
+`FeatureInputSettings` selects language groups and the number of appended graph columns.
 GraphFeatureSettings.column_names() owns the graph column order. Input widths and endpoint selections follow those declarations. Saved column names verify meaning as well as size. `ExperimentSettings` combines
 model, data, objective and training settings. Their owning classes document each
 field. Language inclusion is a boolean. Elementwise product vectors are absent.

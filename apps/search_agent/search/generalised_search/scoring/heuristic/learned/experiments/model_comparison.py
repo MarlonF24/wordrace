@@ -26,52 +26,53 @@ from search_agent.search.contracts import (
     SearchPolicies,
     SearchPolicy,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.artifacts import (
+
+from ..artifacts import (
     freeze_json,
     sha256_file,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.data.route_examples import (
-    RouteDataSettings,
+from ..data.route_examples import (
+    RouteExampleSettings,
     RuleCase,
     rule_cases,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.search import (
-    Candidate,
+from ..evaluation.search_evaluation import (
+    EvaluationCandidate,
     load_candidate,
     prediction_report,
     route_report,
     write_route_report,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.data import (
-    WorkerSettings,
-    available_workers,
-    generate_fresh,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.runner import (
-    execute,
-    export_candidate,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.lookup import (
+from ..features.graph.lookup import (
     GraphFeatureLookup,
     GraphFeatureSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
-    FeatureInputs,
+from ..models.config import (
+    FeatureInputSettings,
     ResidualMLPSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.config import (
-    DataSettings,
+from ..training.classical import (
+    ClassicalModelTrainingSettings,
+)
+from ..training.config import (
     ExperimentSettings,
+    TrainingDataSettings,
     TrainingSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.fit import (
+from ..training.fit import (
     FitRecipe,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.objectives import (
+from ..training.objectives import (
     ObjectiveSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.trees import (
-    TreeSettings,
+from .candidate_execution import (
+    execute,
+    export_candidate,
+)
+from .data_preparation import (
+    ExperimentWorkerSettings,
+    available_workers,
+    generate_fresh,
 )
 
 # The matched control is always retained in assessments, including fresh final queries.
@@ -79,7 +80,7 @@ CONTROL_MODEL_NAME = "boost-control"
 """Candidate name identifying the control recipe in the targeted experiment suite."""
 
 
-class Settings(WorkerSettings):
+class ModelComparisonSettings(ExperimentWorkerSettings):
     """Compare model recipes using one prepared dataset and its graph resources."""
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
@@ -95,7 +96,7 @@ class Settings(WorkerSettings):
     """Dataset partition handled by a preparation worker."""
 
 
-def prepare_partition(settings: Settings) -> None:
+def prepare_partition(settings: ModelComparisonSettings) -> None:
     """Add bounded target evidence while retaining current-format labels and base inputs."""
     root, dataset, stage = settings.root, settings.dataset, settings.stage
     destination = root / "data" / stage
@@ -168,8 +169,8 @@ def prepare_partition(settings: Settings) -> None:
 
 def assess_worker(
     arguments: tuple[
-        list[Candidate],
-        Settings,
+        list[EvaluationCandidate],
+        ModelComparisonSettings,
         int,
         str,
         int,
@@ -211,8 +212,8 @@ def assess_worker(
 
 
 def assess(
-    candidates: list[Candidate],
-    settings: Settings,
+    candidates: list[EvaluationCandidate],
+    settings: ModelComparisonSettings,
     partition: int,
     name: str,
     limit: int = 0,
@@ -243,7 +244,7 @@ def assess(
     )
 
 
-def plan(settings: Settings) -> list[FitRecipe]:
+def plan(settings: ModelComparisonSettings) -> list[FitRecipe]:
     """Declare matched comparisons of target features and ranking objectives."""
     baseline = GraphFeatureSettings(
         landmarks=settings.landmarks, filtered_local=False, relation_histograms=True
@@ -256,7 +257,7 @@ def plan(settings: Settings) -> list[FitRecipe]:
         ("boost-target-wide", enriched, True, 63),
         ("boost-target-graph-only", enriched, False, 31),
     ):
-        data = DataSettings(
+        data = TrainingDataSettings(
             path=settings.root / "data/training/dataset.pt",
             examples_path=settings.root / "data/training/examples.pt",
             structural_path=settings.root / "data/training" / spec.dataset_filename,
@@ -268,7 +269,7 @@ def plan(settings: Settings) -> list[FitRecipe]:
             FitRecipe(
                 hypothesis="Matched target-neighbourhood comparison.",
                 features=spec,
-                settings=TreeSettings(
+                settings=ClassicalModelTrainingSettings(
                     data=data,
                     output_dir=settings.root / "fits" / name,
                     language=language,
@@ -295,7 +296,7 @@ def plan(settings: Settings) -> list[FitRecipe]:
                 settings=ExperimentSettings(
                     data=data,
                     model=ResidualMLPSettings(
-                        features=FeatureInputs(
+                        features=FeatureInputSettings(
                             language=False, graph_feature_count=spec.column_count
                         ),
                         width=128,
@@ -310,7 +311,7 @@ def plan(settings: Settings) -> list[FitRecipe]:
     return recipes
 
 
-def launch(settings: Settings) -> None:
+def launch(settings: ModelComparisonSettings) -> None:
     """Fit controls and targeted candidates, select on development data, then assess fresh rules/targets."""
     if settings.mode == "prepare":
         prepare_partition(settings)
@@ -343,7 +344,8 @@ def launch(settings: Settings) -> None:
         subprocess.run(
             [
                 sys.executable,
-                str(Path(__file__)),
+                "-m",
+                "search_agent.search.generalised_search.scoring.heuristic.learned.experiments.model_comparison",
                 *CliApp.serialize(
                     settings.model_copy(update={"mode": "prepare", "stage": stage})
                 ),
@@ -393,7 +395,7 @@ def launch(settings: Settings) -> None:
 
     # New target words and previously unsampled rule combinations prevent reusing exposed final outcomes.
     fresh = root / "fresh"
-    source_settings = RouteDataSettings(
+    source_settings = RouteExampleSettings(
         graph_dir=settings.inputs / "resources/graph",
         embeddings=settings.inputs / "resources/vertex_embeddings.npy",
         background_dir=settings.inputs / "data",
@@ -442,7 +444,7 @@ def launch(settings: Settings) -> None:
     (destination / "data/inputs.json").write_text((fresh / "inputs.json").read_text())
     assess(selected, settings, 2, "fresh-routes", fresh=destination / "data")
 
-    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.compact_search import (
+    from ..evaluation.compact_search import (
         benchmark_compact,
     )
 
@@ -477,4 +479,4 @@ def launch(settings: Settings) -> None:
 
 if __name__ == "__main__":
     torch.set_num_threads(1)
-    launch(CliApp.run(Settings))
+    launch(CliApp.run(ModelComparisonSettings))

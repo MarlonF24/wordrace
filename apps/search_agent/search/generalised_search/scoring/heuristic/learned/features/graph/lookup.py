@@ -18,20 +18,21 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from search_agent.db import SelectableLexicalKey, WinkPosTag
 from search_agent.search.contracts import EdgeConstraints, LinkLookupConstraints
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.index import (
-    GraphFeatureIndex,
-    endpoint_feature_columns,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.neighbourhood import (
-    TargetNeighbourhood,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.paths import (
-    PathWitnesses,
-)
 from search_agent.search.graph.adjacency import (
     RELATION_TAG_SHAPE,
     TaggedNeighbours,
     allowed_tags,
+)
+
+from .index import (
+    GraphFeatureIndex,
+    endpoint_graph_feature_columns,
+)
+from .neighbourhood import (
+    TargetNeighbourhood,
+)
+from .paths import (
+    PathWitnesses,
 )
 
 ALLOWED_NEIGHBOUR_FEATURE_NAMES = (
@@ -124,7 +125,7 @@ class GraphFeatureSettings(BaseModel, frozen=True):
         """
         # Begin with the background layout owned by GraphFeatureIndex.
         offset = len(GraphFeatureIndex.column_names(self.landmarks))
-        source, target = endpoint_feature_columns(offset)
+        source, target = endpoint_graph_feature_columns(offset)
 
         # Append independent endpoint blocks in their declared feature order.
         endpoint_widths = (

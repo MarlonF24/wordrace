@@ -8,7 +8,7 @@ import { type InferSelectModel } from "drizzle-orm";
  * Full selected game row, including its UUID and rules, shared with client components.
  * Field meanings are defined on gameTable; the value is null outside a provider.
  */
-export const GameIdContext = createContext<InferSelectModel<typeof gameTable> | null>(null);
+export const GameContext = createContext<InferSelectModel<typeof gameTable> | null>(null);
 
 
 /**
@@ -20,9 +20,9 @@ export const GameIdContext = createContext<InferSelectModel<typeof gameTable> | 
  */
 export function GameProvider({ children, value }: { children: React.ReactNode; value: InferSelectModel<typeof gameTable> }) {
     return (
-        <GameIdContext.Provider value={value}>
+        <GameContext.Provider value={value}>
             {children}
-        </GameIdContext.Provider>
+        </GameContext.Provider>
     )
 }
 
@@ -33,9 +33,9 @@ export function GameProvider({ children, value }: { children: React.ReactNode; v
  * @throws Error when the component has no GameProvider ancestor.
  */
 export function useGame() {
-    const gameId = useContext(GameIdContext);
+    const game = useContext(GameContext);
 
-    if (!gameId) throw new Error("useGame must be used within a GameProvider");
+    if (!game) throw new Error("useGame must be used within a GameProvider");
 
-    return gameId;
+    return game;
 }

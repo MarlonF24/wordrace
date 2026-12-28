@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
 import { Space_Grotesk, Manrope } from "next/font/google";
-import { getPlayerId } from "@/lib/server/utils";
+import { getPlayerIdFromCookie } from "@/lib/server/player-cookie";
 import { DATA_DB } from "@/lib/db";
-import { PlayerProvider } from "@/components/context/playerId";
+import { PlayerProvider } from "@/components/context/player";
 
 import "./globals.css";
 
@@ -32,7 +32,7 @@ export const metadata: Metadata = {
  * @param props - App Router layout content.
  * @param props.children - Page/layout content rendered inside PlayerProvider.
  * @returns The HTML document, shared header, and player-aware application content.
- * @throws Error when getPlayerId cannot obtain the cookie identity.
+ * @throws Error when getPlayerIdFromCookie cannot obtain the cookie identity.
  */
 export default async function RootLayout({
   children,
@@ -41,7 +41,7 @@ export default async function RootLayout({
 }>) {
 
   // Resolve the cookie identity, creating its database row only on the first visit.
-  const playerId = await getPlayerId();
+  const playerId = await getPlayerIdFromCookie();
 
   let player = await DATA_DB.db.query.playerTable.findFirst({where: {id: playerId}});
   

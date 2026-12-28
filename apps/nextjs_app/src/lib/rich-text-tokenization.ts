@@ -67,8 +67,8 @@ export function tokenizeToRichText(text: string): RichText {
     const tokens = doc.tokens();
     const result: RichText = [];
 
-    for (let idx = 0; idx < tokens.length(); idx++) {
-        const token = tokens.itemAt(idx);
+    for (let tokenIndex = 0; tokenIndex < tokens.length(); tokenIndex++) {
+        const token = tokens.itemAt(tokenIndex);
         // Preserve spacing before the token as literal display text.
         const precedingSpaces = token.out(its.precedingSpaces);
         if (precedingSpaces) {
@@ -81,15 +81,15 @@ export function tokenizeToRichText(text: string): RichText {
             throw new Error(`Unknown wink-nlp POS tag: ${pos}`);
         }
 
-        // Keep punctuation and whitespace literal; other recognized tokens carry both possible lookup forms.
+        // Punctuation and whitespace are pushed onto the result as literal strings, everything else becomes a RichToken with its lemma and part-of-speech tag.
         if (pos === 'PUNCT' || pos === 'SPACE') {
             result.push(token.out(its.value));
         } else {
             result.push({
-                w: token.out(its.value),
+                word: token.out(its.value),
                 // @ts-expect-error wink-nlp returns this value at runtime but omits it from its types.
-                l: token.out(its.lemma),
-                p: pos,
+                lemma: token.out(its.lemma),
+                pos: pos,
             });
         }
     }

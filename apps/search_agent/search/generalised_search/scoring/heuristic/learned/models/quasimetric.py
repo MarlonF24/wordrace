@@ -10,21 +10,22 @@ handles unreachable pairs, whose infinite distance cannot be regressed directly.
 from __future__ import annotations
 
 import torch
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+from torch import Tensor, nn
+
+from ..features.schema import (
     COST_FEATURE_COUNT,
     COST_FEATURE_SLICES,
     FeatureGroup,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.common import (
+from .common import (
     NeuralCostModel,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
+from .config import (
     IQESettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.outputs import (
+from .outputs import (
     CostPredictionBatch,
 )
-from torch import Tensor, nn
 
 
 class IQECostModel(NeuralCostModel[IQESettings]):

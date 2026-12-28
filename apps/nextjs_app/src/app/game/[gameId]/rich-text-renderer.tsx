@@ -30,10 +30,10 @@ export function RichTextRenderer({
         <>
             {tokens.map((token, index) => {
                 // Use original token spelling for display regardless of the game's lookup form.
-                const displayString = typeof token === "string" ? token : token.w;
+                const displayString = typeof token === "string" ? token : token.word;
 
                 // Keep literal text and disabled POS tokens visible without turning them into moves.
-                if (typeof token === "string" || !game.availablePos[token.p]) {
+                if (typeof token === "string" || !game.availablePos[token.pos]) {
                     return (
                         <span key={index} className="whitespace-pre-wrap">
                             {displayString}
@@ -61,7 +61,7 @@ export function RichTextRenderer({
  *
  * @param props - Token, visible content, and destination history for the action.
  * @param props.token - RichToken carrying both possible word forms and its POS.
- * @param props.children - Visible button content, normally token.w.
+ * @param props.children - Visible button content, normally token.word.
  * @param props.side - Player history to extend: start or target.
  * @returns A word button using game/player identities from their context providers.
  */

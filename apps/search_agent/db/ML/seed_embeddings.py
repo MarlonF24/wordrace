@@ -32,7 +32,8 @@ from search_agent.db import (
     Embeddings,
     Words,
 )
-from search_agent.db.db import SYNC_ENGINE
+
+from ..connections import SYNC_ENGINE
 
 
 class EmbeddingSeedSettings(BaseSettings):

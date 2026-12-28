@@ -13,12 +13,13 @@ from typing import Annotated, Literal
 
 import torch
 from pydantic import BaseModel, Field, NonNegativeFloat
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.outputs import (
+from torch import Tensor, nn
+from torchmetrics import Metric
+
+from ..models.outputs import (
     CategoricalCostPredictionBatch,
     CostPredictionBatch,
 )
-from torch import Tensor, nn
-from torchmetrics import Metric
 
 # Group costs of 16 or more when counting rare costs. The cost
 # regression still compares predictions with their original, uncapped labels.
@@ -73,7 +74,7 @@ class ObjectiveSettings(BaseModel, extra="forbid", frozen=True):
     Equal true costs and unreachable choices contribute no ranking penalty."""
 
 
-def cost_group_weights(labels: Tensor, settings: ObjectiveSettings) -> Tensor:
+def calculate_cost_group_weights(labels: Tensor, settings: ObjectiveSettings) -> Tensor:
     """Calculate the fixed weight for each cost bin from training labels.
 
     Args:
@@ -106,7 +107,7 @@ class CostObjective(nn.Module):
     """Combine reachable-cost errors with binary reachability errors."""
 
     weights: Tensor
-    """Fixed vector returned by `cost_group_weights`, stored as a model
+    """Fixed vector returned by `calculate_cost_group_weights`, stored as a model
     buffer so it follows device moves and is retained in full checkpoints."""
 
     def __init__(self, settings: ObjectiveSettings, weights: Tensor) -> None:
@@ -114,7 +115,7 @@ class CostObjective(nn.Module):
 
         Args:
             settings: Selects regression form and the reachability-loss multiplier.
-            weights: One multiplier for each cost bin, in `cost_group_weights` order.
+            weights: One multiplier for each cost bin, in `calculate_cost_group_weights` order.
                 These values are fixed during optimization, not learned parameters.
         """
         super().__init__()

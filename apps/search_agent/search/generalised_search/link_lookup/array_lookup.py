@@ -13,15 +13,16 @@ from search_agent.search.contracts import (
     LinkLookupConstraints,
     LookupWord,
 )
-from search_agent.search.generalised_search.contracts import SearchLink
-from search_agent.search.generalised_search.frontier import BoundLinkLookup, LinkBatch
-from search_agent.search.generalised_search.link_lookup.contracts import LinkLookup
 from search_agent.search.graph.adjacency import (
     TaggedAdjacencyLayout,
     TaggedNeighbours,
     allowed_tags,
 )
 from search_agent.search.graph.artifacts import GraphIdentity
+
+from ..contracts import SearchLink
+from ..frontier import BoundLinkLookup, LinkBatch
+from .contracts import LinkLookup
 
 
 class BoundArrayLinkLookup(BoundLinkLookup):

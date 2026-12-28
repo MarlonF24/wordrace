@@ -12,29 +12,30 @@ from lightning import LightningModule
 from lightning.pytorch.trainer.states import TrainerFn
 from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 from pydantic import BaseModel, field_validator
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.bundles import (
+from torch import Tensor
+
+from ..models.bundles import (
     build_model,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
+from ..models.config import (
     MODEL_SETTINGS,
     ModelSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.outputs import (
+from ..models.outputs import (
     CostPredictionBatch,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.config import (
+from .config import (
     ExperimentIdentity,
     TrainingSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.metrics import (
+from .metrics import (
     CostMetrics,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.objectives import (
+from .objectives import (
     CostObjective,
     ObjectiveSettings,
     legal_move_ranking_loss,
 )
-from torch import Tensor
 
 type TensorBatch = tuple[Tensor, ...]
 """Feature and label tensors passed together to a training or evaluation step."""
@@ -80,7 +81,7 @@ class CostTask(LightningModule):
             model_settings: Validated settings for the selected neural family.
             objective: Validated rules for combining the training errors.
             weights: Fixed weight for each cost group, computed by
-                objectives.cost_group_weights using training labels only.
+                objectives.calculate_cost_group_weights using training labels only.
         """
         super().__init__()
         self.model_settings, self.objective_settings = model_settings, objective

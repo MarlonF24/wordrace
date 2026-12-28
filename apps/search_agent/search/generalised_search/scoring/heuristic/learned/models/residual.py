@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import torch
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.common import (
+from torch import Tensor, nn
+
+from .common import (
     NeuralCostModel,
     predictions_from_heads,
-    selected_columns,
+    selected_feature_columns,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
+from .config import (
     ResidualMLPSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.outputs import (
+from .outputs import (
     CostPredictionBatch,
 )
-from torch import Tensor, nn
 
 
 class ResidualBlock(nn.Module):
@@ -69,7 +70,7 @@ class ResidualCostModel(NeuralCostModel[ResidualMLPSettings]):
             settings: Model dimensions, feature choices and output representation."""
         # Select inputs once so inference and training use identical feature removal.
         super().__init__(settings)
-        columns = selected_columns(settings)
+        columns = selected_feature_columns(settings)
         self.register_buffer("columns", torch.tensor(columns), persistent=False)
         self.input_width = len(columns)
         """Number of retained inputs passed to the first linear layer."""

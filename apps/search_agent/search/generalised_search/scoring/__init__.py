@@ -1,8 +1,7 @@
 """Public scorer factories, bound contracts, and built-in priority formulas."""
 
-from search_agent.search.generalised_search.contracts import SearchNode
-from search_agent.search.generalised_search.frontier import BoundScorer, Scores
-
+from ..contracts import SearchNode
+from ..frontier import BoundScorer, Scores
 from .contracts import InformedScorer, Scorer, UninformedScorer
 from .heuristic import BoundHeuristic, CallableHeuristic, Heuristic
 from .informed import AStarScorer, GreedyScorer, HeuristicScorer, make_policy_scorer

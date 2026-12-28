@@ -20,25 +20,26 @@ import torch
 from pydantic import PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from search_agent.search.contracts import EdgeConstraints
-from search_agent.search.generalised_search.scoring.heuristic.learned.artifacts import (
+from search_agent.search.graph.artifacts import GraphIdentity
+from search_agent.search.network_analysis.analysis import load_network
+
+from ..artifacts import (
     freeze_json,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.data.route_examples import (
-    RouteDataSettings,
+from ..data.route_examples import (
+    RouteExampleSettings,
     RuleCase,
     assemble,
     generate,
     prepare_tables,
     rule_cases,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.index import (
+from ..features.graph.index import (
     GraphFeatureIndex,
 )
-from search_agent.search.graph.artifacts import GraphIdentity
-from search_agent.search.network_analysis.network_analysis import load_network
 
 
-class WorkerSettings(BaseSettings):
+class ExperimentWorkerSettings(BaseSettings):
     """Locate worker outputs and limit CPU concurrency by available memory."""
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
@@ -52,7 +53,7 @@ class WorkerSettings(BaseSettings):
     """Estimated additional RAM required by each data or assessment worker."""
 
 
-def available_workers(settings: WorkerSettings) -> int:
+def available_workers(settings: ExperimentWorkerSettings) -> int:
     """Use spare CPU and RAM while reserving memory for VS Code and graph-loading peaks."""
     memory = dict(
         line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines()
@@ -77,7 +78,7 @@ def available_workers(settings: WorkerSettings) -> int:
     return count
 
 
-def generate_rule_shard(arguments: tuple[RouteDataSettings, Path]) -> str:
+def generate_rule_shard(arguments: tuple[RouteExampleSettings, Path]) -> str:
     """Generate one disjoint rule catalogue in an isolated output directory."""
     settings, rules_path = arguments
     torch.set_num_threads(1)
@@ -107,7 +108,9 @@ def link_completed_shard(source: Path, destination: Path) -> None:
 
 
 def generate_fresh(
-    settings: WorkerSettings, source: RouteDataSettings, rules: list[RuleCase]
+    settings: ExperimentWorkerSettings,
+    source: RouteExampleSettings,
+    rules: list[RuleCase],
 ) -> None:
     """Generate independent rule shards concurrently, then assemble their unchanged labels."""
     if (source.output_dir / "ready.json").exists():
@@ -122,7 +125,7 @@ def generate_fresh(
     )
     prepare_tables(source, vertices)
     workers = min(available_workers(settings), len(rules))
-    jobs: list[tuple[RouteDataSettings, Path]] = []
+    jobs: list[tuple[RouteExampleSettings, Path]] = []
     for index in range(workers):
         directory = (
             settings.root / "fresh-workers" / f"pool-{workers}" / f"worker-{index}"
@@ -224,7 +227,9 @@ def prepare_backgrounds(inputs: Path, landmarks: int) -> None:
 
 
 def prepare_data(
-    settings: WorkerSettings, data: RouteDataSettings, minimum_free_gib: int = 32
+    settings: ExperimentWorkerSettings,
+    data: RouteExampleSettings,
+    minimum_free_gib: int = 32,
 ) -> None:
     """Generate disjoint rule shards and assemble all three dataset stages.
 

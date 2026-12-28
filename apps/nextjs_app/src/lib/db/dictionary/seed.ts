@@ -10,10 +10,10 @@ import { pipeline } from 'node:stream/promises';
 import { createReadStream } from 'node:fs';
 import { dictionary, dictionaryRaw, words } from './schema';
 import { getTableUniqueName } from 'drizzle-orm';
-import { tokenizeToRichText } from '@/lib/lemmatisation';
+import { tokenizeToRichText } from '@/lib/rich-text-tokenization';
 import { stringify } from 'csv-stringify';
 import split2 from 'split2';
-import { setCorrUnionField } from '@/lib/utils';
+import { setFieldValue } from '@/lib/utils';
 import { SETTINGS } from '@/settings';
 
 import {
@@ -34,7 +34,7 @@ import {
     type LexicalEntry,
 } from './types';
 
-const dbConfig = {
+const databaseConnectionOptions = {
     host: SETTINGS.dbHost,
     port: SETTINGS.dbPort,
     user: SETTINGS.dbUser,
@@ -45,9 +45,9 @@ const dbConfig = {
 const EXPECTED_DICTIONARY_ROW_COUNT = 1_454_988;
 
 // include schema: schema.name
-const fullDictionaryName = getTableUniqueName(dictionary);
-const fullDictionaryRawName = getTableUniqueName(dictionaryRaw);
-const fullWordsName = getTableUniqueName(words);
+const qualifiedDictionaryTableName = getTableUniqueName(dictionary);
+const qualifiedRawDictionaryTableName = getTableUniqueName(dictionaryRaw);
+const qualifiedWordsTableName = getTableUniqueName(words);
 
 /**
  * Replace the raw-entry table with entries streamed from a JSONL file.
@@ -57,33 +57,33 @@ const fullWordsName = getTableUniqueName(words);
  * this many rows. Otherwise, erase the existing raw entries before importing.
  * @throws Error if no source path is configured or a file/database operation fails.
  */
-async function loadRawData(
+async function importRawDictionaryEntries(
     jsonlPath: string | undefined = SETTINGS.seedDataPath,
     minRowsForAbort: number = EXPECTED_DICTIONARY_ROW_COUNT
 ) {
     // Require an input file before opening connections or clearing imported rows.
     if (!jsonlPath) throw new Error(`Path ${jsonlPath} is not set.`);
 
-    const client = new pg.Client(dbConfig);
+    const client = new pg.Client(databaseConnectionOptions);
     await client.connect();
 
 
-    const res = await client.query(`SELECT COUNT(*) FROM ${fullDictionaryRawName}`);
+    const res = await client.query(`SELECT COUNT(*) FROM ${qualifiedRawDictionaryTableName}`);
     const count = res.rows[0].count;
     if (count >= minRowsForAbort) {
-        console.log(`Found ${count} which is greater than or equal to minRowsForAbort (${minRowsForAbort}) entries in ${fullDictionaryRawName}. Not touching table.`);
+        console.log(`Found ${count} which is greater than or equal to minRowsForAbort (${minRowsForAbort}) entries in ${qualifiedRawDictionaryTableName}. Not touching table.`);
         await client.end();
         return;
     }
 
-    console.log(`Found ${count} < minRowsForAbort (${minRowsForAbort}): Truncating ${fullDictionaryRawName}...`);
-    await client.query(`TRUNCATE TABLE ${fullDictionaryRawName} RESTART IDENTITY`);
+    console.log(`Found ${count} < minRowsForAbort (${minRowsForAbort}): Truncating ${qualifiedRawDictionaryTableName}...`);
+    await client.query(`TRUNCATE TABLE ${qualifiedRawDictionaryTableName} RESTART IDENTITY`);
 
 
     console.log('Streaming JSONL to Postgres...');
     const copyStream = client.query(
         copyFrom(
-            `COPY ${fullDictionaryRawName} (${dictionaryRaw.raw_data.name}) FROM STDIN WITH (FORMAT csv, QUOTE e'\\x01', DELIMITER e'\\x02')`
+            `COPY ${qualifiedRawDictionaryTableName} (${dictionaryRaw.raw_data.name}) FROM STDIN WITH (FORMAT csv, QUOTE e'\\x01', DELIMITER e'\\x02')`
         )
     );
 
@@ -103,15 +103,15 @@ async function loadRawData(
  * after importing new raw words.
  */
 async function rebuildProcessedDictionary() {
-    const readerClient = new pg.Client(dbConfig);
-    const writerClient = new pg.Client(dbConfig);
+    const readerClient = new pg.Client(databaseConnectionOptions);
+    const writerClient = new pg.Client(databaseConnectionOptions);
 
     try {
         await Promise.all([readerClient.connect(), writerClient.connect()]);
 
         // Require source entries before replacing a dictionary restored from a processed dump.
         const source = await readerClient.query<{ has_entries: boolean }>(
-            `SELECT EXISTS (SELECT 1 FROM ${fullDictionaryRawName}) AS has_entries`
+            `SELECT EXISTS (SELECT 1 FROM ${qualifiedRawDictionaryTableName}) AS has_entries`
         );
         if (!source.rows[0].has_entries) {
             throw new Error('Cannot rebuild the processed dictionary: the raw-entry table is empty. Import raw entries first.');
@@ -119,7 +119,7 @@ async function rebuildProcessedDictionary() {
 
         // Replace processed rows atomically; failed database operations restore the old rows.
         await writerClient.query('BEGIN');
-        await writerClient.query(`TRUNCATE TABLE ${fullDictionaryName}`);
+        await writerClient.query(`TRUNCATE TABLE ${qualifiedDictionaryTableName}`);
 
         console.log('Processing and hydrating...');
 
@@ -129,14 +129,14 @@ async function rebuildProcessedDictionary() {
             copyTo(
                 `COPY (
                     SELECT jsonb_agg(${dictionaryRaw.raw_data.name}) 
-                    FROM ${fullDictionaryRawName} 
+                    FROM ${qualifiedRawDictionaryTableName}
                     GROUP BY LOWER(${dictionaryRaw.raw_data.name}->>'word')
                 ) TO STDOUT WITH (FORMAT csv, QUOTE e'\\x01', DELIMITER e'\\x02')`
             )
         );
         const importStream = writerClient.query(
             copyFrom(
-                `COPY ${fullDictionaryName} FROM STDIN WITH (FORMAT csv)`
+                `COPY ${qualifiedDictionaryTableName} FROM STDIN WITH (FORMAT csv)`
             )
         );
 
@@ -231,7 +231,7 @@ function processObjectLexicalFields<T extends FlatObjectSelectableLexicalKey>(
         (acc, lexicalKey) => {
             const lexVal = rawObj[lexicalKey];
             if (lexVal) {
-                setCorrUnionField(acc, lexicalKey, processObjectLexicalField(lexVal, lexicalKey));
+                setFieldValue(acc, lexicalKey, processObjectLexicalField(lexVal, lexicalKey));
             }
             return acc;
         },
@@ -265,10 +265,10 @@ function processObjectLexicalField<K extends FlatObjectSelectableLexicalKey>(
             fieldsToPrint.reduce(
                 (entries, printKey) => {
                     if (printKey in item) {
-                        const val = (item as FlatObjectSelectableLexicalFields[K])[
+                        const fieldValue = (item as FlatObjectSelectableLexicalFields[K])[
                             printKey
                         ] as string;
-                        entries.push([printKey, tokenizeToRichText(val)]);
+                        entries.push([printKey, tokenizeToRichText(fieldValue)]);
                     }
                     return entries;
                 },
@@ -324,11 +324,11 @@ export function processSenses(senses: RawSense[]): GlossNode[] {
         };
 
         // Keep only field values and definition text not already shown by the parent.
-        const diffObjectSenseLexicalFields = getDiffObjectSenseLexicalFields(sense, parentSense);
+        const fieldsWithoutParentValues = getSenseFieldsWithoutParentValues(sense, parentSense);
 
         glossNode.lexicalFields = processObjectLexicalFields(
-            diffObjectSenseLexicalFields,
-            Object.keys(diffObjectSenseLexicalFields) as (keyof typeof diffObjectSenseLexicalFields)[]
+            fieldsWithoutParentValues,
+            Object.keys(fieldsWithoutParentValues) as (keyof typeof fieldsWithoutParentValues)[]
         );
 
         // Remove the parent's full definition prefix before tokenizing this node's new text.
@@ -362,46 +362,46 @@ export function processSenses(senses: RawSense[]): GlossNode[] {
  * @param parentSense - Parent meaning, if one was found in the source order.
  * @returns Supported fields with inherited array items removed.
  */
-function getDiffObjectSenseLexicalFields(sense: RawSense, parentSense?: RawSense) {
-    const diffObjectSenseLexicalFields: Partial<
+function getSenseFieldsWithoutParentValues(sense: RawSense, parentSense?: RawSense) {
+    const fieldsWithoutParentValues: Partial<
         Pick<RawSenseLexicalFields, Extract<SelectableSenseLexicalKey, FlatObjectSelectableLexicalKey>>
     > = {};
 
     for (const senseLexicalKey of SELECTABLE_SENSE_LEXICAL_KEYS) {
         if (senseLexicalKey === 'glosses') continue;
 
-        const val = sense[senseLexicalKey];
-        if (val === undefined) continue;
+        const fieldValue = sense[senseLexicalKey];
+        if (fieldValue === undefined) continue;
 
-        const parentVal = parentSense ? parentSense[senseLexicalKey] : undefined;
+        const parentFieldValue = parentSense ? parentSense[senseLexicalKey] : undefined;
 
-        if (!parentVal) {
+        if (!parentFieldValue) {
             // Without a parent value, the whole field belongs to this meaning.
-            setCorrUnionField(diffObjectSenseLexicalFields, senseLexicalKey, val);
+            setFieldValue(fieldsWithoutParentValues, senseLexicalKey, fieldValue);
             continue;
         }
 
-        const parentType = typeof parentVal;
-        const valType = typeof val;
+        const parentValueType = typeof parentFieldValue;
+        const fieldValueType = typeof fieldValue;
 
         // A child and parent must describe the same section using compatible source shapes.
-        if (valType !== parentType) {
+        if (fieldValueType !== parentValueType) {
             throw new Error(
-                `Type mismatch between parent and child sense for key ${senseLexicalKey} whilst diffing in processSenses. Parent type: ${parentType}, Child type: ${valType}. This should not happen as the data structure is consistent, but if it does, gotta handle it in the code.`
+                `Type mismatch between parent and child sense for key ${senseLexicalKey} whilst diffing in processSenses. Parent type: ${parentValueType}, Child type: ${fieldValueType}. This should not happen as the data structure is consistent, but if it does, gotta handle it in the code.`
             );
         }
 
-        if (Array.isArray(val) && Array.isArray(parentVal)) {
+        if (Array.isArray(fieldValue) && Array.isArray(parentFieldValue)) {
             // Source arrays repeat the parent's items before adding child-specific items.
-            const diff = val.slice(parentVal.length);
+            const valuesWithoutParentPrefix = fieldValue.slice(parentFieldValue.length);
 
-            if (diff.length > 0) setCorrUnionField(diffObjectSenseLexicalFields, senseLexicalKey, diff);
-        } else if (JSON.stringify(parentVal) !== JSON.stringify(val)) {
-            setCorrUnionField(diffObjectSenseLexicalFields, senseLexicalKey, val);
+            if (valuesWithoutParentPrefix.length > 0) setFieldValue(fieldsWithoutParentValues, senseLexicalKey, valuesWithoutParentPrefix);
+        } else if (JSON.stringify(parentFieldValue) !== JSON.stringify(fieldValue)) {
+            setFieldValue(fieldsWithoutParentValues, senseLexicalKey, fieldValue);
         }
     }
 
-    return diffObjectSenseLexicalFields;
+    return fieldsWithoutParentValues;
 }
 // Require an explicit maintenance operation; processed rebuilds preserve dependent stores.
 if (import.meta.main) {
@@ -409,16 +409,16 @@ if (import.meta.main) {
     if (command === 'rebuild-processed') {
         await rebuildProcessedDictionary();
     } else if (command === 'sync-vocabulary') {
-        const client = new pg.Client(dbConfig);
+        const client = new pg.Client(databaseConnectionOptions);
         await client.connect();
         try {
             // Add new processed keys without deleting vocabulary or dependent embeddings.
-            await client.query(`INSERT INTO ${fullWordsName} (word) SELECT word FROM ${fullDictionaryName} ON CONFLICT DO NOTHING`);
+            await client.query(`INSERT INTO ${qualifiedWordsTableName} (word) SELECT word FROM ${qualifiedDictionaryTableName} ON CONFLICT DO NOTHING`);
         } finally {
             await client.end();
         }
     } else if (command === 'import-raw') {
-        await loadRawData();
+        await importRawDictionaryEntries();
     } else {
         throw new Error('Use rebuild-processed, sync-vocabulary, or import-raw. These operations are never run by ordinary deployment.');
     }

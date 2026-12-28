@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import torch as t
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+import torch
+
+from ..features.schema import (
     CostLabelBatch,
 )
 
@@ -36,7 +37,7 @@ class CategoricalCostPredictionBatch(CostPredictionBatch):
     Thus we can include classification logits as an additional field.
     """
 
-    cost_logits: t.Tensor
+    cost_logits: torch.Tensor
     """One score per cost group and example. With 17 groups,
     columns 0–15 represent those integer cost values and column 16 means 16 or more.
     Softmax converts these scores to probabilities. The cost is their

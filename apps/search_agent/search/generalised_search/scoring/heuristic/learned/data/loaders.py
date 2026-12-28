@@ -9,23 +9,24 @@ import numpy as np
 import torch
 from lightning import LightningDataModule
 from search_agent.search.contracts import EdgeDirection
-from search_agent.search.generalised_search.scoring.heuristic.learned.artifacts import (
+from torch import Tensor
+from torch.utils.data import DataLoader, Dataset, Subset, TensorDataset
+
+from ..artifacts import (
     sha256_file,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.data.storage import (
-    MapCostDataset,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+from ..features.schema import (
     COST_FEATURE_SLICES,
     GRAPH_SETTING_COLUMNS,
     TARGET_EMBEDDING_COLUMNS,
     FeatureGroup,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.config import (
-    DataSettings,
+from ..training.config import (
+    TrainingDataSettings,
 )
-from torch import Tensor
-from torch.utils.data import DataLoader, Dataset, Subset, TensorDataset
+from .storage import (
+    MapCostDataset,
+)
 
 
 def equivalent_query_groups(features: Tensor, endpoint_ids: Tensor) -> np.ndarray:
@@ -65,7 +66,7 @@ def equivalent_query_groups(features: Tensor, endpoint_ids: Tensor) -> np.ndarra
 
 def split_indices(
     features: Tensor,
-    settings: DataSettings,
+    settings: TrainingDataSettings,
     seed: int,
     endpoint_ids: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
@@ -195,7 +196,7 @@ class CostDataModule(LightningDataModule):
     creating loaders. No database connection is needed.
     """
 
-    def __init__(self, settings: DataSettings, ranking: bool = False) -> None:
+    def __init__(self, settings: TrainingDataSettings, ranking: bool = False) -> None:
         """Store loading options and initialize reproducible row shuffling.
 
         Args:
@@ -206,7 +207,7 @@ class CostDataModule(LightningDataModule):
         """
         super().__init__()
         self.settings, self.seed = settings, settings.split_seed
-        """settings: Dataset, partition, and loader options from `DataSettings`.
+        """settings: Dataset, partition, and loader options from `TrainingDataSettings`.
 
         seed: The value of `settings.split_seed`, shared by partitioning and loaders."""
         self.ranking = ranking

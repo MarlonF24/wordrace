@@ -27,7 +27,7 @@ from pydantic import (
     PositiveInt,
 )
 from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
-from search_agent.db.db import ASYNC_ENGINE, ASYNC_SESSION_MAKER
+from search_agent.db.connections import ASYNC_ENGINE, ASYNC_SESSION_MAKER
 from search_agent.search.assembly import build_learned_search
 from search_agent.search.benchmark import BenchmarkCase, BenchmarkReference
 from search_agent.search.benchmark import measure_query as measure_search_query
@@ -40,14 +40,15 @@ from search_agent.search.generalised_search.algorithm import (
     GeneralisedShortestPathSearch,
 )
 from search_agent.search.generalised_search.link_lookup.array_lookup import ArrayGraph
-from search_agent.search.generalised_search.link_lookup.db_lookup import (
+from search_agent.search.generalised_search.link_lookup.database_lookup import (
     DatabaseLinkLookup,
 )
 from search_agent.search.generalised_search.scoring import UniformCostScorer
-from search_agent.search.generalised_search.scoring.heuristic.learned.serving.config import (
+
+from ..serving.config import (
     ServingManifest,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.serving.predictor import (
+from ..serving.predictor import (
     LearnedCostPredictor,
 )
 
@@ -71,7 +72,7 @@ class ProductionCase(BaseModel):
     """Offline exact cost, with -1 for unreachable pairs."""
 
 
-class QueryMeasurement(ProductionCase):
+class ProductionQueryMeasurement(ProductionCase):
     """Record one outcome, retaining failures in latency and success statistics."""
 
     elapsed_seconds: float
@@ -110,7 +111,7 @@ class ProductionReport(BaseModel):
     """Cooperative traversal limit for the selected algorithm."""
     batch_seconds: float = 0
     """Time to execute the complete batch, excluding validation."""
-    queries: list[QueryMeasurement] = Field(default_factory=list)
+    queries: list[ProductionQueryMeasurement] = Field(default_factory=list)
     """Timed outcomes including failed and timed-out operations."""
     snapshot_mismatches: int = 0
     """Sampled source/rule sets differing from the live database."""
@@ -156,14 +157,14 @@ type ProductionOperation = Callable[
 """Asynchronous operation used to evaluate a production-style route query."""
 
 
-async def measure_query(
+async def measure_admitted_query(
     case: ProductionCase,
     operation: ProductionOperation,
     admission: asyncio.Semaphore,
     submitted: float,
     *,
     reference_comparable: bool,
-) -> QueryMeasurement:
+) -> ProductionQueryMeasurement:
     """Use common query measurement while recording production admission waits."""
 
     async def run(
@@ -193,7 +194,7 @@ async def measure_query(
             algorithm="production",
             reference_comparable=reference_comparable,
         )
-    return QueryMeasurement(
+    return ProductionQueryMeasurement(
         **case.model_dump(),
         elapsed_seconds=measured.elapsed_seconds,
         response_seconds=started - submitted + measured.elapsed_seconds,
@@ -347,7 +348,7 @@ async def measure(settings: ProductionSettings) -> None:
     report.queries = list(
         await asyncio.gather(
             *(
-                measure_query(
+                measure_admitted_query(
                     case,
                     operation,
                     admission,

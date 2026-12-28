@@ -12,7 +12,7 @@ import {
     type SearchRequest,
 } from "@/api-clients/search_agent";
 import { DATA_DB } from "@/lib/db";
-import { setLikeToArray } from "@/lib/db/data";
+import { getEnabledKeys } from "@/lib/db/data";
 import { SETTINGS } from "@/settings";
 
 /**
@@ -175,8 +175,8 @@ export async function GET(
         target: targetStep.word,
         constraints: {
             lemmatized: game.lemmatise,
-            available_lexical_fields: setLikeToArray(game.lexicalFields),
-            available_pos: setLikeToArray(game.availablePos),
+            available_lexical_fields: getEnabledKeys(game.lexicalFields),
+            available_pos: getEnabledKeys(game.availablePos),
         },
     };
     const outcome = await searchRoute(game.mode, payload);

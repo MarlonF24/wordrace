@@ -33,6 +33,9 @@ done
 "${compose[@]}" pull "$SERVICE_NAME"
 
 if [[ "$SERVICE_NAME" == "nextjs_app" ]]; then
+    # Keep requests from reading or writing a JSON format while migrations change it.
+    # A failed migration leaves the web app stopped until the operator resolves it.
+    "${compose[@]}" stop nextjs_app
     "${compose[@]}" run --rm --no-deps nextjs_migrate
     "${compose[@]}" up -d --wait --wait-timeout 120 --no-deps nextjs_app
     "${compose[@]}" up -d --no-deps caddy

@@ -7,7 +7,7 @@ import {
     type RichText
 } from "@/lib/db/dictionary/types";
 
-import { PosBadge } from "./posBadge";
+import { PosBadge } from "./pos-badge";
 import { RichTextRenderer } from "./rich-text-renderer";
 
 
@@ -16,7 +16,7 @@ import { RichTextRenderer } from "./rich-text-renderer";
  *
  * @param props - Text value and lane behavior for the badge.
  * @param props.tokens - RichText from a configured property such as synonym.word.
- * @param props.side - History receiving clicks on enabled word tokens.
+ * @param props.side - RaceHistory receiving clicks on enabled word tokens.
  * @param props.className - Optional additional classes merged with badge styling.
  * @returns A styled badge containing RichTextRenderer; the badge itself adds no move.
  */
@@ -52,7 +52,7 @@ export function LexicalFieldBadge({
  * @param props - Section, filtered dictionary record, and lane.
  * @param props.lexicalKey - Name of an entry-level section such as synonyms.
  * @param props.record - WordRecord already filtered to the current game's fields.
- * @param props.side - History receiving clicks in all rendered values.
+ * @param props.side - RaceHistory receiving clicks in all rendered values.
  * @returns Values grouped under the source entries' part-of-speech labels.
  */
 export function LexicalFieldDisplay({

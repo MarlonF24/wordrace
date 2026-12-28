@@ -40,7 +40,7 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.models.con
     MODEL_SETTINGS,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.training.config import (
-    DataSettings,
+    TrainingDataSettings,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.training.objectives import (
     CostObjective,
@@ -111,7 +111,7 @@ def test_explicit_id_splits_keep_ranking_partners_out_of_held_out_rows(
     }
     torch.save(metadata, examples)
     data = CostDataModule(
-        DataSettings(path=dataset, examples_path=examples, split_by="source"),
+        TrainingDataSettings(path=dataset, examples_path=examples, split_by="source"),
         ranking=True,
     )
     data.setup()

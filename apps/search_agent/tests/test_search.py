@@ -42,7 +42,7 @@ from search_agent.search.generalised_search.scoring.heuristic import BoundHeuris
 from search_agent.search.generalised_search.scoring.informed import make_policy_scorer
 
 
-class MemoryLookup:
+class InMemoryLinkLookup:
     """Share synthetic edges and call accounting across request-bound readers."""
 
     def __init__(
@@ -70,7 +70,9 @@ class MemoryLookup:
 class MemoryReader:
     """Read one synthetic graph under declared traversal constraints."""
 
-    def __init__(self, owner: MemoryLookup, constraints: LinkLookupConstraints) -> None:
+    def __init__(
+        self, owner: InMemoryLinkLookup, constraints: LinkLookupConstraints
+    ) -> None:
         self.owner, self.constraints = owner, constraints
 
     async def __call__(self, words: Collection[str]) -> LinkBatch:
@@ -113,7 +115,9 @@ class StaticScorer(Scorer, BoundScorer):
 
 def make_frontier(scorer: BoundScorer | None = None) -> Frontier:
     """Create a ready frontier without implicitly queueing its root."""
-    frontier = Frontier("root", MemoryLookup({}).bind_constraints(EdgeConstraints()))
+    frontier = Frontier(
+        "root", InMemoryLinkLookup({}).bind_constraints(EdgeConstraints())
+    )
     frontier.attach_scorer(scorer if scorer is not None else UniformCostScorer())
     return frontier
 
@@ -157,8 +161,8 @@ def test_weighted_regular_and_collide_match_exact_oracles(
                 for s in range(7)
             }
             outgoing, incoming = (
-                MemoryLookup(graph),
-                MemoryLookup(reverse_links(graph), EdgeDirection.INCOMING),
+                InMemoryLinkLookup(graph),
+                InMemoryLinkLookup(reverse_links(graph), EdgeDirection.INCOMING),
             )
             regular = GeneralisedShortestPathSearch.bidirectional_uniform_cost(
                 outgoing, incoming, batch_size=batch_size
@@ -196,7 +200,7 @@ def test_reopening_propagates_improvements_and_solution_limit() -> None:
         for limit, expected in ((1, 6), (2, 3), (None, 3)):
             search = GeneralisedShortestPathSearch.one_way(
                 StaticScorer({"shared": 0, "detour": 10}),
-                link_lookup=MemoryLookup(graph),
+                link_lookup=InMemoryLinkLookup(graph),
                 max_solutions=limit,
             )
             result = await search.search("start", "goal")
@@ -252,7 +256,7 @@ def test_boundary_meeting_needs_no_continuation(cap: float, found: bool) -> None
 
     async def check() -> None:
         """Accept a boundary meeting without scoring or expanding its completed path."""
-        lookup = MemoryLookup({"s": (SearchLink("t"),)})
+        lookup = InMemoryLinkLookup({"s": (SearchLink("t"),)})
         search = GeneralisedShortestPathSearch.one_way(
             UniformCostScorer(), link_lookup=lookup, max_cost=cap
         )
@@ -267,7 +271,9 @@ def test_combined_lane_and_exhaustion_limits() -> None:
 
     async def check() -> None:
         """Apply combined-solution and individual-lane limits to the same graph."""
-        lookup = MemoryLookup({"s": (SearchLink("m", 2),), "t": (SearchLink("m", 2),)})
+        lookup = InMemoryLinkLookup(
+            {"s": (SearchLink("m", 2),), "t": (SearchLink("m", 2),)}
+        )
         for total, lane, found in ((4, math.inf, False), (5, 2, False), (5, 3, True)):
             search = GeneralisedShortestPathSearch.collide(
                 UniformCostScorer(),
@@ -284,8 +290,10 @@ def test_combined_lane_and_exhaustion_limits() -> None:
         }
         search = GeneralisedShortestPathSearch(
             UniformCostScorer(),
-            start_lookup=MemoryLookup(graph),
-            target_lookup=MemoryLookup(reverse_links(graph), EdgeDirection.INCOMING),
+            start_lookup=InMemoryLinkLookup(graph),
+            target_lookup=InMemoryLinkLookup(
+                reverse_links(graph), EdgeDirection.INCOMING
+            ),
             frontier_selection=FrontierSelection.LEAST_WORK,
             max_cost=math.inf,
             max_lane_cost=3,
@@ -308,7 +316,7 @@ def test_shared_budgets_partial_batches_and_dead_ends() -> None:
         }
         for budget in (0, 1, 2, 3, 5):
             for collide_mode in (False, True):
-                lookup = MemoryLookup(graph)
+                lookup = InMemoryLinkLookup(graph)
                 factory = (
                     GeneralisedShortestPathSearch.collide
                     if collide_mode
@@ -325,7 +333,7 @@ def test_shared_budgets_partial_batches_and_dead_ends() -> None:
                 )
                 assert len(lookup.calls) <= budget
                 assert (result is not None) == (budget >= (3 if collide_mode else 2))
-        dead = MemoryLookup({})
+        dead = InMemoryLinkLookup({})
         assert (
             await GeneralisedShortestPathSearch.collide(
                 UniformCostScorer(), link_lookup=dead
@@ -353,7 +361,7 @@ def test_fixed_target_promises_do_not_bound_collide_solutions() -> None:
             total_bound=True,
         )
         search = GeneralisedShortestPathSearch.collide(
-            scorer, link_lookup=MemoryLookup(graph), max_cost=10
+            scorer, link_lookup=InMemoryLinkLookup(graph), max_cost=10
         )
         frontiers = await search._prepare_frontiers(
             SearchNodePair(SearchNode("s", 0, 0), SearchNode("t", 0, 0)),
@@ -363,7 +371,7 @@ def test_fixed_target_promises_do_not_bound_collide_solutions() -> None:
             meeting.cost async for meeting in search._meeting_solutions(frontiers)
         ] == [9, 4]
         for bound, expected in ((True, ["s"]), (False, ["s", "a", "b"])):
-            lookup = MemoryLookup(
+            lookup = InMemoryLinkLookup(
                 {"s": (SearchLink("t", 5), SearchLink("a")), "a": (SearchLink("b"),)}
             )
             search = GeneralisedShortestPathSearch.one_way(
@@ -448,7 +456,7 @@ def test_target_binding_and_public_validation() -> None:
     async def check() -> None:
         """Verify active target preparation and rejection of invalid public arguments."""
         heuristic = RecordingHeuristic()
-        lookup = MemoryLookup(
+        lookup = InMemoryLinkLookup(
             {"ice cream": (SearchLink("über"),)}, EdgeDirection.INCOMING
         )
         search = GeneralisedShortestPathSearch.one_way(
@@ -494,7 +502,7 @@ class DelayedReader(MemoryReader):
         return {}
 
 
-class DelayedLookup(MemoryLookup):
+class DelayedLookup(InMemoryLinkLookup):
     """Inject suspended reads through the normal lookup binding interface."""
 
     def bind_constraints(self, rules: EdgeConstraints) -> DelayedReader:
@@ -527,7 +535,9 @@ def test_timeout_retains_incumbent_and_propagates_external_errors() -> None:
         observer.assert_called_once_with()
         delayed = GeneralisedShortestPathSearch.one_way(
             DelayedScorer(),
-            link_lookup=MemoryLookup({"s": (SearchLink("t", 5), SearchLink("a"))}),
+            link_lookup=InMemoryLinkLookup(
+                {"s": (SearchLink("t", 5), SearchLink("a"))}
+            ),
         )
         assert await delayed.search("s", "t", timeout_seconds=0.02) is not None
         with pytest.raises(TimeoutError):
@@ -559,7 +569,7 @@ def test_invalid_provider_values_fail_clearly() -> None:
         with pytest.raises(ValueError, match="MIN_EDGE_COST"):
             await GeneralisedShortestPathSearch.one_way(
                 UniformCostScorer(),
-                link_lookup=MemoryLookup({"s": (SearchLink("t", 0.5),)}),
+                link_lookup=InMemoryLinkLookup({"s": (SearchLink("t", 0.5),)}),
             ).search("s", "t")
 
     asyncio.run(check())
@@ -647,8 +657,10 @@ def test_direction_aware_bounds_match_meeting_oracle(
             ):
                 search = GeneralisedShortestPathSearch(
                     AStarScorer(ExactHeuristic(distances)),
-                    start_lookup=MemoryLookup(graphs[start_direction], start_direction),
-                    target_lookup=MemoryLookup(
+                    start_lookup=InMemoryLinkLookup(
+                        graphs[start_direction], start_direction
+                    ),
+                    target_lookup=InMemoryLinkLookup(
                         graphs[target_direction], target_direction
                     ),
                     frontier_selection=selection,
@@ -681,8 +693,8 @@ def test_declared_total_bound_prunes_forward_reverse_continuations() -> None:
             "detour": (SearchLink("end"),),
         }
         for declared in (False, True):
-            outgoing = MemoryLookup(graph)
-            incoming = MemoryLookup(reverse_links(graph), EdgeDirection.INCOMING)
+            outgoing = InMemoryLinkLookup(graph)
+            incoming = InMemoryLinkLookup(reverse_links(graph), EdgeDirection.INCOMING)
             search = GeneralisedShortestPathSearch.directed(
                 StaticScorer({"s": 0, "t": 0, "detour": 100}, total_bound=declared),
                 outgoing,
@@ -719,7 +731,7 @@ def test_reverse_rule_inclusion_requires_matching_forms_and_contained_masks() ->
 
 def test_forced_admissibility_diagnostic_can_return_a_more_expensive_route() -> None:
     """The evaluation override must expose the quality risk of trusting learned bounds."""
-    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.engine import (
+    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.search_execution import (
         search_case,
     )
 

@@ -9,7 +9,7 @@ import { playerTable } from "@/lib/db/data";
  * Full selected playerTable row for the current browser identity, or null outside
  * a provider. This context does not contain game membership or move histories.
  */
-export const PlayerIdContext = createContext<InferSelectModel<typeof playerTable> | null>(null);
+export const PlayerContext = createContext<InferSelectModel<typeof playerTable> | null>(null);
 
 /**
  * Make the cookie-identified player row available to client components.
@@ -20,9 +20,9 @@ export const PlayerIdContext = createContext<InferSelectModel<typeof playerTable
  */
 export function PlayerProvider({ children, value }: { children: React.ReactNode; value: InferSelectModel<typeof playerTable> }) {
     return (
-        <PlayerIdContext.Provider value={value}>
+        <PlayerContext.Provider value={value}>
             {children}
-        </PlayerIdContext.Provider>
+        </PlayerContext.Provider>
     )
 }
 
@@ -33,9 +33,9 @@ export function PlayerProvider({ children, value }: { children: React.ReactNode;
  * @throws Error when the component is not wrapped by PlayerProvider.
  */
 export function usePlayer() {
-    const playerId = useContext(PlayerIdContext);
+    const player = useContext(PlayerContext);
 
-    if (!playerId) throw new Error("usePlayer must be used within a PlayerProvider");
+    if (!player) throw new Error("usePlayer must be used within a PlayerProvider");
 
-    return playerId;
+    return player;
 }

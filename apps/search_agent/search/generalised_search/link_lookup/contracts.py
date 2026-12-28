@@ -3,7 +3,8 @@
 from typing import Protocol, runtime_checkable
 
 from search_agent.search.contracts import EdgeConstraints
-from search_agent.search.generalised_search.frontier import BoundLinkLookup
+
+from ..frontier import BoundLinkLookup
 
 
 @runtime_checkable

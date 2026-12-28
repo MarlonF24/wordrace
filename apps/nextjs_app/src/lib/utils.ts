@@ -11,7 +11,7 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
-const FALSY_VALUES = new Set<unknown>([false, null, undefined, "", " ", "[]", "{}"]);
+const EMPTY_FIELD_MARKERS = new Set<unknown>([false, null, undefined, "", " ", "[]", "{}"]);
 
 /**
  * Recognize values treated as empty by dictionary/UI utilities.
@@ -21,8 +21,8 @@ const FALSY_VALUES = new Set<unknown>([false, null, undefined, "", " ", "[]", "{
  * explicit strings " ", "[]", and "{}". This is not a general trim operation:
  * for example, two spaces are not the same special value as one space.
  */
-export function isFalsy(value: unknown): boolean {
-    if (FALSY_VALUES.has(value)) return true;
+export function isEmptyFieldValue(value: unknown): boolean {
+    if (EMPTY_FIELD_MARKERS.has(value)) return true;
     if (Array.isArray(value)) return value.length === 0;
     if (typeof value === "object" && value !== null) return Object.keys(value).length === 0;
     return !value;
@@ -31,12 +31,12 @@ export function isFalsy(value: unknown): boolean {
 /**
  * Assign one object property while keeping its key/value types related.
  *
- * @param obj - Object to modify in place.
+ * @param targetObject - Object to modify in place.
  * @param key - Property whose value type is selected by the generic key K.
  * @param value - Value valid for that specific property, rather than any property of O.
  * The return value is void; the original object receives the assignment.
  */
-export function setCorrUnionField<O extends object, K extends keyof O>(obj: O, key: K, value: O[K]) {
-    obj[key] = value;
+export function setFieldValue<O extends object, K extends keyof O>(targetObject: O, key: K, value: O[K]) {
+    targetObject[key] = value;
 }
 

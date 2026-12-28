@@ -1,4 +1,4 @@
-export * from "./gameId";
-export * from "./playerId";
+export * from "./game";
+export * from "./player";
 export * from "./error";
 export * from "./pending";

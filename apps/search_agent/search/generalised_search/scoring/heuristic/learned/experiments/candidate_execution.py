@@ -9,24 +9,25 @@ import time
 from pathlib import Path
 
 from search_agent.search.contracts import SearchPolicies
-from search_agent.search.generalised_search.scoring.heuristic.learned.artifacts import (
+
+from ..artifacts import (
     freeze_json,
     sha256_file,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.search import (
-    Candidate,
+from ..evaluation.search_evaluation import (
+    EvaluationCandidate,
     load_candidate,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.serving.config import (
+from ..serving.config import (
     SavedFile,
     ServingManifest,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.fit import (
+from ..training.fit import (
     FitRecipe,
 )
 
 
-def execute(recipe: FitRecipe, root: Path) -> Candidate:
+def execute(recipe: FitRecipe, root: Path) -> EvaluationCandidate:
     """Run a saved immutable recipe in a subprocess so fit memory is released afterward."""
     # Freeze the exact recipe before launching a memory-isolated training process.
     name = recipe.settings.output_dir.name
@@ -62,7 +63,7 @@ def execute(recipe: FitRecipe, root: Path) -> Candidate:
 
 
 def export_candidate(
-    candidate: Candidate,
+    candidate: EvaluationCandidate,
     inputs: Path,
     tables_source: Path,
     policies: SearchPolicies,

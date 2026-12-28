@@ -98,8 +98,8 @@ def build_database_search(
         start: str, target: str, constraints: EdgeConstraints, *, is_collide: bool
     ) -> MeetingResult | None:
         """Keep the session open until traversal and cancellation cleanup finish."""
-        from search_agent.db.db import ASYNC_SESSION_MAKER
-        from search_agent.search.generalised_search.link_lookup.db_lookup import (
+        from search_agent.db.connections import ASYNC_SESSION_MAKER
+        from search_agent.search.generalised_search.link_lookup.database_lookup import (
             DatabaseLinkLookup,
         )
 
@@ -148,8 +148,8 @@ def build_learned_search(
         start: str, target: str, constraints: EdgeConstraints, *, is_collide: bool
     ) -> MeetingResult | None:
         """Inject this request's session before preparing any heuristic target."""
-        from search_agent.db.db import ASYNC_SESSION_MAKER
-        from search_agent.search.generalised_search.link_lookup.db_lookup import (
+        from search_agent.db.connections import ASYNC_SESSION_MAKER
+        from search_agent.search.generalised_search.link_lookup.database_lookup import (
             DatabaseLinkLookup,
         )
 

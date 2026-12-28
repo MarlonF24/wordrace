@@ -12,13 +12,14 @@ from typing import Literal, assert_never
 
 import torch
 from pydantic import BaseModel, ConfigDict
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+
+from ..features.schema import (
     InputSchema,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.common import (
+from .common import (
     CostModel,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
+from .config import (
     DenseMLPSettings,
     EndpointAttentionSettings,
     EndpointMLPSettings,
@@ -26,16 +27,16 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.models.con
     ModelSettings,
     ResidualMLPSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.dense import (
+from .dense import (
     DenseCostModel,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.endpoint import (
+from .endpoint import (
     EndpointCostModel,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.quasimetric import (
+from .quasimetric import (
     IQECostModel,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.residual import (
+from .residual import (
     ResidualCostModel,
 )
 
@@ -157,13 +158,13 @@ def load_inference(
     """
     # Classical artifacts retain their own input columns and semantic graph schema.
     if path.suffix == ".joblib":
-        from search_agent.search.generalised_search.scoring.heuristic.learned.models.trees import (
-            TreeBundle,
+        from .classical import (
+            ClassicalCostModel,
         )
 
         if device.type != "cpu":
             raise ValueError("Classical models require CPU inference.")
-        model = TreeBundle.load(path)
+        model = ClassicalCostModel.load(path)
         if model.graph_columns != expected_graph_columns:
             raise ValueError(
                 "Classical model graph columns differ from prepared inputs."

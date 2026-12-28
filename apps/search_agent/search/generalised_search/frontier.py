@@ -14,7 +14,8 @@ from typing import NamedTuple, Protocol, runtime_checkable
 
 from pqdict import pqdict
 from search_agent.search.contracts import LinkLookupConstraints, LookupWord
-from search_agent.search.generalised_search.contracts import (
+
+from .contracts import (
     MIN_EDGE_COST,
     SearchLink,
     SearchNode,

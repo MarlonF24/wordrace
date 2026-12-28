@@ -2,7 +2,7 @@
 
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 
-import { db } from './data/db';
+import { db } from './data/client';
 import { pool } from './pool';
 
 try {

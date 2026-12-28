@@ -32,7 +32,7 @@ LANDMARK_PAIR_WIDTH = 8
 """Number of pair-feature columns contributed by one reference word."""
 
 
-def landmarks_from_width(width: int) -> int:
+def landmark_count_from_feature_width(width: int) -> int:
     """Calculate how many landmarks are represented by a graph-feature row.
 
     Local-only features contain LOCAL_PAIR_WIDTH columns. Complete features add
@@ -47,7 +47,7 @@ def landmarks_from_width(width: int) -> int:
     return geometry_width // LANDMARK_PAIR_WIDTH
 
 
-def endpoint_feature_columns(width: int) -> tuple[list[int], list[int]]:
+def endpoint_graph_feature_columns(width: int) -> tuple[list[int], list[int]]:
     """Locate the graph columns describing the source word and the target word.
 
     Shared same-component and lower-bound columns remain in pair context. Returned
@@ -55,7 +55,9 @@ def endpoint_feature_columns(width: int) -> tuple[list[int], list[int]]:
     """
     # Assign each word its own measurements in the order written by GraphFeatureIndex.pairs.
     per_endpoint = len(LOCAL_FEATURE_NAMES)
-    landmark_values = landmarks_from_width(width) * (LANDMARK_PAIR_WIDTH // 2)
+    landmark_values = landmark_count_from_feature_width(width) * (
+        LANDMARK_PAIR_WIDTH // 2
+    )
     source = [
         *range(per_endpoint),
         *range(LOCAL_PAIR_WIDTH, LOCAL_PAIR_WIDTH + landmark_values),

@@ -6,7 +6,7 @@
  * a RaceStep to the selected history. PostgreSQL derives completion and counters
  * from those histories; see gamePlayerLink in schema.ts for the stored fields.
  */
-import { db } from './db';
+import { db } from './client';
 import {
     playerTable,
     gameTable,
@@ -14,14 +14,14 @@ import {
     type RaceStep,
     type Game,
     type GameInsert,
-    type SetLike,
+    type EnabledKeySet,
 } from './schema';
 import type { GameMode } from '@/lib/game-modes';
 import { eq, and, sql } from 'drizzle-orm';
 import { cache } from 'react';
 
 import { getWordRecord, type RichToken } from '../dictionary';
-import { tokenizeToRichText } from '@/lib/lemmatisation';
+import { tokenizeToRichText } from '@/lib/rich-text-tokenization';
 import { WINK_POS_TAGS, type WinkPosTag } from '@/lib/part-of-speech';
 
 const COLLIDE_FORBIDDEN_POS: ReadonlySet<WinkPosTag> = new Set([
@@ -38,19 +38,19 @@ const COLLIDE_FORBIDDEN_POS: ReadonlySet<WinkPosTag> = new Set([
  * Build the JSON-storable enabled-key object used by game.availablePos.
  *
  * @param tags - Recognized contextual Wink tags to enable.
- * @returns SetLike with each supplied tag mapped to true; unlisted tags are absent.
+ * @returns EnabledKeySet with each supplied tag mapped to true; unlisted tags are absent.
  */
-function posSet(tags: readonly WinkPosTag[]): SetLike<WinkPosTag> {
-    const result: SetLike<WinkPosTag> = {};
+function createEnabledPosSet(tags: readonly WinkPosTag[]): EnabledKeySet<WinkPosTag> {
+    const result: EnabledKeySet<WinkPosTag> = {};
     for (const tag of tags) {
         result[tag] = true;
     }
     return result;
 }
 
-const AVAILABLE_POS_BY_MODE: Record<GameMode, SetLike<WinkPosTag>> = {
-    normal: posSet(WINK_POS_TAGS),
-    collide: posSet(WINK_POS_TAGS.filter((tag) => !COLLIDE_FORBIDDEN_POS.has(tag))),
+const AVAILABLE_POS_BY_MODE: Record<GameMode, EnabledKeySet<WinkPosTag>> = {
+    normal: createEnabledPosSet(WINK_POS_TAGS),
+    collide: createEnabledPosSet(WINK_POS_TAGS.filter((tag) => !COLLIDE_FORBIDDEN_POS.has(tag))),
 };
 
 /**
@@ -62,9 +62,9 @@ const AVAILABLE_POS_BY_MODE: Record<GameMode, SetLike<WinkPosTag>> = {
  * @param targetToken - First token parsed from the submitted target-word text.
  * @throws Error identifying a start/target token with an unavailable POS.
  */
-function assertAvailableRootTokens(
+function assertAllowedEndpointTokens(
     mode: GameMode,
-    availablePos: SetLike<WinkPosTag>,
+    availablePos: EnabledKeySet<WinkPosTag>,
     startToken: RichToken,
     targetToken: RichToken
 ): void {
@@ -72,9 +72,9 @@ function assertAvailableRootTokens(
         ['start', startToken],
         ['target', targetToken],
     ] as const) {
-        if (!availablePos[token.p]) {
+        if (!availablePos[token.pos]) {
             throw new Error(
-                `${label} word "${token.w}" has unavailable POS "${token.p}" for ${mode} mode`
+                `${label} word "${token.word}" has unavailable POS "${token.pos}" for ${mode} mode`
             );
         }
     }
@@ -155,8 +155,8 @@ export async function createGame(playerId: string, gameData: GameInsert) {
     if (typeof targetToken !== 'object') throw new Error('Could not tokenize target word');
 
     // Choose displayed or base form once, so stored roots match later move rules.
-    const insertStart = gameData.lemmatise ? startToken.l : startToken.w;
-    const insertTarget = gameData.lemmatise ? targetToken.l : targetToken.w;
+    const insertStart = gameData.lemmatise ? startToken.lemma : startToken.word;
+    const insertTarget = gameData.lemmatise ? targetToken.lemma : targetToken.word;
 
     // Prevent a race whose two chosen root forms already match.
     if (insertStart === insertTarget) {
@@ -164,12 +164,12 @@ export async function createGame(playerId: string, gameData: GameInsert) {
     }
 
     // Both roots are persisted race steps and must satisfy the same click rule.
-    assertAvailableRootTokens(mode, availablePos, startToken, targetToken);
+    assertAllowedEndpointTokens(mode, availablePos, startToken, targetToken);
 
     // Record loading validates word existence and selected-field availability before insertion.
     await Promise.all([
-        getRecordForGame(gameData, insertStart),
-        getRecordForGame(gameData, insertTarget),
+        getWordRecordForGame(gameData, insertStart),
+        getWordRecordForGame(gameData, insertTarget),
     ]);
 
     // Persist the resolved endpoint forms and server-derived POS mask with the setup.
@@ -226,7 +226,7 @@ export async function joinGame(playerId: string, game: Game, admin: boolean = fa
  * @returns The word record with unselected fields removed.
  * @throws DictionaryRecordError if the word is missing or has no selected fields.
  */
-export const getRecordForGame = cache(
+export const getWordRecordForGame = cache(
     async (
         game: Pick<GameInsert, 'sharedLexicalFields' | 'exclusiveSenseLexicalFields' | 'exclusiveEntryLexicalFields'>,
         word: string
@@ -270,14 +270,14 @@ export async function addRaceStep(
     }
 
     // Apply the same contextual POS restriction enforced by the word-button renderer.
-    if (!game.availablePos[token.p]) {
-        throw new Error(`POS "${token.p}" is unavailable in this game`);
+    if (!game.availablePos[token.pos]) {
+        throw new Error(`POS "${token.pos}" is unavailable in this game`);
     }
 
-    const dictionaryWord = game.lemmatise ? token.l : token.w;
+    const dictionaryWord = game.lemmatise ? token.lemma : token.word;
 
     // Loading the record validates the clicked token before appending history.
-    const record = await getRecordForGame(game, dictionaryWord);
+    const record = await getWordRecordForGame(game, dictionaryWord);
 
     // Timestamp the validated destination before appending it to its selected lane.
     const newStep: RaceStep = {

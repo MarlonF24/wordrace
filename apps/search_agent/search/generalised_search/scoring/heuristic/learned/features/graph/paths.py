@@ -20,19 +20,20 @@ from search_agent.search.contracts import (
     EdgeDirection,
     LinkLookupConstraints,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.index import (
-    GraphFeatureIndex,
-)
 from search_agent.search.graph.adjacency import (
     RELATION_TAG_SHAPE,
     allowed_tags,
 )
-from search_agent.search.network_analysis.network_analysis import load_network
+from search_agent.search.network_analysis.analysis import load_network
 from search_agent.search.profiles import (
     ALL_LEXICAL_FIELDS,
     ALL_POS,
     COLLIDE_AVAILABLE_POS,
     GLOSSES_ONLY,
+)
+
+from .index import (
+    GraphFeatureIndex,
 )
 
 # This value marks an absent path in uint16 storage. Longer paths remain unknown.

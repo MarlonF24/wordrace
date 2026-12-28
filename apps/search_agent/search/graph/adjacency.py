@@ -17,7 +17,8 @@ from pydantic import BaseModel, ConfigDict
 
 from search_agent.db.generated.dictionary import SelectableLexicalKey, WinkPosTag
 from search_agent.search.contracts import EdgeConstraints
-from search_agent.search.graph.artifacts import GraphIdentity
+
+from .artifacts import GraphIdentity
 
 TAGGED_LAYOUT_FILENAME = "layout.json"
 """Completion record identifying the graph used to build both adjacency directions."""

@@ -14,27 +14,28 @@ import torch
 from pydantic import BaseModel, ConfigDict, Field
 from search_agent.search.benchmark import BenchmarkReference
 from search_agent.search.contracts import SearchPolicies
-from search_agent.search.generalised_search.scoring.heuristic.learned.artifacts import (
+from search_agent.search.network_analysis.analysis import load_network
+from torch import Tensor
+
+from ..artifacts import (
     sha256_file,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.data.route_examples import (
+from ..data.route_examples import (
     RuleCase,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.engine import (
-    SearchPolicy,
-    VertexHeuristic,
-    search_case,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.lookup import (
+from ..features.graph.lookup import (
     EmptyGraphFeatures,
     GraphFeatureLookup,
     GraphFeatureSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.bundles import (
+from ..models.bundles import (
     load_inference,
 )
-from search_agent.search.network_analysis.network_analysis import load_network
-from torch import Tensor
+from .search_execution import (
+    SearchPolicy,
+    VertexHeuristic,
+    search_case,
+)
 
 
 @lru_cache(maxsize=8)
@@ -43,7 +44,7 @@ def dataset_digest(path: Path) -> str:
     return sha256_file(path)
 
 
-class Candidate(BaseModel):
+class EvaluationCandidate(BaseModel):
     """Record how to reconstruct a completed candidate's numerical inputs."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -69,13 +70,15 @@ class Candidate(BaseModel):
     """Whether absent vectors are replaced by zeros or their words receive unavailable scores."""
 
 
-def load_candidate(directory: Path) -> Candidate:
+def load_candidate(directory: Path) -> EvaluationCandidate:
     """Read a completed trial's checked feature description, independently of its name."""
-    return Candidate.model_validate_json((directory / "inference.json").read_text())
+    return EvaluationCandidate.model_validate_json(
+        (directory / "inference.json").read_text()
+    )
 
 
 def predict_rows(
-    candidate: Candidate, dataset: Path, indices: Tensor, device: torch.device
+    candidate: EvaluationCandidate, dataset: Path, indices: Tensor, device: torch.device
 ) -> tuple[np.ndarray, np.ndarray]:
     """Predict selected rows without copying the complete dataset into memory."""
     # Map base rows and verify any graph file belongs to this exact dataset.
@@ -111,7 +114,7 @@ def predict_rows(
 
 
 def prediction_report(
-    candidates: list[Candidate],
+    candidates: list[EvaluationCandidate],
     root: Path,
     partition: int,
     output: Path,
@@ -250,7 +253,7 @@ def plot_prediction_spread(frame: pl.DataFrame, path: Path) -> None:
 
 
 def route_report(
-    candidates: list[Candidate],
+    candidates: list[EvaluationCandidate],
     root: Path,
     graph_dir: Path,
     embeddings_path: Path,

@@ -16,11 +16,12 @@ from search_agent.search.contracts import (
     LinkLookupConstraints,
     LookupWord,
 )
-from search_agent.search.generalised_search.contracts import SearchLink
-from search_agent.search.generalised_search.frontier import BoundLinkLookup, LinkBatch
-from search_agent.search.generalised_search.link_lookup.contracts import LinkLookup
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..contracts import SearchLink
+from ..frontier import BoundLinkLookup, LinkBatch
+from .contracts import LinkLookup
 
 # The generated JSON is form -> dictionary field -> contextual POS -> token strings.
 type StoredLinks = dict[str, dict[str, dict[str, list[str]]]]

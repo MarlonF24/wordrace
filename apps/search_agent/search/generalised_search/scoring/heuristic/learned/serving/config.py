@@ -7,10 +7,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from search_agent.search.contracts import SearchPolicies
-from search_agent.search.generalised_search.scoring.heuristic.learned.artifacts import (
+
+from ..artifacts import (
     sha256_file,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.lookup import (
+from ..features.graph.lookup import (
     GraphFeatureSettings,
 )
 

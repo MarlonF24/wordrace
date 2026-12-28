@@ -7,20 +7,21 @@ Neither implementation imports training libraries.
 from __future__ import annotations
 
 import torch
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+from torch import Tensor, nn
+
+from ..features.schema import (
     COST_FEATURE_COUNT,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.common import (
+from .common import (
     NeuralCostModel,
-    selected_columns,
+    selected_feature_columns,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
+from .config import (
     DenseMLPSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.outputs import (
+from .outputs import (
     CostPredictionBatch,
 )
-from torch import Tensor, nn
 
 
 class DenseCostNetwork(nn.Module):
@@ -125,7 +126,7 @@ class DenseCostModel(NeuralCostModel[DenseMLPSettings]):
             settings: Architecture and feature choices saved with the model's weights."""
         # Preserve the input layout even when an experiment removes selected features.
         super().__init__(settings)
-        columns = selected_columns(settings)
+        columns = selected_feature_columns(settings)
         self.register_buffer("columns", torch.tensor(columns), persistent=False)
         self.input_width = len(columns)
         """Number of retained numeric inputs."""

@@ -6,21 +6,22 @@ from collections.abc import Callable, Collection
 from pydantic import PositiveFloat, validate_call
 from search_agent.environment import CALL_VALIDATION
 from search_agent.search.contracts import Finite, SearchPolicy
-from search_agent.search.generalised_search.contracts import SearchNode
-from search_agent.search.generalised_search.frontier import (
+
+from ..contracts import SearchNode
+from ..frontier import (
     BoundScorer,
     FrontierView,
     Scores,
 )
-from search_agent.search.generalised_search.scoring.contracts import (
+from .contracts import (
     InformedScorer,
     Scorer,
 )
-from search_agent.search.generalised_search.scoring.heuristic.heuristic import (
+from .heuristic.heuristic import (
     BoundHeuristic,
     Heuristic,
 )
-from search_agent.search.generalised_search.scoring.uninformed import UniformCostScorer
+from .uninformed import UniformCostScorer
 
 
 class _HeuristicBinding(BoundScorer):

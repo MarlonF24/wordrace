@@ -10,7 +10,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
 
-class Settings(BaseSettings):
+class SearchServiceSettings(BaseSettings):
     """Read the search service's connection and runtime choices from the environment.
 
     The .env file is read relative to the process working directory. Unknown settings
@@ -90,7 +90,7 @@ class Settings(BaseSettings):
         ).render_as_string(hide_password=False)
 
 
-ENV = Settings()
+ENV = SearchServiceSettings()
 """Search-service settings loaded from the process environment and local .env file."""
 
 # Validate public inputs once. Lookup and scorer objects keep their existing Python interfaces.

@@ -15,8 +15,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import ConnectionPoolEntry
 
-from search_agent.db.ML import driver_setup as ml_driver_setup
 from search_agent.environment import ENV
+
+from .ML import driver_setup as ml_driver_setup
 
 ASYNC_ENGINE = create_async_engine(ENV.database_url(), echo=False, pool_pre_ping=True)
 """Shared asynchronous PostgreSQL engine used by request-scoped sessions."""

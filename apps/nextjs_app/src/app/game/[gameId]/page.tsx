@@ -1,10 +1,10 @@
 import { DATA_DB } from '@/lib/db';
-import { getPlayerId } from '@/lib/server/utils';
+import { getPlayerIdFromCookie } from '@/lib/server/player-cookie';
 import Link from 'next/link';
 import { RaceLane } from './race-lane';
-import { RaceStep, getRecordForGame } from '@/lib/db/data';
+import { RaceStep, getWordRecordForGame } from '@/lib/db/data';
 import { isDictionaryRecordError, type WordRecord } from '@/lib/db/dictionary';
-import { FoundPopup } from './foundPopup';
+import { GameCompletionDialog } from './game-completion-dialog';
 import { ErrorDisplay } from './error-display';
 import { RouteHintPanel } from './route-hint-panel';
 
@@ -25,7 +25,7 @@ import { RouteHintPanel } from './route-hint-panel';
 export default async function GamePage({ params }: { params: Promise<{ gameId: string }> }) {
     // Resolve the route's game ID and the cookie identity independently.
     const { gameId } = await params;
-    const playerId = await getPlayerId();
+    const playerId = await getPlayerIdFromCookie();
 
     // Load only this player's membership, together with the game's shared rules.
     const result = await DATA_DB.db.query.gamePlayerLink.findFirst({
@@ -60,14 +60,14 @@ export default async function GamePage({ params }: { params: Promise<{ gameId: s
     const currStartWord = currStartStep.word;
 
     // Start the mandatory record lookup before optionally loading the collide lane.
-    const startRecordPromise = getRecordForGame(game, currStartWord);
+    const startRecordPromise = getWordRecordForGame(game, currStartWord);
 
     let startRecord: WordRecord;
     let targetRecord: WordRecord | undefined;
     try {
         if (game.mode === 'collide') {
             const targetWord = currTargetStep.word;
-            const targetRecordPromise = getRecordForGame(game, targetWord);
+            const targetRecordPromise = getWordRecordForGame(game, targetWord);
             [startRecord, targetRecord] = await Promise.all([startRecordPromise, targetRecordPromise]);
         } else {
             startRecord = await startRecordPromise;
@@ -88,7 +88,7 @@ export default async function GamePage({ params }: { params: Promise<{ gameId: s
             throw new Error('Collide mode requires a loaded target dictionary record');
         }
         raceLanes = (
-            <DoubleLane
+            <CollideLanes
                 startLinks={startLinks}
                 targetLinks={targetLinks}
                 startRecord={startRecord}
@@ -110,7 +110,7 @@ export default async function GamePage({ params }: { params: Promise<{ gameId: s
     return (
         <div className="flex flex-col h-[calc(100vh-3.5rem)]">
             <ErrorDisplay />
-            {gamePlayerLink.found && <FoundPopup game={game} gamePlayerLink={gamePlayerLink} />}
+            {gamePlayerLink.found && <GameCompletionDialog game={game} gamePlayerLink={gamePlayerLink} />}
             <header className="flex-none bg-muted/30 border-b-2 border-border p-4 grid grid-cols-2 lg:grid-cols-[minmax(260px,1fr)_minmax(0,2fr)_minmax(260px,1fr)] items-center gap-4 lg:gap-8 h-20">
                 <div className="flex flex-col">
                     <span className="text-xs uppercase font-bold text-muted-foreground tracking-widest">
@@ -195,7 +195,7 @@ function UnavailableDictionaryRecord({ message }: { message: string }) {
  * @returns Two RaceLane views. Completion is calculated from persisted histories,
  * not by this layout component.
  */
-const DoubleLane = ({
+const CollideLanes = ({
     startLinks,
     targetLinks,
     startRecord,

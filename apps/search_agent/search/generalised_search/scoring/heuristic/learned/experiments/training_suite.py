@@ -18,45 +18,46 @@ from typing import Annotated
 from pydantic import PositiveInt, StringConstraints
 from pydantic_settings import CliApp, SettingsConfigDict
 from search_agent.logger import logger
-from search_agent.search.generalised_search.scoring.heuristic.learned.artifacts import (
+
+from ..artifacts import (
     freeze_json,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.data.route_examples import (
-    RouteDataSettings,
+from ..data.route_examples import (
+    RouteExampleSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.comparison import (
-    Settings as ComparisonSettings,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.comparison import (
-    launch as launch_comparison,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.data import (
-    WorkerSettings,
-    prepare_backgrounds,
-    prepare_data,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.lookup import (
+from ..features.graph.lookup import (
     GraphFeatureSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
-    FeatureInputs,
+from ..models.config import (
+    FeatureInputSettings,
     ResidualMLPSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.config import (
-    DataSettings,
+from ..training.config import (
     ExperimentSettings,
+    TrainingDataSettings,
     TrainingSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.fit import (
+from ..training.fit import (
     FitRecipe,
     fit,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.objectives import (
+from ..training.objectives import (
     ObjectiveSettings,
+)
+from .data_preparation import (
+    ExperimentWorkerSettings,
+    prepare_backgrounds,
+    prepare_data,
+)
+from .model_comparison import (
+    ModelComparisonSettings,
+)
+from .model_comparison import (
+    launch as launch_comparison,
 )
 
 
-class Settings(WorkerSettings):
+class TrainingSuiteSettings(ExperimentWorkerSettings):
     """Locate immutable inputs and bound resources for the complete training suite."""
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
@@ -71,7 +72,7 @@ class Settings(WorkerSettings):
     """Required free disk space before preparing another stage."""
 
 
-def require_disk_space(settings: Settings) -> None:
+def require_disk_space(settings: TrainingSuiteSettings) -> None:
     """Stop before another stage when free storage falls below the reserved allowance."""
     if shutil.disk_usage(settings.root).free < settings.minimum_free_gib * 1024**3:
         raise RuntimeError(
@@ -79,7 +80,7 @@ def require_disk_space(settings: Settings) -> None:
         )
 
 
-def record_phase(settings: Settings, phase: str) -> None:
+def record_phase(settings: TrainingSuiteSettings, phase: str) -> None:
     """Publish the stage being entered without implying that it has completed."""
     record = {
         "phase": phase,
@@ -92,14 +93,14 @@ def record_phase(settings: Settings, phase: str) -> None:
     logger.info("Training phase: %s", phase)
 
 
-def teacher_recipe(settings: Settings, bootstrap: Path) -> FitRecipe:
+def teacher_recipe(settings: TrainingSuiteSettings, bootstrap: Path) -> FitRecipe:
     """Describe the shared-background teacher with the current layout and configured budget."""
     features = GraphFeatureSettings(landmarks=settings.landmarks, filtered_local=False)
     return FitRecipe(
         hypothesis="Use shared graph geometry to guide collection of search-frontier examples.",
         features=features,
         settings=ExperimentSettings(
-            data=DataSettings(
+            data=TrainingDataSettings(
                 path=bootstrap / "data/training/dataset.pt",
                 examples_path=bootstrap / "data/training/examples.pt",
                 structural_path=bootstrap / "data/training" / features.dataset_filename,
@@ -109,7 +110,7 @@ def teacher_recipe(settings: Settings, bootstrap: Path) -> FitRecipe:
                 batch_size=1024,
             ),
             model=ResidualMLPSettings(
-                features=FeatureInputs(
+                features=FeatureInputSettings(
                     language=False, graph_feature_count=features.column_count
                 ),
                 width=128,
@@ -124,7 +125,7 @@ def teacher_recipe(settings: Settings, bootstrap: Path) -> FitRecipe:
     )
 
 
-def launch(settings: Settings) -> None:
+def launch(settings: TrainingSuiteSettings) -> None:
     """Train the teacher, collect search examples, and compare the seven model recipes."""
     settings.root.mkdir(parents=True, exist_ok=True)
     freeze_json(
@@ -134,7 +135,7 @@ def launch(settings: Settings) -> None:
     prepare_backgrounds(settings.inputs, settings.landmarks)
     # Fit the teacher on separate targets before using it to collect search examples.
     bootstrap = settings.root / "bootstrap"
-    bootstrap_data = RouteDataSettings(
+    bootstrap_data = RouteExampleSettings(
         graph_dir=settings.inputs / "resources/graph",
         embeddings=settings.inputs / "resources/vertex_embeddings.npy",
         background_dir=settings.inputs / "data",
@@ -182,7 +183,7 @@ def launch(settings: Settings) -> None:
     require_disk_space(settings)
     record_phase(settings, "target-neighborhood-suite")
     launch_comparison(
-        ComparisonSettings(
+        ModelComparisonSettings(
             root=settings.root / "comparison",
             dataset=production / "data",
             inputs=settings.inputs,
@@ -199,4 +200,4 @@ def launch(settings: Settings) -> None:
 
 
 if __name__ == "__main__":
-    launch(CliApp.run(Settings))
+    launch(CliApp.run(TrainingSuiteSettings))

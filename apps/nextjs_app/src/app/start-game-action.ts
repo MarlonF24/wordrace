@@ -2,7 +2,7 @@
 
 import { redirect } from "next/navigation";
 import { DATA_DB } from "@/lib/db";
-import { getPlayerId } from "@/lib/server/utils";
+import { getPlayerIdFromCookie } from "@/lib/server/player-cookie";
 
 /**
  * Create a game from the submitted form state and redirect into the game route.
@@ -17,7 +17,7 @@ import { getPlayerId } from "@/lib/server/utils";
 export const startGameAction = async (
     gameData: DATA_DB.GameInsert,
 ) => {
-    const playerId = await getPlayerId();
+    const playerId = await getPlayerIdFromCookie();
     
     let gameId: string;
     

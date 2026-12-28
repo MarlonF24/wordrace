@@ -7,8 +7,8 @@ import { type SelectableSenseLexicalKey, type WordRecord, OBJECT_FIELDS_TO_PRINT
 
 import { type GlossNode, type SelectableLexicalFields } from '@/lib/db/dictionary';
 
-import { LexicalFieldBadge } from './lexicalFieldDisplay';
-import { PosBadge } from './posBadge';
+import { LexicalFieldBadge } from './lexical-field-display';
+import { PosBadge } from './pos-badge';
 
 /**
  * Show selected meanings grouped by their source entry's part of speech.
@@ -18,7 +18,7 @@ import { PosBadge } from './posBadge';
  *
  * @param props - Record whose meanings should be displayed and their lane.
  * @param props.record - WordRecord containing entry POS labels and root meaning nodes.
- * @param props.side - History receiving clicks on definition and extra-field text.
+ * @param props.side - RaceHistory receiving clicks on definition and extra-field text.
  * @returns Meaning lists, or an empty-state message when no entries exist.
  */
 export function SensesDisplay({
@@ -49,7 +49,7 @@ export function SensesDisplay({
                         </div>
                         <ul className="space-y-4">
                             {entry.senses.map((node, j) => (
-                                <RenderGlossNode
+                                <GlossNodeDisplay
                                     key={j}
                                     node={node}
                                     index={j}
@@ -75,10 +75,10 @@ export function SensesDisplay({
  * @param props.node - GlossNode with selected local fields and more-specific children.
  * @param props.index - Zero-based position among siblings, used for the marker.
  * @param props.depth - Number of parents above this node; zero denotes a root.
- * @param props.side - History receiving clicks from this node and its descendants.
+ * @param props.side - RaceHistory receiving clicks from this node and its descendants.
  * @returns One nested list item, preserving children even if local fields are absent.
  */
-function RenderGlossNode({
+function GlossNodeDisplay({
     node,
     index,
     depth = 0,
@@ -100,10 +100,10 @@ function RenderGlossNode({
     type NonGlossSelectableLexicalKey = Exclude<SelectableSenseLexicalKey, 'glosses'>;
 
     // Hide absent/empty extra values while leaving the definition segment separate.
-    const nonGlossLexicalFieldsEntries = Object.entries(node.lexicalFields).filter(
+    const nonGlossLexicalFieldEntries = Object.entries(node.lexicalFields).filter(
         ([k, v]) => k !== 'glosses' && v && (!Array.isArray(v) || v.length > 0)
     ) as [NonGlossSelectableLexicalKey, SelectableLexicalFields[NonGlossSelectableLexicalKey]][];
-    const nonGlossLexicalFieldsPresent = nonGlossLexicalFieldsEntries.length > 0;
+    const hasNonGlossLexicalFields = nonGlossLexicalFieldEntries.length > 0;
 
     return (
         <li className={cn('flex flex-col gap-1', !isTopLevel && 'mt-1')}>
@@ -131,7 +131,7 @@ function RenderGlossNode({
                 )}
             </div>
 
-            {nonGlossLexicalFieldsPresent && (
+            {hasNonGlossLexicalFields && (
                 <div className={cn('mt-2', isTopLevel ? 'ml-8' : 'ml-6')}>
                     <Collapsible className="group/collapsible bg-muted/20 border-border/50 rounded-md border w-fit data-[state=open]:w-full transition-all duration-300">
                         <CollapsibleTrigger className="flex w-full items-center justify-between p-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors group">
@@ -139,12 +139,12 @@ function RenderGlossNode({
                             <ChevronDown className="h-4 w-4 ml-2 group-data-[state=open]:rotate-180 transition-transform" />
                         </CollapsibleTrigger>
                         <CollapsibleContent className="p-3 space-y-3 border-t border-border/50 text-sm">
-                            {nonGlossLexicalFieldsEntries.map(([key, val]) => {
+                            {nonGlossLexicalFieldEntries.map(([key, fieldValue]) => {
                                 const fieldKey = key as Exclude<SelectableSenseLexicalKey, 'glosses'>;
 
                                 const printKeys = OBJECT_FIELDS_TO_PRINT[fieldKey] || [];
 
-                                const items = Array.isArray(val) ? val : [val];
+                                const items = Array.isArray(fieldValue) ? fieldValue : [fieldValue];
 
                                 return (
                                     <div key={key} className="space-y-1">
@@ -172,7 +172,7 @@ function RenderGlossNode({
             {node.children && node.children.length > 0 && (
                 <ul className={cn('space-y-2 mt-2', isTopLevel ? 'pl-10' : 'pl-6')}>
                     {node.children.map((child, idx) => (
-                        <RenderGlossNode
+                        <GlossNodeDisplay
                             key={idx}
                             side={side}
                             node={child}

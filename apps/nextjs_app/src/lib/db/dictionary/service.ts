@@ -1,4 +1,4 @@
-import { db } from './db';
+import { db } from './client';
 import { DictionaryRecordError } from './errors';
 
 import {
@@ -14,10 +14,10 @@ import {
 
 /**
  * Enabled dictionary-section keys serialized as an object, with true for selected
- * keys and no property for unselected keys. Like data/schema.ts SetLike, this is
+ * keys and no property for unselected keys. Like data/schema.ts EnabledKeySet, this is
  * a JSON representation of a set rather than a map of true/false choices.
  */
-type TrueJSON<T extends string> = {
+type LexicalFieldKeySet<T extends string> = {
     [K in T]?: true;
 };
 
@@ -39,11 +39,11 @@ type TrueJSON<T extends string> = {
  */
 export async function getWordRecord(
     word: string,
-    sharedLexicalFields: TrueJSON<SelectableSharedLexicalKey> = {},
-    exclusiveSenseLexicalFields: TrueJSON<SelectableExclusiveSenseLexicalKey> = {},
-    exclusiveEntryLexicalFields: TrueJSON<SelectableExclusiveEntryLexicalKey> = {}
+    sharedLexicalFields: LexicalFieldKeySet<SelectableSharedLexicalKey> = {},
+    exclusiveSenseLexicalFields: LexicalFieldKeySet<SelectableExclusiveSenseLexicalKey> = {},
+    exclusiveEntryLexicalFields: LexicalFieldKeySet<SelectableExclusiveEntryLexicalKey> = {}
 ): Promise<WordRecord> {
-    // Normalize lookup spelling without changing the displayed token sent by the player.
+    // The dictionary only contains lowercase words
     const queryWord = word.toLowerCase();
 
     const result = await db.query.dictionary.findFirst({
@@ -73,11 +73,11 @@ export async function getWordRecord(
     let noSenseLexicalFieldsFound = true;
 
     // Keep metadata such as part of speech even when its entry has no selected fields.
-    const processedData = result.lexicalEntries.map((entry) => {
-        const { senses, ...rest } = entry;
+    const filteredEntries = result.lexicalEntries.map((entry) => {
+        const { senses, ...entryFields } = entry;
 
-        const processedRest = Object.fromEntries(
-            Object.entries(rest).filter(([key]) => {
+        const filteredEntryFields = Object.fromEntries(
+            Object.entries(entryFields).filter(([key]) => {
                 if (!(SELECTABLE_ENTRY_LEXICAL_KEYS_SET.has(key as SelectableEntryLexicalKey))) {
                     return true;
                 } else if (key in selectedEntryLexicalFields) {
@@ -86,15 +86,15 @@ export async function getWordRecord(
                 }
                 return false;
             })
-        ) as typeof rest;
+        ) as typeof entryFields;
 
-        const { rootNodes, foundSenseLexicalFields } = processGlossNodes(senses, selectedSenseLexicalFields);
+        const { rootNodes, foundSenseLexicalFields } = filterGlossNodeLexicalFields(senses, selectedSenseLexicalFields);
 
         noSenseLexicalFieldsFound = noSenseLexicalFieldsFound && foundSenseLexicalFields.size === 0;
 
         return {
             senses: rootNodes,
-            ...processedRest,
+            ...filteredEntryFields,
         };
     });
 
@@ -106,7 +106,7 @@ export async function getWordRecord(
         );
     }
 
-    return { word: result.word, lexicalEntries: processedData };
+    return { word: result.word, lexicalEntries: filteredEntries };
 }
 /**
  * Remove unselected fields from nested dictionary meanings.
@@ -119,9 +119,9 @@ export async function getWordRecord(
  * @param senseLexicalFields - Fields to keep on each meaning.
  * @returns The same root nodes and the selected field names found anywhere below them.
  */
-function processGlossNodes(
+function filterGlossNodeLexicalFields(
     rootNodes: GlossNode[],
-    senseLexicalFields: TrueJSON<SelectableSenseLexicalKey>
+    senseLexicalFields: LexicalFieldKeySet<SelectableSenseLexicalKey>
 ): { rootNodes: GlossNode[]; foundSenseLexicalFields: Set<SelectableSenseLexicalKey> } {
     const nodesToProcess = [...rootNodes];
     const foundSenseLexicalFields = new Set<SelectableSenseLexicalKey>();

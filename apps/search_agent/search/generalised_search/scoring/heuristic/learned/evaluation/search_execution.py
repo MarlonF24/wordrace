@@ -27,27 +27,28 @@ from search_agent.search.generalised_search.algorithm import (
 )
 from search_agent.search.generalised_search.contracts import SearchLink
 from search_agent.search.generalised_search.frontier import BoundLinkLookup, LinkBatch
-from search_agent.search.generalised_search.scoring.heuristic.heuristic import (
+from search_agent.search.generalised_search.scoring.informed import make_policy_scorer
+
+from ...heuristic import (
     BoundHeuristic,
     CallableHeuristic,
     Heuristic,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.assembly import (
+from ..features.assembly import (
     PairFeatureAssembler,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.lookup import (
+from ..features.graph.lookup import (
     GraphFeatures,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.rules import (
+from ..features.rules import (
     encode_rule_flags,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.common import (
+from ..models.common import (
     CostModel,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.outputs import (
+from ..models.outputs import (
     INFERENCE_BATCH_SIZE,
 )
-from search_agent.search.generalised_search.scoring.informed import make_policy_scorer
 
 # Reuse the immutable default when callers leave search ordering unspecified.
 DEFAULT_SEARCH_POLICY = SearchPolicy()
@@ -189,7 +190,7 @@ class ArrayHeuristic(Heuristic):
         )
 
 
-class BoundMemoryLookup(NamedTuple):
+class BoundInMemoryLinkLookup(NamedTuple):
     """Read an already projected igraph graph under its original traversal constraints."""
 
     graph: ig.Graph
@@ -215,7 +216,7 @@ class BoundMemoryLookup(NamedTuple):
         }
 
 
-class MemoryLookup:
+class InMemoryLinkLookup:
     """Bind an immutable projected graph to the rules used to construct it."""
 
     def __init__(
@@ -245,7 +246,7 @@ class MemoryLookup:
             raise ValueError(
                 "Memory graph projection differs from the requested rules."
             )
-        return BoundMemoryLookup(
+        return BoundInMemoryLinkLookup(
             self.graph, self.words, self.word_ids, bound, self.observe
         )
 
@@ -312,7 +313,7 @@ async def search_case(
         return heuristic(sources, goal)
 
     # Bind ordinary providers; the generalized engine has no database dependency.
-    lookup = MemoryLookup(graph, words, word_ids, constraints, record_expansion)
+    lookup = InMemoryLinkLookup(graph, words, word_ids, constraints, record_expansion)
     scorer = make_policy_scorer(
         ArrayHeuristic(
             observe_and_score,

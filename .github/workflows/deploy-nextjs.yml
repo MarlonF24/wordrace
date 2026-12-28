@@ -89,7 +89,8 @@ jobs:
           key: ${{ secrets.ORACLE_SSH_KEY }}
           fingerprint: ${{ secrets.ORACLE_HOST_FINGERPRINT }}
           envs: REGISTRY,GHCR_USERNAME,GHCR_TOKEN,SERVICE_NAME
-          command_timeout: 20m
+          # Dictionary-wide JSON conversions can take longer than an image restart.
+          command_timeout: 60m
           script: |
             set -eu
             cd ~/wordrace

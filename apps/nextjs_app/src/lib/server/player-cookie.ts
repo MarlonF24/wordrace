@@ -8,7 +8,7 @@ import { cookies } from "next/headers";
  * @throws Error when the cookie is missing. Routes excluded by the proxy must
  * handle cookie absence explicitly if they use player-specific state.
  */
-export async function getPlayerId() {
+export async function getPlayerIdFromCookie() {
   const cookieStore = await cookies();
   const playerId = cookieStore.get('playerId')?.value;
 

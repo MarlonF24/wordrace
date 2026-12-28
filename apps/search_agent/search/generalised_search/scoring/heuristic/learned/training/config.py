@@ -18,22 +18,23 @@ from pydantic import (
     model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from search_agent.search.generalised_search.scoring.heuristic.learned.data.route_examples import (
+
+from ..data.route_examples import (
     SourceCohort,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+from ..features.schema import (
     COST_FEATURE_COUNT,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
+from ..models.config import (
     DenseMLPSettings,
     ModelSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.objectives import (
+from .objectives import (
     ObjectiveSettings,
 )
 
 
-class DataSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=False):
+class TrainingDataSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=False):
     """Choose the saved examples, their evaluation groups, and how batches are loaded.
 
     A partition is one set of rows used for training, validation or final testing.
@@ -112,8 +113,8 @@ class ExperimentIdentity(BaseModel, extra="forbid", frozen=True):
     """
 
     dataset_sha256: str
-    """Content hash of `DataSettings.path`."""
-    data: DataSettings
+    """Content hash of `TrainingDataSettings.path`."""
+    data: TrainingDataSettings
     """Settings used to load and partition the base dataset. Paths, worker
     count, and evaluation batch size may change without changing its rows."""
     structural_sha256: str | None = None
@@ -159,7 +160,7 @@ class TrainingSettings(BaseModel, extra="forbid", frozen=True, allow_inf_nan=Fal
     precision for suitable operations while retaining higher-precision state."""
     seed: Annotated[int, Field(ge=0, lt=2**32)] = 42
     """Seed for model initialization and training randomness. Partition
-    assignment is controlled separately by `DataSettings.split_seed`."""
+    assignment is controlled separately by `TrainingDataSettings.split_seed`."""
     deterministic: bool = True
     """Ask Lightning/PyTorch to use deterministic operations.
     Unsupported operations can fail instead of silently varying results."""
@@ -186,7 +187,7 @@ class ExperimentSettings(BaseSettings):
     """"train" fits or resumes a model.
     "validate" evaluates a checkpoint on validation rows. "evaluate" uses
     test rows. The last two modes require `checkpoint`."""
-    data: DataSettings = Field(default_factory=DataSettings)
+    data: TrainingDataSettings = Field(default_factory=TrainingDataSettings)
     """Dataset location, partitioning rules, and batch-loading settings."""
     training: TrainingSettings = Field(default_factory=TrainingSettings)
     """Optimizer recipe, random seed, device, and precision settings."""

@@ -14,21 +14,22 @@ from search_agent.db import (
     EMBEDDING_DIMENSION,
 )
 from search_agent.search.contracts import LinkLookupConstraints
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.language.vectors import (
+from torch import Tensor, nn
+
+from .language.vectors import (
     COSINE_NORM_EPSILON,
-    write_pair_interactions,
+    write_pair_embedding_features,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.rules import (
+from .rules import (
     encode_rule_flags,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+from .schema import (
     COST_FEATURE_COUNT,
     COST_FEATURE_SLICES,
     GRAPH_SETTING_COLUMNS,
     CostFeatureBatch,
     FeatureGroup,
 )
-from torch import Tensor, nn
 
 
 class PairFeatureAssembler(nn.Module):
@@ -106,7 +107,7 @@ def build_cost_features(
     features = np.empty((current.shape[0], COST_FEATURE_COUNT), dtype=np.float32)
     features[:, COST_FEATURE_SLICES[FeatureGroup.CURRENT_EMBEDDING]] = current
     features[:, COST_FEATURE_SLICES[FeatureGroup.TARGET_EMBEDDING]] = target
-    write_pair_interactions(features, current, target)
+    write_pair_embedding_features(features, current, target)
 
     # One encoder owns the rule columns used by both NumPy preparation and serving.
     features[:, GRAPH_SETTING_COLUMNS] = encode_rule_flags(constraints)

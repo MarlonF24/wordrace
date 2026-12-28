@@ -22,7 +22,7 @@ import { startGameAction } from "@/app/start-game-action";
  * @param props.gamePlayerLink.linkCount - Moves across both histories, excluding roots.
  * @returns The completion dialog; it does not calculate whether the race is won.
  */
-export function FoundPopup({ game, gamePlayerLink }: { game: InferSelectModel<typeof gameTable>; gamePlayerLink: { durationMs: number; linkCount: number } }) {
+export function GameCompletionDialog({ game, gamePlayerLink }: { game: InferSelectModel<typeof gameTable>; gamePlayerLink: { durationMs: number; linkCount: number } }) {
 
     // Convert the database's millisecond duration to whole seconds for display.
     const seconds = Math.floor(gamePlayerLink.durationMs / 1000);

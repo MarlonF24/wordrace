@@ -4,13 +4,13 @@ import random
 from abc import abstractmethod
 from collections.abc import Collection
 
-from search_agent.search.generalised_search.contracts import MIN_EDGE_COST, SearchNode
-from search_agent.search.generalised_search.frontier import (
+from ..contracts import MIN_EDGE_COST, SearchNode
+from ..frontier import (
     BoundScorer,
     FrontierView,
     Scores,
 )
-from search_agent.search.generalised_search.scoring.contracts import UninformedScorer
+from .contracts import UninformedScorer
 
 
 class PathMetricsScorer(UninformedScorer, BoundScorer):

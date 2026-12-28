@@ -32,47 +32,48 @@ from search_agent.search.contracts import (
     EdgeDirection,
     LinkLookupConstraints,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.artifacts import (
-    sha256_file,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.data.storage import (
-    MapCostDataset,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.engine import (
-    VertexHeuristic,
-    search_case,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.assembly import (
-    build_cost_features,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.index import (
-    GraphFeatureIndex,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.lookup import (
-    GraphFeatureLookup,
-    GraphFeatureSettings,
-    RelationHistograms,
-    prepare_relation_histograms,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.paths import (
-    PathWitnesses,
-    prepare_path_witnesses,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
-    COST_FEATURE_COUNT,
-)
 from search_agent.search.graph.adjacency import (
     TAGGED_LAYOUT_FILENAME,
     prepare_tagged_edges,
 )
 from search_agent.search.graph.artifacts import GraphIdentity
-from search_agent.search.network_analysis.network_analysis import load_network
+from search_agent.search.network_analysis.analysis import load_network
 from search_agent.search.profiles import (
     ALL_LEXICAL_FIELDS,
     ALL_POS,
     COLLIDE_AVAILABLE_POS,
     GLOSSES_ONLY,
     game_profiles,
+)
+
+from ..artifacts import (
+    sha256_file,
+)
+from ..evaluation.search_execution import (
+    VertexHeuristic,
+    search_case,
+)
+from ..features.assembly import (
+    build_cost_features,
+)
+from ..features.graph.index import (
+    GraphFeatureIndex,
+)
+from ..features.graph.lookup import (
+    GraphFeatureLookup,
+    GraphFeatureSettings,
+    RelationHistograms,
+    prepare_relation_histograms,
+)
+from ..features.graph.paths import (
+    PathWitnesses,
+    prepare_path_witnesses,
+)
+from ..features.schema import (
+    COST_FEATURE_COUNT,
+)
+from .storage import (
+    MapCostDataset,
 )
 
 
@@ -240,7 +241,7 @@ class RuleCase(BaseModel):
     training masks use fewer targets so more distinct masks fit the budget."""
 
 
-class RouteDataSettings(BaseSettings):
+class RouteExampleSettings(BaseSettings):
     """Locate archived inputs and choose the size of one reproducible experiment round."""
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
@@ -306,7 +307,7 @@ def validate_rule_cases(cases: list[RuleCase]) -> list[RuleCase]:
     return cases
 
 
-def rule_cases(settings: RouteDataSettings) -> list[RuleCase]:
+def rule_cases(settings: RouteExampleSettings) -> list[RuleCase]:
     """Freeze standard, single-field and random families without using graph labels."""
 
     # Honor an explicitly frozen case list before generating additional rule families.
@@ -424,7 +425,7 @@ def rule_cases(settings: RouteDataSettings) -> list[RuleCase]:
     return validate_rule_cases(cases)
 
 
-def prepare_tables(settings: RouteDataSettings, vertices: int) -> None:
+def prepare_tables(settings: RouteExampleSettings, vertices: int) -> None:
     """Reuse verified unrestricted background arrays and build one tagged edge store."""
     tables = settings.output_dir / "tables"
     tables.mkdir(exist_ok=True)
@@ -469,7 +470,7 @@ def prepare_tables(settings: RouteDataSettings, vertices: int) -> None:
         prepare_path_witnesses(settings.graph_dir, tables, min(8, settings.landmarks))
 
 
-def feature_variants(settings: RouteDataSettings) -> list[GraphFeatureSettings]:
+def feature_variants(settings: RouteExampleSettings) -> list[GraphFeatureSettings]:
     """Define matched feature files without constructing unused combinations."""
     result = [
         GraphFeatureSettings(landmarks=count, filtered_local=local)
@@ -502,7 +503,7 @@ def feature_variants(settings: RouteDataSettings) -> list[GraphFeatureSettings]:
     return result
 
 
-def assemble(settings: RouteDataSettings, cases: list[RuleCase], stage: str) -> None:
+def assemble(settings: RouteExampleSettings, cases: list[RuleCase], stage: str) -> None:
     """Assemble row-aligned training/evaluation files and independent feature ablations."""
     directory = settings.output_dir / stage
     directory.mkdir(exist_ok=True)
@@ -613,7 +614,7 @@ def assemble(settings: RouteDataSettings, cases: list[RuleCase], stage: str) -> 
     )
 
 
-def generate(settings: RouteDataSettings) -> None:
+def generate(settings: RouteExampleSettings) -> None:
     """Prepare shared tables, exact labels and frozen unseen-rule datasets, resuming shards."""
     root = settings.output_dir
     root.mkdir(parents=True, exist_ok=True)
@@ -644,7 +645,9 @@ def generate(settings: RouteDataSettings) -> None:
     if manifest.exists():
         previous = json.loads(manifest.read_text())
         # Masks are sets. Their order in JSON can change between Python processes.
-        previous_settings = RouteDataSettings.model_validate(previous.pop("settings"))
+        previous_settings = RouteExampleSettings.model_validate(
+            previous.pop("settings")
+        )
         previous_cases = [
             RuleCase.model_validate(case) for case in previous.pop("cases")
         ]
@@ -704,7 +707,7 @@ def generate(settings: RouteDataSettings) -> None:
 
     # Load the optional teacher once before collecting examples from its searches.
     if settings.teacher_model is not None:
-        from search_agent.search.generalised_search.scoring.heuristic.learned.models.bundles import (
+        from ..models.bundles import (
             load_inference,
         )
 
@@ -988,4 +991,4 @@ def generate(settings: RouteDataSettings) -> None:
 
 
 if __name__ == "__main__":
-    generate(CliApp.run(RouteDataSettings))
+    generate(CliApp.run(RouteExampleSettings))

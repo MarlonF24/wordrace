@@ -1,10 +1,10 @@
 """Expose database schema types without constructing connection pools.
 
-Database engines and session factories are owned by search_agent.db.db. Import
+Database engines and session factories are owned by search_agent.db.connections. Import
 that module at the service or batch-job boundary that needs database access.
 """
 
-from search_agent.db.generated.dictionary import (
+from .generated.dictionary import (
     Dictionary,
     DictionaryRaw,
     DummyTable,
@@ -13,7 +13,7 @@ from search_agent.db.generated.dictionary import (
     WinkPosTag,
     Words,
 )
-from search_agent.db.ML.schema import (
+from .ML.schema import (
     EMBEDDING_DIMENSION,
     EMBEDDINGS_INDEX_NAME,
     ML_SCHEMA_NAME,

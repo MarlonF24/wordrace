@@ -1,6 +1,6 @@
 import { type RaceStep } from "@/lib/db/data";
-import { History } from "./history";
-import { RecordDisplay } from "./recordDisplay";
+import { RaceHistory } from "./race-history";
+import { WordRecordDisplay } from "./word-record-display";
 import { type WordRecord } from "@/lib/db/dictionary/types";
 
 /**
@@ -11,7 +11,7 @@ import { type WordRecord } from "@/lib/db/dictionary/types";
  * @param props.record - Filtered WordRecord for the last history word.
  * @param props.side - start places history on the left; target places it on the right
  * and directs word clicks to the second history. Collide mode supplies both lanes.
- * @returns History and dictionary panels for this lane.
+ * @returns RaceHistory and dictionary panels for this lane.
  * @throws Error when no last history word is available.
  */
 export function RaceLane({
@@ -31,7 +31,7 @@ export function RaceLane({
     // Place the history on its lane's outer edge to keep the current records adjacent.
     const historyComponent = (
         <aside className="hidden xl:block w-48 h-full overflow-hidden flex-none">
-            <History 
+            <RaceHistory
                 currentLinks={links} 
                 className={side === "target" ? "border-l-2 border-r-0 rounded-none h-full" : "border-r-2 border-l-0 rounded-none h-full"} 
             />
@@ -41,7 +41,7 @@ export function RaceLane({
     // Key the record panel by word so a move creates a fresh dictionary view.
     const definitionComponent = (
         <div key={lastWord} className="flex-1 min-w-0 bg-background relative overflow-hidden flex flex-col h-full">
-             <RecordDisplay 
+             <WordRecordDisplay
                 word={lastWord} 
                 record={record} 
                 side={side}

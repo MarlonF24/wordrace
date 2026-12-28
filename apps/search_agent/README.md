@@ -12,6 +12,11 @@ uv run --directory apps --project search_agent python -m search_agent.main serve
 
 `GET /health` is reserved for process/container readiness checks.
 
+Run worker commands as modules with `python -m search_agent...` so Python resolves
+their package imports. Imports within the same component use relative paths of up
+to three levels. Imports across components, such as a learned scorer importing
+graph contracts, use the full package path to make the dependency clear.
+
 ## Python formatting
 
 Ruff is installed by the project's development dependencies. From the repository
@@ -313,7 +318,7 @@ that could discard an incumbent. Igraph is an unbounded exact backend.
 ## Graph Contract
 
 `dictionary.all_links` is authoritative for relations, grouped as
-`w|l -> dictionary field -> contextual token POS -> token strings`. The live DB
+`word|lemma -> dictionary field -> contextual token POS -> token strings`. The live DB
 lookup lowercases targets and deduplicates them without adding vocabulary queries.
 
 `search.graph.export` exports its projection onto every nonempty `Words` key without

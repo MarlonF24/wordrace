@@ -17,20 +17,21 @@ import torch
 from pydantic import PositiveInt
 from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
 from scipy.stats import bootstrap
-from search_agent.search.generalised_search.scoring.heuristic.learned.artifacts import (
+from torch import Tensor
+
+from ..artifacts import (
     sha256_file,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+from ..features.schema import (
     COST_FEATURE_SLICES,
     FeatureGroup,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.bundles import (
+from ..models.bundles import (
     load_model,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.config import (
+from ..training.config import (
     ExperimentIdentity,
 )
-from torch import Tensor
 
 
 def mean_error_difference(
@@ -85,7 +86,7 @@ def grouped_error_interval(
     return float(interval.low), float(interval.high)
 
 
-class EvaluationSettings(BaseSettings):
+class PredictionEvaluationSettings(BaseSettings):
     """Locate two runs whose predictions should be compared on the same rows."""
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
@@ -118,7 +119,7 @@ def predict_validation(
     features: Tensor,
     indices: Tensor,
     structural_features: Tensor | None,
-    settings: EvaluationSettings,
+    settings: PredictionEvaluationSettings,
 ) -> np.ndarray:
     """Predict specified validation rows without copying the complete input matrix.
 
@@ -149,7 +150,7 @@ def predict_validation(
     return torch.cat(predictions).numpy()
 
 
-def compare_validation(settings: EvaluationSettings) -> None:
+def compare_validation(settings: PredictionEvaluationSettings) -> None:
     """Compare two runs on their saved validation rows and write diagnostics.
 
     Args:
@@ -334,4 +335,4 @@ def compare_validation(settings: EvaluationSettings) -> None:
 
 if __name__ == "__main__":
     # This entry point exposes validation diagnostics only.
-    compare_validation(CliApp.run(EvaluationSettings))
+    compare_validation(CliApp.run(PredictionEvaluationSettings))

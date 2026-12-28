@@ -1,4 +1,4 @@
-"""Fit boosted-tree cost/reachability estimators using fixed data partitions."""
+"""Fit tree or linear cost estimators and a classifier using fixed data partitions."""
 
 from __future__ import annotations
 
@@ -10,28 +10,6 @@ import numpy as np
 import torch
 from pydantic import PositiveInt
 from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
-from search_agent.search.generalised_search.scoring.heuristic.learned.artifacts import (
-    metrics_json,
-    sha256_file,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.data.loaders import (
-    CostDataModule,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
-    COST_FEATURE_COUNT,
-    COST_FEATURE_SLICES,
-    FeatureGroup,
-    InputSchema,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.trees import (
-    TreeBundle,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.config import (
-    DataSettings,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.metrics import (
-    CostMetrics,
-)
 from sklearn.ensemble import (
     ExtraTreesRegressor,
     HistGradientBoostingClassifier,
@@ -39,15 +17,39 @@ from sklearn.ensemble import (
 )
 from sklearn.linear_model import Ridge
 
+from ..artifacts import (
+    metrics_json,
+    sha256_file,
+)
+from ..data.loaders import (
+    CostDataModule,
+)
+from ..features.schema import (
+    COST_FEATURE_COUNT,
+    COST_FEATURE_SLICES,
+    FeatureGroup,
+    InputSchema,
+)
+from ..models.classical import (
+    CLASSICAL_MODEL_FILENAME,
+    ClassicalCostModel,
+)
+from .config import (
+    TrainingDataSettings,
+)
+from .metrics import (
+    CostMetrics,
+)
 
-class TreeSettings(BaseSettings):
-    """Define one tree control using the same files and partitions as neural trials."""
+
+class ClassicalModelTrainingSettings(BaseSettings):
+    """Configure tree or Ridge cost regression with a boosted reachability classifier."""
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
-    data: DataSettings
+    data: TrainingDataSettings
     """Locations of the labeled examples, the separate file of graph
     measurements for those examples, and the source/target word IDs.
-    See training.config.DataSettings for how these files are checked and split."""
+    See training.config.TrainingDataSettings for how these files are checked and split."""
     output_dir: Path
     """Fresh directory for fitted estimators, recipe and validation metrics."""
     leaves: PositiveInt = 31
@@ -68,7 +70,7 @@ class TreeSettings(BaseSettings):
     """Strength of L2 regularization for the ridge comparison."""
 
 
-def fit_trees(settings: TreeSettings) -> None:
+def fit_classical_model(settings: ClassicalModelTrainingSettings) -> None:
     """Fit paired estimators, then save grouped validation results without reading test rows."""
     if settings.output_dir.exists():
         raise FileExistsError(settings.output_dir)
@@ -131,7 +133,7 @@ def fit_trees(settings: TreeSettings) -> None:
         X_val=selected[validation],
         y_val=labels[validation] >= 0,
     )
-    bundle = TreeBundle(
+    bundle = ClassicalCostModel(
         cost_regressor=cost_regressor,
         reachability=classifier,
         columns=columns,
@@ -148,7 +150,7 @@ def fit_trees(settings: TreeSettings) -> None:
     values = {f"val/{name}": float(value) for name, value in metrics.compute().items()}
     settings.output_dir.mkdir(parents=True)
     # Store imported estimator classes, avoiding a reference to the CLI's __main__ module.
-    bundle.save(settings.output_dir / "trees.joblib")
+    bundle.save(settings.output_dir / CLASSICAL_MODEL_FILENAME)
     torch.save(data.indices, settings.output_dir / "split_indices.pt")
     (settings.output_dir / "config.json").write_text(settings.model_dump_json(indent=2))
     (settings.output_dir / "validation_metrics.json").write_text(metrics_json([values]))
@@ -172,4 +174,4 @@ def fit_trees(settings: TreeSettings) -> None:
 
 
 if __name__ == "__main__":
-    fit_trees(CliApp.run(TreeSettings))
+    fit_classical_model(CliApp.run(ClassicalModelTrainingSettings))

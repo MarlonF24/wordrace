@@ -6,21 +6,23 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
-from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.search import (
-    Candidate,
+
+from ..evaluation.search_evaluation import (
+    EvaluationCandidate,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.lookup import (
+from ..features.graph.lookup import (
     GraphFeatureSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.config import (
+from ..models.classical import CLASSICAL_MODEL_FILENAME
+from .classical import (
+    ClassicalModelTrainingSettings,
+    fit_classical_model,
+)
+from .config import (
     ExperimentSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.runner import (
+from .runner import (
     run,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.training.trees import (
-    TreeSettings,
-    fit_trees,
 )
 
 
@@ -30,7 +32,7 @@ class FitRecipe(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     hypothesis: str
     """Specific question this fit answers."""
-    settings: ExperimentSettings | TreeSettings
+    settings: ExperimentSettings | ClassicalModelTrainingSettings
     """Validated neural or classical training settings."""
     features: GraphFeatureSettings | None
     """Shared graph layout, or None without graph measurements."""
@@ -47,7 +49,7 @@ class FitRecipe(BaseModel):
                         ),
                     }
                 )
-            case TreeSettings() as settings:
+            case ClassicalModelTrainingSettings() as settings:
                 updated = settings.model_copy(
                     update={"output_dir": directory, "seed": seed}
                 )
@@ -70,12 +72,12 @@ def fit(recipe: FitRecipe) -> None:
             run(settings)
             language = settings.model.features.language
             weights = Path("candidate_model.pt")
-        case TreeSettings():
-            fit_trees(settings)
-            language, weights = settings.language, Path("trees.joblib")
+        case ClassicalModelTrainingSettings():
+            fit_classical_model(settings)
+            language, weights = settings.language, Path(CLASSICAL_MODEL_FILENAME)
 
     # Every evaluator and serving exporter consumes the same explicit artifact reference.
-    candidate = Candidate(
+    candidate = EvaluationCandidate(
         directory=settings.output_dir,
         features=recipe.features,
         language=language,
@@ -87,7 +89,7 @@ def fit(recipe: FitRecipe) -> None:
     complete.write_text(recipe.model_dump_json(indent=2))
 
 
-class WorkerSettings(BaseSettings):
+class FitWorkerSettings(BaseSettings):
     """Locate the frozen FitRecipe JSON executed by this worker."""
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
@@ -99,5 +101,5 @@ if __name__ == "__main__":
     import torch
 
     torch.set_num_threads(1)
-    request = CliApp.run(WorkerSettings)
+    request = CliApp.run(FitWorkerSettings)
     fit(FitRecipe.model_validate_json(request.recipe.read_text()))

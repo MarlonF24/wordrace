@@ -72,7 +72,7 @@ const INITIAL_SELECTED_LEXICAL_FIELDS: ReadonlySet<SelectableLexicalKey> = new S
  * @param formData - Browser form submission, including repeated hidden inputs.
  * @param name - Shared input name for this group, such as sharedLexicalFields.
  * @param keys - Allowed keys for that group; unknown submitted values are ignored.
- * @returns A SetLike-shaped object with true for selected keys and omitted unselected
+ * @returns An EnabledKeySet object with true for selected keys and omitted unselected
  * keys. Multiple copies of a submitted key still produce one selected property.
  */
 function selectedFieldRecord<T extends SelectableLexicalKey>(

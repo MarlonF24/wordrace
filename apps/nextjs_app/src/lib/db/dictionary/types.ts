@@ -137,7 +137,7 @@ export type RawEntry = {
     /** Source spelling used to group entries under a lowercase dictionary key. */
     word: string;
     /**
-     * Wiktionary's entry-level part of speech. This differs from RichToken.p,
+     * Wiktionary's entry-level part of speech. This differs from RichToken.pos,
      * which Wink assigns to a particular occurrence in surrounding text.
      */
     pos: WiktionaryPosTag;
@@ -223,11 +223,11 @@ export type SelectableLexicalKey = (typeof SELECTABLE_LEXICAL_KEYS)[number];
 /** A word in display text, with the information used to resolve a click. */
 export type RichToken = {
     /** Base form assigned by the language model, such as "eat" for "eats". */
-    l: string;
+    lemma: string;
     /** Part of speech assigned in the surrounding text, such as NOUN or VERB. */
-    p: WinkPosTag;
+    pos: WinkPosTag;
     /** Word as it appears in the source text, including its letter case. */
-    w: string;
+    word: string;
 };
 
 /** Display text made of clickable word tokens and literal text such as spaces or punctuation. */
@@ -351,7 +351,7 @@ export type EntryLexicalFields = {
 export type LexicalEntry = {
     /**
      * Part of speech of the source entry, used to label groups of meanings.
-     * Click restrictions instead use each displayed RichToken.p.
+     * Click restrictions instead use each displayed RichToken.pos.
      */
     pos: WiktionaryPosTag;
     /**

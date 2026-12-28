@@ -32,9 +32,9 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.models.out
     CostPredictionBatch,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.training.config import (
-    DataSettings,
     ExperimentIdentity,
     ExperimentSettings,
+    TrainingDataSettings,
     TrainingSettings,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.training.metrics import (
@@ -64,7 +64,7 @@ def test_group_splits_are_disjoint_complete_and_reproducible() -> None:
         ("source", COST_FEATURE_SLICES[FeatureGroup.CURRENT_EMBEDDING]),
         ("configuration", GRAPH_SETTING_COLUMNS),
     ):
-        settings = DataSettings.model_validate({"split_by": split_by})
+        settings = TrainingDataSettings.model_validate({"split_by": split_by})
         partitions = split_indices(features, settings, 42)
         repeat = split_indices(features, settings, 42)
         assert all(torch.equal(left, right) for left, right in zip(partitions, repeat))
@@ -81,9 +81,9 @@ def test_group_splits_are_disjoint_complete_and_reproducible() -> None:
 def test_invalid_split_settings_fail_before_training() -> None:
     """Reject exhausted training fractions and too few independent groups."""
     with pytest.raises(ValidationError):
-        DataSettings(validation_fraction=0.5, test_fraction=0.5)
+        TrainingDataSettings(validation_fraction=0.5, test_fraction=0.5)
     with pytest.raises(ValueError, match="three distinct groups"):
-        split_indices(torch.zeros(5, COST_FEATURE_COUNT), DataSettings(), 42)
+        split_indices(torch.zeros(5, COST_FEATURE_COUNT), TrainingDataSettings(), 42)
 
     # Model/output mismatches fail while parsing settings, before the runner does any work.
     with pytest.raises(ValidationError, match="enabled together"):
@@ -138,7 +138,7 @@ def test_training_export_evaluation_and_epoch_boundary_resume(tmp_path: Path) ->
     dataset_path = tmp_path / "dataset.pt"
     MapCostDataset(features, labels).save(dataset_path)
     settings = ExperimentSettings(
-        data=DataSettings(path=dataset_path, batch_size=20),
+        data=TrainingDataSettings(path=dataset_path, batch_size=20),
         training=TrainingSettings(epochs=1, accelerator="cpu"),
         test_after_fit=True,
         output_dir=tmp_path / "run",
@@ -180,14 +180,14 @@ def test_training_export_evaluation_and_epoch_boundary_resume(tmp_path: Path) ->
     # Copied-run diagnostics use the saved validation indices and never test rows.
     import polars as pl
 
-    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.predictions import (
-        EvaluationSettings,
+    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.prediction_evaluation import (
+        PredictionEvaluationSettings,
         compare_validation,
     )
 
     analysis_dir = tmp_path / "analysis"
     compare_validation(
-        EvaluationSettings(
+        PredictionEvaluationSettings(
             baseline_dir=settings.output_dir,
             candidate_dir=settings.output_dir,
             dataset=dataset_path,
@@ -247,7 +247,7 @@ def test_ablation_counts_every_row_once_and_uses_shared_groups() -> None:
 
 def test_error_interval_resamples_whole_groups_and_preserves_row_weights() -> None:
     """Unequal group sizes keep their row weights in a paired comparison."""
-    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.predictions import (
+    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.prediction_evaluation import (
         grouped_error_interval,
     )
 

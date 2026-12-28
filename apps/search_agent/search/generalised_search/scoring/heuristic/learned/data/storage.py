@@ -11,17 +11,10 @@ from pathlib import Path
 from typing import ClassVar, Literal, NamedTuple, Self, cast, overload
 
 import numpy as np
-import torch as t
+import torch
 from jaxtyping import Float
 from matplotlib.figure import Figure
 from pydantic import BaseModel, ConfigDict, NonNegativeInt
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
-    COST_FEATURE_COUNT,
-    UNREACHABLE_COST_LABEL,
-    CostFeatureBatch,
-    CostLabelBatch,
-    InputSchema,
-)
 from torch.utils.data import (
     BatchSampler,
     Dataset,
@@ -29,10 +22,18 @@ from torch.utils.data import (
     SequentialSampler,
 )
 
+from ..features.schema import (
+    COST_FEATURE_COUNT,
+    UNREACHABLE_COST_LABEL,
+    CostFeatureBatch,
+    CostLabelBatch,
+    InputSchema,
+)
+
 # Generic storage describes batch shape independently of any sampling implementation.
-type FeatureBatch = Float[t.Tensor, "batch_size n_features"]
+type FeatureBatch = Float[torch.Tensor, "batch_size n_features"]
 """Floating-point feature rows with one column per model input."""
-type LabelBatch = Float[t.Tensor, " batch_size"]
+type LabelBatch = Float[torch.Tensor, " batch_size"]
 """Floating-point labels aligned with feature rows."""
 
 
@@ -41,7 +42,7 @@ def make_index_batch_sampler(
     batch_size: int,
     shuffle: bool = True,
     drop_last: bool = False,
-    generator: t.Generator | None = None,
+    generator: torch.Generator | None = None,
 ) -> BatchSampler:
     """Group row indices local to this dataset or subset into bounded batches."""
     # Index the supplied object so subset rows retain their own coordinate system.
@@ -65,9 +66,9 @@ class DatasetArchive(BaseModel):
     """Dataset contract identifier, such as cost_approximation."""
     format_version: Literal[3] = 3
     """Version of the serialized dataset layout."""
-    features: t.Tensor
+    features: torch.Tensor
     """Feature tensor containing one row per example."""
-    labels: t.Tensor
+    labels: torch.Tensor
     """Labels in the same example order as features."""
     feature_count: NonNegativeInt
     """Expected number of numerical columns in each feature row."""
@@ -151,13 +152,13 @@ class TensorDatasetDescription(NamedTuple):
     expensive scan was not requested."""
 
 
-type TensorSample = tuple[Float[t.Tensor, " n_features"], Float[t.Tensor, ""]]
+type TensorSample = tuple[Float[torch.Tensor, " n_features"], Float[torch.Tensor, ""]]
 """One feature vector paired with its scalar label."""
-type TensorIndexBatch = Sequence[int] | slice | t.Tensor | np.ndarray
+type TensorIndexBatch = Sequence[int] | slice | torch.Tensor | np.ndarray
 """Row indices or a slice used to fetch a batch from a tensor dataset."""
 
 
-def describe_numeric_tensor(values: t.Tensor) -> NumericStats:
+def describe_numeric_tensor(values: torch.Tensor) -> NumericStats:
     """Summarize finite values and count excluded non-finite values.
 
     Args:
@@ -168,7 +169,7 @@ def describe_numeric_tensor(values: t.Tensor) -> NumericStats:
         Count, moment, and quantile statistics computed on finite values only.
     """
     flat_values = values.detach().cpu().reshape(-1)
-    finite_values = flat_values[t.isfinite(flat_values)]
+    finite_values = flat_values[torch.isfinite(flat_values)]
     value_count = flat_values.numel()
     finite_count = finite_values.numel()
     nonfinite_count = value_count - finite_count
@@ -187,12 +188,12 @@ def describe_numeric_tensor(values: t.Tensor) -> NumericStats:
 
     quantile_points = (0.0, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1.0)
     # Quantiles stay in one dict so callers can choose the cutoffs they need.
-    quantiles = t.quantile(
-        finite_values, t.tensor(quantile_points, dtype=finite_values.dtype)
+    quantiles = torch.quantile(
+        finite_values, torch.tensor(quantile_points, dtype=finite_values.dtype)
     )
     # Torch computes each pair of reductions together while retaining sample deviation.
-    minimum, maximum = t.aminmax(finite_values)
-    deviation, mean = t.std_mean(finite_values, correction=int(finite_count > 1))
+    minimum, maximum = torch.aminmax(finite_values)
+    deviation, mean = torch.std_mean(finite_values, correction=int(finite_count > 1))
     return NumericStats(
         value_count=value_count,
         finite_count=finite_count,
@@ -251,9 +252,9 @@ class MapTensorDataset[TF: FeatureBatch, TL: LabelBatch](Dataset[TensorSample]):
         self.validate_feature_count(features.shape[1])
 
         # Persist tensors in the dtype expected by PyTorch modules and losses.
-        self.features: TF = cast(TF, features.to(dtype=t.float32))
+        self.features: TF = cast(TF, features.to(dtype=torch.float32))
         """Float32 matrix (examples, feature_columns)."""
-        self.labels: TL = cast(TL, labels.to(dtype=t.float32))
+        self.labels: TL = cast(TL, labels.to(dtype=torch.float32))
         """Float32 labels aligned to the first dimension of features."""
 
     def __len__(self) -> int:
@@ -283,7 +284,7 @@ class MapTensorDataset[TF: FeatureBatch, TL: LabelBatch](Dataset[TensorSample]):
         batch_size: int,
         shuffle: bool = True,
         drop_last: bool = False,
-        generator: t.Generator | None = None,
+        generator: torch.Generator | None = None,
     ) -> BatchSampler:
         """Group indices belonging to this dataset for direct tensor slicing.
 
@@ -336,7 +337,7 @@ class MapTensorDataset[TF: FeatureBatch, TL: LabelBatch](Dataset[TensorSample]):
         """Return feature tensor shape and finite-value health checks."""
         # Feature scans are intentionally separate from label scans because they
         # can be large and are optional in describe().
-        finite_feature_count = int(t.isfinite(self.features).sum())
+        finite_feature_count = int(torch.isfinite(self.features).sum())
         feature_value_count = self.features.numel()
         return FeatureDescription(
             shape=tuple(self.features.shape),
@@ -467,7 +468,7 @@ class MapTensorDataset[TF: FeatureBatch, TL: LabelBatch](Dataset[TensorSample]):
             feature_count=self.features.shape[1],
             input_schema=self.INPUT_SCHEMA,
         )
-        t.save(archive.model_dump(), save_path)
+        torch.save(archive.model_dump(), save_path)
 
     @classmethod
     def load(cls, path: Path) -> Self:
@@ -480,7 +481,7 @@ class MapTensorDataset[TF: FeatureBatch, TL: LabelBatch](Dataset[TensorSample]):
             Dataset instance containing the saved features and labels.
         """
         payload = DatasetArchive.model_validate(
-            t.load(Path(path), map_location="cpu", weights_only=True, mmap=True)
+            torch.load(Path(path), map_location="cpu", weights_only=True, mmap=True)
         )
         # Reject metadata mismatches before exposing tensors to training or diagnostics.
         if payload.kind != cls.KIND:

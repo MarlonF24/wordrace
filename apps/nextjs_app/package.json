@@ -10,7 +10,7 @@
     "db:dictionary": "bun src/lib/db/dictionary/seed.ts",
     "db:migrate": "bun src/lib/db/migrate.ts",
     "db:push": "drizzle-kit push",
-    "mlapi": "bunx openapi-ts"
+    "search:generate-client": "bunx openapi-ts"
   },
   "dependencies": {
     "@eslint-community/eslint-utils": "^4.9.1",

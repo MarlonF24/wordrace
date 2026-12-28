@@ -1,4 +1,4 @@
-"""Load fitted boosted-tree estimators and predict with their recorded input columns."""
+"""Load fitted tree or linear estimators and predict with their recorded input columns."""
 
 from __future__ import annotations
 
@@ -9,18 +9,6 @@ import joblib
 import numpy as np
 import torch
 from pydantic import BaseModel, ConfigDict, NonNegativeInt, model_validator
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
-    COST_FEATURE_COUNT,
-    COST_FEATURE_SLICES,
-    FeatureGroup,
-    InputSchema,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
-    FeatureInputs,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.outputs import (
-    CostPredictionBatch,
-)
 from sklearn.ensemble import (
     ExtraTreesRegressor,
     HistGradientBoostingClassifier,
@@ -28,8 +16,24 @@ from sklearn.ensemble import (
 )
 from sklearn.linear_model import Ridge
 
+from ..features.schema import (
+    COST_FEATURE_COUNT,
+    COST_FEATURE_SLICES,
+    FeatureGroup,
+    InputSchema,
+)
+from .config import (
+    FeatureInputSettings,
+)
+from .outputs import (
+    CostPredictionBatch,
+)
 
-class TreeBundle(BaseModel):
+CLASSICAL_MODEL_FILENAME = "classical.joblib"
+"""Filename shared by classical training exports and their recorded fit recipes."""
+
+
+class ClassicalCostModel(BaseModel):
     """Keep the fitted predictors and their selected input columns together."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
@@ -49,7 +53,7 @@ class TreeBundle(BaseModel):
     @model_validator(mode="after")
     def require_input_layout(self) -> Self:
         """Reject incompatible column meanings or invalid selected-column indices."""
-        # A tree stores positional indices, so validate meanings before selecting columns.
+        # Saved estimators select columns by index, so check their meanings before use.
         self.input_schema.require_layout(self.structural_width)
         if (
             self.columns.ndim != 1
@@ -60,7 +64,7 @@ class TreeBundle(BaseModel):
             or len(np.unique(self.columns)) != len(self.columns)
         ):
             raise ValueError(
-                "Tree columns must be distinct valid input-column indices."
+                "Classical model columns must be distinct valid input-column indices."
             )
         return self
 
@@ -70,12 +74,12 @@ class TreeBundle(BaseModel):
         return self.input_schema.graph_columns
 
     @property
-    def features(self) -> FeatureInputs:
+    def features(self) -> FeatureInputSettings:
         """Derive required inputs from the fitted estimator's recorded column selection."""
         language = bool(
             (self.columns < COST_FEATURE_SLICES[FeatureGroup.LEMMATIZED].start).any()
         )
-        return FeatureInputs(
+        return FeatureInputSettings(
             language=language, graph_feature_count=self.structural_width
         )
 
@@ -90,8 +94,8 @@ class TreeBundle(BaseModel):
         return None
 
     @classmethod
-    def load(cls, path: Path) -> TreeBundle:
-        """Read the explicit artifact format, including trees written by a CLI process."""
+    def load(cls, path: Path) -> ClassicalCostModel:
+        """Read fitted estimators and their input layout from a saved artifact."""
         return cls.model_validate(joblib.load(path))
 
     def save(self, path: Path) -> None:
@@ -108,7 +112,7 @@ class TreeBundle(BaseModel):
         The fitted estimators run on the CPU. Input tensors are detached and moved
         there before selecting their recorded columns. Outputs are CPU tensors.
         """
-        # Keep conversion to scikit-learn's array format inside the tree implementation.
+        # Keep conversion to scikit-learn's array format inside the model implementation.
         selected = features.detach().cpu().numpy()[:, self.columns]
         return CostPredictionBatch(
             torch.from_numpy(self.cost_regressor.predict(selected).astype(np.float32)),

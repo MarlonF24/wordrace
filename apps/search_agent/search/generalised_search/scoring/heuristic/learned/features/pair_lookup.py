@@ -13,22 +13,23 @@ import numpy as np
 import torch
 from search_agent.db import EMBEDDING_DIMENSION
 from search_agent.search.contracts import LinkLookupConstraints, LookupWord
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.assembly import (
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .assembly import (
     PairFeatureAssembler,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.lookup import (
+from .graph.lookup import (
     GraphFeatures,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.language.lookup import (
+from .language.lookup import (
     WordEmbeddingLookup,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.rules import (
+from .rules import (
     encode_rule_flags,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+from .schema import (
     COST_FEATURE_COUNT,
 )
-from sqlalchemy.ext.asyncio import AsyncSession
 
 type TargetBoundFeatureLookup = Callable[
     [Collection[LookupWord]], Awaitable[torch.Tensor]

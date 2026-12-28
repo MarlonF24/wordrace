@@ -17,7 +17,7 @@ From `apps/`, with the search-agent Python environment active:
 
 ```bash
 # Keep the source checkout and package environment fixed throughout the run.
-python -m search_agent.search.generalised_search.scoring.heuristic.learned.experiments.suite \
+python -m search_agent.search.generalised_search.scoring.heuristic.learned.experiments.training_suite \
   --root /path/to/experiment --inputs /path/to/inputs \
   --source-revision FULL_GIT_COMMIT --workers 8
 ```
@@ -84,9 +84,9 @@ configured model and preserve each feature's graph scope when serving it.
 
 ## Compare search policies
 
-A `Candidate` describes a model and its evaluation settings. Create several candidates
+A `EvaluationCandidate` describes a model and its evaluation settings. Create several candidates
 from the same fitted model with distinct `name` values and different `search` policies.
-The existing `experiments.comparison.assess` runs them on identical frozen queries and
+The existing `experiments.model_comparison.assess` runs them on identical frozen queries and
 uses the shared `search.benchmark.measure_query` for each operation. Its `modes` argument
 can restrict assessment to regular or Collide search.
 

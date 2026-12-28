@@ -7,7 +7,7 @@ only the narrower path-metrics helper restricts its formula to cost and depth.
 
 from abc import ABC, abstractmethod
 
-from search_agent.search.generalised_search.frontier import BoundScorer, FrontierView
+from ..frontier import BoundScorer, FrontierView
 
 
 class Scorer(ABC):

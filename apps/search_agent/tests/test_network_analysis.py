@@ -17,12 +17,12 @@ from search_agent.search.igraph_search.search import (
     GRAPH_EDGES_FILENAME,
     GRAPH_NODES_FILENAME,
 )
-from search_agent.search.network_analysis.network_analysis import (
-    core_roles,
+from search_agent.search.network_analysis.analysis import (
     load_network,
     network_summary,
     sample_endpoint_pairs,
     sample_routes,
+    summarize_core_reachability,
 )
 
 
@@ -77,7 +77,7 @@ def test_import_from_notebook_directory_uses_installed_igraph() -> None:
             "-c",
             (
                 "import igraph\n"
-                "from search_agent.search.network_analysis.network_analysis import load_network\n"
+                "from search_agent.search.network_analysis.analysis import load_network\n"
                 "assert callable(igraph.Graph)"
             ),
         ],
@@ -105,6 +105,6 @@ def test_core_roles_separate_direction_from_weak_connectivity() -> None:
     """A tendril is neither IN nor OUT despite sharing the core's weak component."""
     # Nodes 0 and 1 are the core; 2 enters it, 3 leaves it, and 4 is a tendril.
     graph = ig.Graph(n=6, edges=[(0, 1), (1, 0), (2, 0), (1, 3), (2, 4)], directed=True)
-    result = core_roles(graph)
+    result = summarize_core_reachability(graph)
     assert result["vertices"].to_list() == [2, 1, 1, 2]
     assert result["fraction"].sum() == 1.0

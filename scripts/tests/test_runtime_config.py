@@ -115,6 +115,23 @@ class RuntimeConfigurationTests(unittest.TestCase):
             self.assertTrue(any("--no-deps nextjs_app" in call for call in calls))
             self.assertTrue(any("--no-deps search_agent_app" in call for call in calls))
 
+            # A format-changing migration must finish before the new web process starts.
+            stop_web = next(
+                i for i, call in enumerate(calls) if call.endswith("stop nextjs_app")
+            )
+            migrate_web = next(
+                i
+                for i, call in enumerate(calls)
+                if call.endswith("--no-deps nextjs_migrate")
+            )
+            start_web = next(
+                i
+                for i, call in enumerate(calls)
+                if "up -d --wait" in call and call.endswith("--no-deps nextjs_app")
+            )
+            self.assertLess(stop_web, migrate_web)
+            self.assertLess(migrate_web, start_web)
+
 
 if __name__ == "__main__":
     # Standard-library tests can run on a runner without the application dependencies.

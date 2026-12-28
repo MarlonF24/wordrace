@@ -10,32 +10,32 @@ import { cn } from "@/lib/utils"
  * @returns Truncated seconds with one decimal below a minute, otherwise minutes
  * and whole seconds. This measures the gap between moves, not total race time.
  */
-function formattedTimeTaken(current: RaceStep, previous: RaceStep) {
+function formatMoveDuration(current: RaceStep, previous: RaceStep) {
     // Compare consecutive saved timestamps, not the current browser clock.
-    const diffMs = current.timestamp - previous.timestamp
-    const diffSeconds = Math.floor(diffMs / 1000)
+    const elapsedMilliseconds = current.timestamp - previous.timestamp
+    const elapsedWholeSeconds = Math.floor(elapsedMilliseconds / 1000)
     
     // Use tenths for short gaps and whole minutes/seconds for longer gaps.
-    if (diffSeconds < 60) {
-        const tenths = Math.floor((diffMs % 1000) / 100)
-        return `${diffSeconds}.${tenths}s`
+    if (elapsedWholeSeconds < 60) {
+        const tenths = Math.floor((elapsedMilliseconds % 1000) / 100)
+        return `${elapsedWholeSeconds}.${tenths}s`
     }
 
-    const minutes = Math.floor(diffSeconds / 60)
-    const seconds = diffSeconds % 60
+    const minutes = Math.floor(elapsedWholeSeconds / 60)
+    const seconds = elapsedWholeSeconds % 60
     return `${minutes}m ${seconds}s`
 }
 
 /**
  * Show one lane's saved words and time spent before each move.
  *
- * @param props - History to display and optional layout classes.
+ * @param props - RaceHistory to display and optional layout classes.
  * @param props.currentLinks - RaceStep array in oldest-to-newest order. The first
  * word is labeled Start; the heading count includes that initial entry.
  * @param props.className - Classes merged into the history card's outer styling.
  * @returns A scrollable history card; this view does not change saved moves.
  */
-export function History({ currentLinks, className }: { currentLinks: RaceStep[], className?: string }) {
+export function RaceHistory({ currentLinks, className }: { currentLinks: RaceStep[], className?: string }) {
     if (!currentLinks) return null
 
     return (
@@ -52,8 +52,8 @@ export function History({ currentLinks, className }: { currentLinks: RaceStep[],
                     // The initial word has no preceding move; later rows show the saved time gap.
                     const previousStep = currentLinks[index - 1]
                     
-                    const timeTaken = previousStep
-                        ? formattedTimeTaken(step, previousStep)
+                    const moveDuration = previousStep
+                        ? formatMoveDuration(step, previousStep)
                         : "Start"
 
                     return (
@@ -68,7 +68,7 @@ export function History({ currentLinks, className }: { currentLinks: RaceStep[],
                                 {step.word}
                             </span>
                             <span className="text-[10px] md:text-xs font-mono font-bold text-muted-foreground bg-secondary px-1.5 py-0.5 rounded border border-border opacity-60 group-hover:opacity-100 transition-opacity">
-                                {timeTaken}
+                                {moveDuration}
                             </span>
                         </div>
                     )

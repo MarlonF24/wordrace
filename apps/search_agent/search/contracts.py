@@ -58,8 +58,8 @@ class EdgeConstraints(BaseModel):
 
     @property
     def link_field(self) -> str:
-        """Select the stored base-form links (l) or displayed-word links (w)."""
-        return "l" if self.lemmatized else "w"
+        """Select the stored lemma or displayed-word branch of all_links."""
+        return "lemma" if self.lemmatized else "word"
 
 
 # Reuse the immutable default when callers leave legal-link rules unspecified.

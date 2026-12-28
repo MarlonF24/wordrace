@@ -33,13 +33,13 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.models.out
     CostPredictionBatch,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.training.config import (
-    DataSettings,
+    TrainingDataSettings,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.training.objectives import (
     CostGroupMAE,
     CostObjective,
     ObjectiveSettings,
-    cost_group_weights,
+    calculate_cost_group_weights,
 )
 
 
@@ -99,7 +99,7 @@ def test_cost_group_weights_and_macro_metric_exclude_unreachable_labels() -> Non
     """Rare costs receive bounded weights; macro MAE weights bins equally."""
     labels = torch.tensor([2.0, 4.0, 4.0, 4.0, 4.0, -1.0])
     settings = ObjectiveSettings(balance_costs=True)
-    weights = cost_group_weights(labels, settings)
+    weights = calculate_cost_group_weights(labels, settings)
     assert weights[2] == 2 and weights[4] == 1
     assert weights.max() <= settings.max_cost_weight
     macro = CostGroupMAE()
@@ -121,7 +121,7 @@ def test_structural_sidecar_preserves_rows_and_partitions(tmp_path: Path) -> Non
     labels = torch.ones(60)
     dataset = tmp_path / "data.pt"
     MapCostDataset(features, labels).save(dataset)
-    settings = DataSettings(path=dataset)
+    settings = TrainingDataSettings(path=dataset)
     original = CostDataModule(settings)
     original.setup()
     sidecar = tmp_path / "structure.pt"
@@ -154,7 +154,7 @@ def test_iqe_graph_encoder_keeps_word_representations_independent_of_the_other_w
         GraphFeatureSettings,
     )
     from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
-        FeatureInputs,
+        FeatureInputSettings,
         IQESettings,
     )
 
@@ -163,7 +163,7 @@ def test_iqe_graph_encoder_keeps_word_representations_independent_of_the_other_w
     source_columns, target_columns = graph.endpoint_columns()
     model = build_model(
         IQESettings(
-            features=FeatureInputs(
+            features=FeatureInputSettings(
                 language=False, graph_feature_count=graph.column_count
             ),
             graph_feature_setting=graph,

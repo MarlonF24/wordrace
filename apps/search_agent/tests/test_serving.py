@@ -42,7 +42,7 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.features.l
 from search_agent.search.generalised_search.scoring.heuristic.learned.features.language.vectors import (
     cosine_similarity,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.lookup import (
+from search_agent.search.generalised_search.scoring.heuristic.learned.features.pair_lookup import (
     PairFeatureLookup,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.features.rules import (
@@ -61,13 +61,13 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.models.bun
     load_inference,
     load_model,
 )
+from search_agent.search.generalised_search.scoring.heuristic.learned.models.classical import (
+    ClassicalCostModel,
+)
 from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
     MODEL_SETTINGS,
-    FeatureInputs,
+    FeatureInputSettings,
     ResidualMLPSettings,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.trees import (
-    TreeBundle,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.serving.predictor import (
     LearnedCostPredictor,
@@ -163,7 +163,9 @@ def test_predictor_uses_injected_providers_and_fetches_target_once() -> None:
 
     # Reject incompatible components at assembly time, before any provider can be called.
     graph_only = build_model(
-        ResidualMLPSettings(features=FeatureInputs(language=False), width=16, blocks=1)
+        ResidualMLPSettings(
+            features=FeatureInputSettings(language=False), width=16, blocks=1
+        )
     )
     with pytest.raises(ValueError, match="Language inputs"):
         LearnedCostPredictor(graph_only, features)
@@ -175,7 +177,7 @@ def test_classical_artifact_exposes_the_same_numerical_interface(
     """Restore a fitted estimator directly with its required input selection and device."""
     # Fit minimal library estimators so the check covers our actual saved artifact format.
     values = np.arange(6, dtype=np.float32).reshape(-1, 1)
-    bundle = TreeBundle(
+    bundle = ClassicalCostModel(
         cost_regressor=Ridge().fit(values, values[:, 0]),
         reachability=HistGradientBoostingClassifier(max_iter=1, min_samples_leaf=1).fit(
             values, values[:, 0] > 2
@@ -191,8 +193,10 @@ def test_classical_artifact_exposes_the_same_numerical_interface(
     restored = load_inference(
         path, torch.device("cpu"), expected_graph_columns=bundle.graph_columns
     )
-    assert isinstance(restored, TreeBundle)
-    assert restored.features == FeatureInputs(language=False, graph_feature_count=1)
+    assert isinstance(restored, ClassicalCostModel)
+    assert restored.features == FeatureInputSettings(
+        language=False, graph_feature_count=1
+    )
     assert restored.device == torch.device("cpu")
     assert restored.parameter_count is None
     features = torch.zeros((6, COST_FEATURE_COUNT + 1))
@@ -243,7 +247,9 @@ def test_feature_assembly_matches_training_inputs_and_saved_weights(
 
     # Current bundles preserve the exact input meaning and trained weights.
     model = build_model(
-        ResidualMLPSettings(width=16, blocks=1, features=FeatureInputs(language=False))
+        ResidualMLPSettings(
+            width=16, blocks=1, features=FeatureInputSettings(language=False)
+        )
     ).eval()
     path = tmp_path / "model.pt"
     export_model(model, path)

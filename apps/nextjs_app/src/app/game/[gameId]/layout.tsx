@@ -1,5 +1,5 @@
 
-import { GameProvider } from "@/components/context/gameId";
+import { GameProvider } from "@/components/context/game";
 import { ErrorProvider, PendingProvider } from "@/components/context";
 import { DATA_DB } from "@/lib/db";
 

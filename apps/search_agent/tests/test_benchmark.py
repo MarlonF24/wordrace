@@ -75,8 +75,8 @@ def test_configured_array_and_exact_backend_share_frozen_references(
 
     from search_agent import environment
     from search_agent.search.benchmark import (
+        BenchmarkPreset,
         BenchmarkSettings,
-        ConfiguredAlgorithm,
         run_configured_benchmark,
     )
     from search_agent.tests.test_graph_storage import graph_fixture
@@ -99,7 +99,7 @@ def test_configured_array_and_exact_backend_share_frozen_references(
     settings = BenchmarkSettings(
         cases=cases,
         output=tmp_path / "results",
-        algorithms=(ConfiguredAlgorithm.ARRAY, ConfiguredAlgorithm.IGRAPH),
+        algorithms=(BenchmarkPreset.ARRAY, BenchmarkPreset.IGRAPH),
     )
     measurements = asyncio.run(run_configured_benchmark(settings))
     assert len(measurements) == 2

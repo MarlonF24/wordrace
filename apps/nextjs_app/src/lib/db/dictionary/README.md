@@ -8,8 +8,9 @@ This module owns the processed lexical database used by the game UI and by graph
 - `types.ts`: raw Kaikki entry shapes, selectable lexical-field unions, processed `WordRecord` shapes, and `RichText`/`RichToken`.
 - `seed.ts`: bulk loader and processor from JSONL into processed dictionary JSONB.
 - `service.ts`: query-time filtering of processed records by selected lexical fields.
-- `migrations/*_dictionary_functions/migration.sql` at the app root: canonical SQL for
+- `migrations/*_expand_token_keys/migration.sql` at the app root: current SQL for
   `dictionary.flatten_lexical_blob_mapped`, which extracts token links from processed JSONB.
+  Earlier migrations retain the format required by their place in migration history.
 
 ## Data Shape
 
@@ -20,11 +21,11 @@ Raw Kaikki entries are grouped by lowercased word, then converted into `WordReco
 - `GlossNode`: a tree representation of Wiktionary gloss paths. Child nodes store only the lexical data that differs from their parent.
 - `RichText`: strings plus clickable `RichToken` objects.
 - `LexicalEntry.pos`: the lowercase Wiktionary POS supplied by the dictionary source.
-- `RichToken`: `{ w, l, p }`, where `w` is the surface word, `l` is the lemma, and `p` is an uppercase Wink NLP POS used by games and search.
+- `RichToken`: `{ word, lemma, pos }`, where `word` is the surface word, `lemma` is its base form, and `pos` is an uppercase Wink NLP tag used by games and search.
 
 ## Processing Flow
 
-1. `loadRawData` streams the JSONL source into `dictionary_raw`.
+1. `importRawDictionaryEntries` streams the JSONL source into `dictionary_raw`.
 2. `rebuildProcessedDictionary` groups raw rows by lowercased word.
 3. `processRawEntry` extracts entry-level fields and delegates senses to `processSenses`.
 4. `processSenses` builds a gloss tree and avoids repeating parent gloss text on every child.
@@ -42,11 +43,11 @@ Filtering happens on already-processed JSONB. It does not mutate the stored dict
 ## Search Contract
 
 The generated `allLinks` field is for graph/search consumers. Its shape is
-`w|l -> lexical key -> POS -> words`. Consumers select the raw-word or lemma
+`word|lemma -> lexical key -> POS -> words`. Consumers select the raw-word or lemma
 branch once, then traverse only the admitted lexical fields and target POS
 buckets.
 
-`search_agent` still traverses `w` or `l` strings. The uppercase Wink POS attached
+`search_agent` traverses the strings in the `word` or `lemma` branch. The uppercase Wink POS attached
 to each target is a game/search filter dimension, not a replacement for link
 words or the source entry's Wiktionary POS.
 
@@ -54,7 +55,13 @@ words or the source entry's Wiktionary POS.
 
 `drizzle push` can sometimes make dictionary performance worse by reinserting rows or changing JSON handling. If performance drops after a push, reseed the dictionary data, especially when Drizzle creates a temporary `__new_dictionary` table and renames it back to `dictionary`.
 
-After changing `RichToken`, POS parsing, or `flatten_lexical_blob_mapped`, reseed processed dictionary rows and regenerate `apps/search_agent/search/graph/data/*.parquet`.
+Changes to token values, POS parsing, or link extraction require rebuilding processed dictionary rows and regenerating `apps/search_agent/search/graph/data/*.parquet`. The `expand_token_keys` migration preserves token values and links while expanding the stored property names. It runs once through the migration ledger and needs no NLP processing, graph regeneration, embedding generation, or model training.
+
+The conversion rewrites every processed dictionary row and regenerates `all_links` in one transaction. Take a database backup and allow space for the rewritten table and PostgreSQL write-ahead log. Deployment stops the web app during migrations so readers and writers use the same token format. Existing games, vocabulary, and embeddings are preserved.
+
+On a fresh database, all migrations run before dictionary seeding or dump restore.
+The token-key conversion therefore updates zero rows. The seed code writes the
+full property names directly; use a bootstrap dump exported in that same format.
 
 ## Explicit maintenance commands
 

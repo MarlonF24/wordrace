@@ -64,7 +64,7 @@ type ReferenceComparison = ReferenceStatus | Literal["incomparable"]
 """Reference status, including incomparable when the candidate uses a different graph or move rules."""
 
 
-class ConfiguredAlgorithm(StrEnum):
+class BenchmarkPreset(StrEnum):
     """Select a built-in benchmark preset without loading unselected backends."""
 
     ARRAY = "array"
@@ -148,7 +148,7 @@ class BenchmarkTelemetry(BaseModel):
     """Seconds spent predicting with the model; None when unobserved."""
 
 
-class QueryMeasurement(BenchmarkTelemetry):
+class BenchmarkQueryMeasurement(BenchmarkTelemetry):
     """Keep a query outcome, including unsuccessful calls and validation failures.
 
     elapsed_seconds measures the operation, excluding subsequent path validation.
@@ -273,7 +273,7 @@ async def measure_query(
     reference_comparable: bool = True,
     max_expansions: int | None = None,
     timeout_seconds: float | None = None,
-) -> QueryMeasurement:
+) -> BenchmarkQueryMeasurement:
     """Time one operation and retain ordinary failures as typed measurement rows.
 
     The caller owns warm-up, concurrency admission and any cooperative search
@@ -362,7 +362,7 @@ async def measure_query(
             else:
                 extra_cost = cost - reference.cost
 
-    return QueryMeasurement(
+    return BenchmarkQueryMeasurement(
         case=case,
         algorithm=algorithm,
         status=status,
@@ -381,7 +381,7 @@ async def measure_query(
 
 async def run_benchmark(
     cases: Sequence[BenchmarkCase], algorithms: Sequence[BenchmarkAlgorithm]
-) -> tuple[QueryMeasurement, ...]:
+) -> tuple[BenchmarkQueryMeasurement, ...]:
     """Run each named operation against each frozen case, preserving input order.
 
     Identifiers and algorithm names must be nonempty and unique within the run.
@@ -401,7 +401,7 @@ async def run_benchmark(
         raise ValueError("Benchmark algorithms require nonempty, unique names.")
 
     # Compare the same queries and retain unsuccessful operations in the returned population.
-    rows: list[QueryMeasurement] = []
+    rows: list[BenchmarkQueryMeasurement] = []
     for case in cases:
         for candidate in algorithms:
             rows.append(
@@ -492,12 +492,14 @@ def _mean_present(values: Sequence[float | int | None]) -> float | None:
     return statistics.fmean(present) if present else None
 
 
-def summarize_results(rows: Sequence[QueryMeasurement]) -> tuple[BenchmarkSummary, ...]:
+def summarize_results(
+    rows: Sequence[BenchmarkQueryMeasurement],
+) -> tuple[BenchmarkSummary, ...]:
     """Report pooled and per-rule statistics with explicit reference-comparison counts."""
     # Keep pooled samples and rule-specific samples separate throughout aggregation.
-    groups: defaultdict[tuple[str, SearchMode, str | None], list[QueryMeasurement]] = (
-        defaultdict(list)
-    )
+    groups: defaultdict[
+        tuple[str, SearchMode, str | None], list[BenchmarkQueryMeasurement]
+    ] = defaultdict(list)
     for row in rows:
         groups[row.algorithm, row.case.mode, None].append(row)
         groups[
@@ -561,7 +563,9 @@ def load_cases(path: Path) -> tuple[BenchmarkCase, ...]:
     return cases
 
 
-def write_benchmark_outputs(rows: Sequence[QueryMeasurement], output: Path) -> None:
+def write_benchmark_outputs(
+    rows: Sequence[BenchmarkQueryMeasurement], output: Path
+) -> None:
     """Write query-level Parquet and pooled/per-rule summary CSV files in output."""
     if not rows:
         raise ValueError("Cannot write an empty benchmark run.")
@@ -619,7 +623,7 @@ class BenchmarkSettings(BaseModel):
     """JSON file containing the frozen benchmark query catalogue."""
     output: Path
     """Directory in which query measurements and summary files are written."""
-    algorithms: tuple[ConfiguredAlgorithm, ...] = (ConfiguredAlgorithm.ARRAY,)
+    algorithms: tuple[BenchmarkPreset, ...] = (BenchmarkPreset.ARRAY,)
     """Distinct backend presets to construct and compare."""
     max_expansions: NonNegativeInt | None = None
     """Override the shared expansion allowance; None uses the production setting."""
@@ -636,8 +640,8 @@ class BenchmarkSettings(BaseModel):
 
 async def _validate_database_path(case: BenchmarkCase, result: SearchResult) -> bool:
     """Check returned moves in the live dictionary without restricting snapshot vocabulary."""
-    from search_agent.db.db import ASYNC_SESSION_MAKER
-    from search_agent.search.generalised_search.link_lookup.db_lookup import (
+    from search_agent.db.connections import ASYNC_SESSION_MAKER
+    from search_agent.search.generalised_search.link_lookup.database_lookup import (
         DatabaseLinkLookup,
     )
 
@@ -667,7 +671,7 @@ def _case_operation(searches: SearchAlgorithms) -> BenchmarkOperation:
 
 async def run_configured_benchmark(
     settings: BenchmarkSettings,
-) -> tuple[QueryMeasurement, ...]:
+) -> tuple[BenchmarkQueryMeasurement, ...]:
     """Load selected backends, measure frozen cases and write query/summary artifacts."""
     from search_agent.environment import ENV
     from search_agent.search.assembly import (

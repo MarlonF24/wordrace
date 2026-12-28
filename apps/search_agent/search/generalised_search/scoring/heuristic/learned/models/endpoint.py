@@ -4,27 +4,28 @@ from __future__ import annotations
 
 import torch
 from search_agent.db import EMBEDDING_DIMENSION
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.index import (
-    endpoint_feature_columns,
+from torch import Tensor, nn
+
+from ..features.graph.index import (
+    endpoint_graph_feature_columns,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+from ..features.schema import (
     COST_FEATURE_COUNT,
     COST_FEATURE_SLICES,
     FeatureGroup,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.common import (
+from .common import (
     NeuralCostModel,
     predictions_from_heads,
-    selected_columns,
+    selected_feature_columns,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
+from .config import (
     EndpointAttentionSettings,
     EndpointMLPSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.outputs import (
+from .outputs import (
     CostPredictionBatch,
 )
-from torch import Tensor, nn
 
 
 class EndpointCostModel(
@@ -50,7 +51,7 @@ class EndpointCostModel(
             settings: Input assignment, projection widths and optional attention layers."""
         # Assign input columns to the word they describe, leaving joint information in context.
         super().__init__(settings)
-        columns = selected_columns(settings)
+        columns = selected_feature_columns(settings)
         self.register_buffer("columns", torch.tensor(columns), persistent=False)
         self.input_width = len(columns)
         """Number of retained inputs across all three representations."""
@@ -66,7 +67,9 @@ class EndpointCostModel(
             source_graph, target_graph = (
                 settings.graph_feature_setting.endpoint_columns()
                 if settings.graph_feature_setting
-                else endpoint_feature_columns(settings.features.graph_feature_count)
+                else endpoint_graph_feature_columns(
+                    settings.features.graph_feature_count
+                )
             )
             source_columns += [COST_FEATURE_COUNT + column for column in source_graph]
             target_columns += [COST_FEATURE_COUNT + column for column in target_graph]

@@ -8,8 +8,9 @@ from jaxtyping import Float
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from search_agent.db.ML.schema import Embeddings
 from search_agent.search.contracts import LookupWord
+
+from .schema import Embeddings
 
 
 async def get_semantic_embeddings(

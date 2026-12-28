@@ -24,7 +24,7 @@ from search_agent.search.graph.artifacts import (
 )
 
 
-class AnalysisSettings(BaseModel, extra="forbid", frozen=True):
+class NetworkAnalysisSettings(BaseModel, extra="forbid", frozen=True):
     """Limit the work requested by the network-analysis notebook.
 
     A profile is one EdgeConstraints configuration. Reusing the same endpoint IDs
@@ -48,7 +48,7 @@ class AnalysisSettings(BaseModel, extra="forbid", frozen=True):
     family. More replicates improve comparisons but require more work."""
 
 
-class RouteSample(NamedTuple):
+class SampledRouteCosts(NamedTuple):
     """Keep exact route lengths aligned with a supplied sequence of endpoint pairs.
 
     Infinity means no route under the selected profile. These are move counts, not
@@ -226,7 +226,7 @@ def sample_endpoint_pairs(
     return np.asarray(result)
 
 
-def sample_routes(graph: ig.Graph, endpoint_pairs: np.ndarray) -> RouteSample:
+def sample_routes(graph: ig.Graph, endpoint_pairs: np.ndarray) -> SampledRouteCosts:
     """Measure regular and collide distances for each supplied ordered pair.
 
     Args:
@@ -235,7 +235,7 @@ def sample_routes(graph: ig.Graph, endpoint_pairs: np.ndarray) -> RouteSample:
             row. IDs must refer to the same words when reusing pairs across profiles.
 
     Returns:
-        RouteSample with one regular and one combined collide distance per pair.
+        SampledRouteCosts with one regular and one combined collide distance per pair.
         Unreachable pairs retain infinity, including words isolated by stricter rules.
         Each pair is processed separately to bound temporary distance-matrix memory.
 
@@ -263,10 +263,10 @@ def sample_routes(graph: ig.Graph, endpoint_pairs: np.ndarray) -> RouteSample:
         distances = np.asarray(graph.distances(source=[start, target], mode="out"))
         normal.append(distances[0, target])
         collide.append((distances[0] + distances[1]).min())
-    return RouteSample(np.asarray(normal), np.asarray(collide))
+    return SampledRouteCosts(np.asarray(normal), np.asarray(collide))
 
 
-def core_roles(graph: ig.Graph) -> pl.DataFrame:
+def summarize_core_reachability(graph: ig.Graph) -> pl.DataFrame:
     """Count which words can reach, or be reached from, the largest strong component.
 
     Args:
@@ -315,7 +315,9 @@ def core_roles(graph: ig.Graph) -> pl.DataFrame:
     )
 
 
-def local_neighborhood(graph: ig.Graph, root: int, vertex_limit: int) -> ig.Graph:
+def extract_local_neighborhood(
+    graph: ig.Graph, root: int, vertex_limit: int
+) -> ig.Graph:
     """Select a bounded nearby region, retaining its original directed edges.
 
     Args:

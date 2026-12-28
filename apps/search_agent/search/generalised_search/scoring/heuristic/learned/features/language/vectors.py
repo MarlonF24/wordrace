@@ -5,42 +5,44 @@ from __future__ import annotations
 import numpy as np
 from jaxtyping import Float
 from search_agent.db import EMBEDDING_DIMENSION
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+from sklearn.metrics.pairwise import cosine_similarity as pairwise_cosine_similarity
+
+from ..schema import (
     COST_FEATURE_SLICES,
     FeatureGroup,
 )
-from sklearn.metrics.pairwise import cosine_similarity as pairwise_cosine_similarity
 
 # Stabilize cosine division for absent or zero-length language vectors.
 COSINE_NORM_EPSILON = 1e-12
 """Minimum vector-length denominator used to avoid division by zero in cosine similarity."""
 
 
-def write_pair_interactions(
+def write_pair_embedding_features(
     features: Float[np.ndarray, "batch_size n_features"],
-    left_embedding: Float[np.ndarray, f"batch_size {EMBEDDING_DIMENSION}"],
-    right_embedding: Float[np.ndarray, f"batch_size {EMBEDDING_DIMENSION}"],
+    source_embedding: Float[np.ndarray, f"batch_size {EMBEDDING_DIMENSION}"],
+    target_embedding: Float[np.ndarray, f"batch_size {EMBEDDING_DIMENSION}"],
 ) -> None:
     """Write pair geometry into the shared feature-group columns.
 
     Args:
         features: Matrix with columns matching the shared feature layout.
-        left_embedding: Left endpoint embedding for every row.
-        right_embedding: Right endpoint embedding for every row.
+        source_embedding: Embedding of the source word for every row.
+        target_embedding: Embedding of the target word in the same row order.
     """
-    left = np.asarray(left_embedding, dtype=np.float32)
-    right = np.asarray(right_embedding, dtype=np.float32)
+    source_vectors = np.asarray(source_embedding, dtype=np.float32)
+    target_vectors = np.asarray(target_embedding, dtype=np.float32)
 
     # Fill the caller-owned feature matrix in fixed-width blocks.
     difference = features[:, COST_FEATURE_SLICES[FeatureGroup.DIFFERENCE_VECTOR]]
-    np.subtract(right, left, out=difference)
+    np.subtract(target_vectors, source_vectors, out=difference)
 
     # Scalar geometry complements the vector interactions above.
-    dot_product = np.vecdot(left, right)
+    dot_product = np.vecdot(source_vectors, target_vectors)
     features[:, COST_FEATURE_SLICES[FeatureGroup.COSINE_SIMILARITY].start] = (
         dot_product
         / (
-            np.linalg.norm(left, axis=1) * np.linalg.norm(right, axis=1)
+            np.linalg.norm(source_vectors, axis=1)
+            * np.linalg.norm(target_vectors, axis=1)
             + COSINE_NORM_EPSILON
         )
     )
@@ -64,7 +66,7 @@ def cosine_similarity(
         Similarity per row: aligned nonzero vectors approach 1, opposite directions
         approach -1. Zero vectors receive similarity zero, using scikit-learn's
         normalization rules. This helper serves the embedding heuristic. Learned
-        input features retain their stored denominator convention in write_pair_interactions.
+        input features retain their stored denominator convention in write_pair_embedding_features.
     """
     # Calculate one similarity per candidate, rather than a matrix of all candidate pairs.
     return pairwise_cosine_similarity(

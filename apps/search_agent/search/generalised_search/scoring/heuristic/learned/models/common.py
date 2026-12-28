@@ -1,7 +1,7 @@
 """Define the numerical model interface and behavior shared by neural families.
 
 Models consume fully assembled feature rows. Word lookup and input construction
-belong to features.lookup.PairFeatureLookup. Neural models expose their settings,
+belong to features.pair_lookup.PairFeatureLookup. Neural models expose their settings,
 execution device and parameter count directly, without a separate metadata wrapper.
 """
 
@@ -10,21 +10,22 @@ from __future__ import annotations
 from typing import Protocol
 
 import torch
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+from torch import Tensor, nn
+
+from ..features.schema import (
     COST_FEATURE_COUNT,
     COST_FEATURE_SLICES,
     FeatureGroup,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
-    FeatureInputs,
+from .config import (
+    FeatureInputSettings,
     ModelSettings,
-    NeuralSettings,
+    NeuralModelSettings,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.outputs import (
+from .outputs import (
     CategoricalCostPredictionBatch,
     CostPredictionBatch,
 )
-from torch import Tensor, nn
 
 
 class CostModel(Protocol):
@@ -35,7 +36,7 @@ class CostModel(Protocol):
     """
 
     @property
-    def features(self) -> FeatureInputs:
+    def features(self) -> FeatureInputSettings:
         """Return the language selection and appended graph width required by this model."""
         ...
 
@@ -54,7 +55,7 @@ class CostModel(Protocol):
         ...
 
 
-class NeuralCostModel[Settings: NeuralSettings](nn.Module):
+class NeuralCostModel[Settings: NeuralModelSettings](nn.Module):
     """Keep a neural family's checked settings with its ordinary PyTorch layers.
 
     Subclasses define layers and forward(). This base introduces no layers or
@@ -69,7 +70,7 @@ class NeuralCostModel[Settings: NeuralSettings](nn.Module):
         Configure the model's device through PyTorch's normal to() method."""
 
     @property
-    def features(self) -> FeatureInputs:
+    def features(self) -> FeatureInputSettings:
         """Read required inputs from this model's own settings."""
         return self.settings.features
 
@@ -84,7 +85,7 @@ class NeuralCostModel[Settings: NeuralSettings](nn.Module):
         return sum(parameter.numel() for parameter in self.parameters())
 
 
-def selected_columns(settings: ModelSettings) -> list[int]:
+def selected_feature_columns(settings: ModelSettings) -> list[int]:
     """Locate the input columns permitted by a neural model's feature settings.
 
     Returned indices refer to complete base-plus-graph rows. Removing language

@@ -13,18 +13,19 @@ from collections.abc import Iterable
 import polars as pl
 import torch
 from captum.attr import FeatureAblation
-from search_agent.search.generalised_search.scoring.heuristic.learned.features.schema import (
+from torch import Tensor, nn
+
+from ..features.schema import (
     COST_FEATURE_COUNT,
     COST_FEATURE_SLICES,
     FeatureGroup,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.models.bundles import (
+from ..models.bundles import (
     NeuralModel,
 )
-from torch import Tensor, nn
 
 
-class PredictionHeads(nn.Module):
+class AblationOutputAdapter(nn.Module):
     """Adapt named prediction outputs into the two-column tensor Captum expects."""
 
     def __init__(self, model: NeuralModel) -> None:
@@ -70,7 +71,7 @@ def feature_attributions(
     # Use the same column boundaries as dataset creation and model inference.
     groups = dict(COST_FEATURE_SLICES)
     model.to(device).eval()
-    ablator = FeatureAblation(PredictionHeads(model))
+    ablator = FeatureAblation(AblationOutputAdapter(model))
     attributes: dict[str, list[Tensor]] = {"cost": [], "reachability_logit": []}
 
     # Append each batch once. Unequal final batches retain their correct row weight.

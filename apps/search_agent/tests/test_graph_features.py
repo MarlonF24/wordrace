@@ -25,20 +25,18 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.artifacts 
     sha256_file,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.data.route_examples import (
-    RouteDataSettings,
+    RouteExampleSettings,
     generate,
     rule_cases,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.comparison import (
-    Settings as ComparisonSettings,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.comparison import (
-    prepare_partition,
-)
-from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.data import (
-    WorkerSettings,
+from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.data_preparation import (
+    ExperimentWorkerSettings,
     prepare_backgrounds,
     prepare_data,
+)
+from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.model_comparison import (
+    ModelComparisonSettings,
+    prepare_partition,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.features.graph.index import (
     GraphFeatureIndex,
@@ -58,7 +56,7 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.models.bun
     export_model,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.models.config import (
-    FeatureInputs,
+    FeatureInputSettings,
     ResidualMLPSettings,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.serving.config import (
@@ -73,7 +71,7 @@ from search_agent.search.graph.adjacency import (
     prepare_tagged_edges,
 )
 from search_agent.search.graph.artifacts import GraphIdentity
-from search_agent.search.network_analysis.network_analysis import load_network
+from search_agent.search.network_analysis.analysis import load_network
 
 
 def fixture_graph(root: Path) -> Path:
@@ -192,7 +190,7 @@ def test_graph_features_cover_arbitrary_masks_and_match_graph_degrees(
     # Word serving uses the same provider for unseen rules and never queries embeddings.
     model = build_model(
         ResidualMLPSettings(
-            features=FeatureInputs(
+            features=FeatureInputSettings(
                 language=False, graph_feature_count=len(provider.schema())
             ),
             width=16,
@@ -261,7 +259,7 @@ def test_route_data_keeps_unseen_rule_families_out_of_training(
         .normal(size=(12, EMBEDDING_DIMENSION))
         .astype(np.float32),
     )
-    settings = RouteDataSettings(
+    settings = RouteExampleSettings(
         graph_dir=graph_dir,
         embeddings=embeddings,
         background_dir=backgrounds,
@@ -277,7 +275,7 @@ def test_route_data_keeps_unseen_rule_families_out_of_training(
     teacher_index = GraphFeatureIndex.load(backgrounds / "normal-all-raw/index.npz")
     teacher = build_model(
         ResidualMLPSettings(
-            features=FeatureInputs(
+            features=FeatureInputSettings(
                 language=False, graph_feature_count=teacher_spec.column_count
             ),
             width=16,
@@ -310,7 +308,7 @@ def test_route_data_keeps_unseen_rule_families_out_of_training(
     }
     assert masks["training"].isdisjoint(masks["validation"] | masks["test"])
     assert masks["validation"].isdisjoint(masks["test"])
-    workers = WorkerSettings(root=tmp_path / "preparation", workers=2)
+    workers = ExperimentWorkerSettings(root=tmp_path / "preparation", workers=2)
     workers.root.mkdir()
     prepare_data(workers, settings, minimum_free_gib=1)
 
@@ -364,7 +362,7 @@ def test_route_data_keeps_unseen_rule_families_out_of_training(
         settings.output_dir / "tables", target_is_directory=True
     )
     prepare_partition(
-        ComparisonSettings(
+        ModelComparisonSettings(
             root=comparison,
             dataset=settings.output_dir,
             inputs=inputs,
@@ -409,7 +407,7 @@ def test_actual_searches_allow_long_paths_and_two_outgoing_lanes(
     tmp_path: Path,
 ) -> None:
     """Regular search can exceed seven moves, while Collide finds a common descendant."""
-    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.engine import (
+    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.search_execution import (
         search_case,
     )
 
@@ -546,7 +544,7 @@ def test_target_evidence_and_compact_search_respect_joint_rule_labels(
 
 def test_search_plot_reports_no_reachable_queries(tmp_path: Path) -> None:
     """Sparse-rule evaluator shards produce a diagnostic instead of failing plotting."""
-    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.search import (
+    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.search_evaluation import (
         plot_searches,
     )
 

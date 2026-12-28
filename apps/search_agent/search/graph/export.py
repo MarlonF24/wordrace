@@ -18,14 +18,15 @@ from sqlalchemy import Integer, Table, func, select, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.sql import Select
 
-from search_agent.db.db import SYNC_ENGINE
+from search_agent.db.connections import SYNC_ENGINE
 from search_agent.db.generated.dictionary import (
     Dictionary,
     DummyTable,
     SelectableLexicalKey,
     Words,
 )
-from search_agent.search.graph.artifacts import (
+
+from .artifacts import (
     GRAPH_DATA_DIR,
     GRAPH_EDGES_FILENAME,
     GRAPH_NODES_FILENAME,
@@ -66,7 +67,7 @@ def graph_edge_query() -> str:
         source.node_id AS source_id,
         target.node_id AS target_id,
         fields.id AS edge_type,
-        (forms.link_field = 'l')::INTEGER AS lemmatized,
+        (forms.link_field = 'lemma')::INTEGER AS lemmatized,
         positions.pos AS target_pos
     FROM {dictionary_name} AS d
     JOIN nodes AS source ON source.word = d.word
@@ -81,7 +82,7 @@ def graph_edge_query() -> str:
         FROM jsonb_array_elements_text(positions.targets) AS elements(value)
     ) AS tokens
     JOIN nodes AS target ON target.word = tokens.word
-    WHERE forms.link_field IN ('w', 'l')
+    WHERE forms.link_field IN ('word', 'lemma')
     """
 
 

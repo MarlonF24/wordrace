@@ -32,16 +32,17 @@ from search_agent.search.contracts import (
     LookupWord,
     MeetingResult,
 )
-from search_agent.search.generalised_search.contracts import (
+
+from .contracts import (
     MIN_EDGE_COST,
     SearchNode,
 )
-from search_agent.search.generalised_search.frontier import Frontier
-from search_agent.search.generalised_search.link_lookup.contracts import LinkLookup
-from search_agent.search.generalised_search.scoring import Scorer, UniformCostScorer
+from .frontier import Frontier
+from .link_lookup.contracts import LinkLookup
+from .scoring import Scorer, UniformCostScorer
 
 # Estimates compare traversal work, independently of the cost of a game move.
-type WorkEstimate = Callable[[Collection[str]], int]
+type FrontierWorkEstimate = Callable[[Collection[str]], int]
 """Estimate expansion work for queued words; both frontier callbacks must use the same units."""
 
 
@@ -131,8 +132,8 @@ class GeneralisedShortestPathSearch:
         start_lookup: LinkLookup,
         target_lookup: LinkLookup,
         frontier_selection: FrontierSelection = FrontierSelection.LOWEST_SCORE,
-        start_work: WorkEstimate = len,
-        target_work: WorkEstimate = len,
+        start_work: FrontierWorkEstimate = len,
+        target_work: FrontierWorkEstimate = len,
         max_solutions: PositiveInt | None = None,
         queue_limit: PositiveInt | None = None,
         batch_size: PositiveInt | None = 1,
@@ -297,8 +298,8 @@ class GeneralisedShortestPathSearch:
         outgoing_links: LinkLookup,
         incoming_links: LinkLookup,
         *,
-        outgoing_work: WorkEstimate = len,
-        incoming_work: WorkEstimate = len,
+        outgoing_work: FrontierWorkEstimate = len,
+        incoming_work: FrontierWorkEstimate = len,
         batch_size: PositiveInt | None = 1,
         max_cost: PositiveFloat = math.inf,
         max_lane_cost: PositiveFloat = math.inf,

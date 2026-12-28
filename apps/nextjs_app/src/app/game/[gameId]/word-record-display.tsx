@@ -9,22 +9,22 @@ import {
 
 
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
-import { LexicalFieldDisplay } from "./lexicalFieldDisplay";
+import { LexicalFieldDisplay } from "./lexical-field-display";
 
 /**
  * Show the current word and tabs for its selected dictionary sections.
  *
- * The caller supplies a {@link WordRecord} already filtered by getRecordForGame. Definitions
+ * The caller supplies a {@link WordRecord} already filtered by getWordRecordForGame. Definitions
  * always has a tab; other entry-level tabs appear only when present on an entry.
  *
  * @param props - Dictionary record and lane to render.
  * @param props.word - Current history word shown in the heading, which can retain
  * its displayed form even though record.word is a lowercase lookup key.
  * @param props.record - Selected entries and nested meanings for that word.
- * @param props.side - History receiving clicks from every tab: start or target.
+ * @param props.side - RaceHistory receiving clicks from every tab: start or target.
  * @returns The word heading and scrollable dictionary-section tabs.
  */
-export function RecordDisplay(
+export function WordRecordDisplay(
   { word, record, side }: {
     word: string, 
     record: WordRecord,

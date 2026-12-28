@@ -32,18 +32,18 @@ Dictionary prose is stored as `RichText`, an array of strings and `RichToken` ob
 
 ```ts
 type RichToken = {
-    l: string;
-    p: WinkPosTag;
-    w: string;
+    lemma: string;
+    pos: WinkPosTag;
+    word: string;
 };
 ```
 
-- `w` is the displayed surface word.
-- `l` is the lemma used when a game is configured with lemmatization.
-- `p` is the uppercase Wink NLP part-of-speech tag used by games and search.
+- `word` is the displayed surface word.
+- `lemma` is the lemma used when a game is configured with lemmatization.
+- `pos` is the uppercase Wink NLP part-of-speech tag used by games and search.
 
 `LexicalEntry.pos` deliberately remains the lowercase Wiktionary vocabulary from
-the source data. `RichToken.p`, race history, game availability, graph edges, and
+the source data. `RichToken.pos`, race history, game availability, graph edges, and
 route-search constraints use Wink POS. These are different facts and are not
 converted into one another.
 
@@ -64,13 +64,13 @@ The dictionary seed pipeline lives in `src/lib/db/dictionary/seed.ts`.
 - `processSenses` turns repeated Wiktionary gloss paths into a tree of `GlossNode`s so the UI can render nested senses without repeating shared parent gloss text.
 
 The generated `all_links` column is shaped for graph/search consumers as
-`w|l -> lexical key -> POS -> words`. Search selects the `w` or `l` root once,
+`word|lemma -> lexical key -> POS -> words`. Search selects the `word` or `lemma` root once,
 then applies dictionary-section and part-of-speech constraints used by game
 rules and route hints.
 
 ```json
 {
-    "w": {
+    "word": {
         "glosses": {
             "NOUN": ["dog"]
         },
@@ -81,7 +81,7 @@ rules and route hints.
 }
 ```
 
-After changing rich-token shape, dictionary processing, or `all_links`, reseed processed dictionary JSON and regenerate the search graph Parquet files.
+Changes to token values or link extraction require rebuilding processed dictionary JSON and regenerating the search graph files. The `expand_token_keys` migration changes property names while preserving values and links; existing graph files, embeddings, and trained models remain valid.
 
 ## Commands
 
@@ -132,7 +132,7 @@ docker compose config
 docker compose up --build
 ```
 
-Compose runs the Next.js migrations before starting the web app, then runs the search-agent Alembic migration before starting the API. Deployment applies forward migrations and preserves existing data and migration records; it never resets a database automatically. PostgreSQL uses the pgvector image required by the `ml.embeddings` table. Dictionary and embedding imports are explicit bootstrap operations, so ordinary app deployments never reseed production data.
+Compose stops the web app before running its Next.js migrations and starts the new image after they succeed, then runs the search-agent Alembic migration before starting the API. Deployment applies forward migrations and preserves existing data and migration records; it never resets a database automatically. PostgreSQL uses the pgvector image required by the `ml.embeddings` table. Dictionary and embedding imports are explicit bootstrap operations, so ordinary app deployments never reseed production data.
 
 ## Model And Data Releases
 
@@ -266,7 +266,7 @@ Restore the dictionary first because `ml.embeddings.word` references `dictionary
 
 The two path-filtered workflows build ARM64 images in GHCR and update only their own Compose service on the Oracle host:
 
-- `deploy-nextjs.yml` reacts to `apps/nextjs_app`, runs web migrations, replaces `nextjs_app`, and reconciles Caddy.
+- `deploy-nextjs.yml` reacts to `apps/nextjs_app`, stops `nextjs_app`, runs web migrations, starts the new web image, and reconciles Caddy. Requests are unavailable while migrations run; a migration failure leaves the web app stopped for operator review.
 - `deploy-search-agent.yml` reacts to `apps/search_agent`, runs Alembic, and replaces only `search_agent_app`.
 
 Set application runtime settings in the GitHub `production` environment under Settings → Environments → production → Environment variables. Each application has one JSON map:
@@ -334,7 +334,7 @@ The search Dockerfile uses uv to install the locked Python environment and Docke
 
 ## Operational Notes
 
-- Reseed processed dictionary data after changing `RichToken`, lexical-field processing, or tokenization behavior.
+- Rebuild processed dictionary data when token values, lexical-field processing, or tokenization behavior change. Property-name conversions can use a migration, as `expand_token_keys` does.
 - Regenerate and publish `apps/search_agent/search/graph/data/*.parquet` after reseeding dictionary data that changes `all_links`, then update `SEARCH_GRAPH_REVISION` to that dataset release.
 - If `drizzle push` makes dictionary performance worse, reseed the dictionary data; the local note in `apps/nextjs_app/src/lib/db/dictionary/README.md` records this failure mode.
 - Avoid adding compatibility layers for old rich-token JSON shapes unless there is an explicit migration requirement.
