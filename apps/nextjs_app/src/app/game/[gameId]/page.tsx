@@ -72,54 +72,40 @@ export default async function GamePage({ params }: { params: Promise<{ gameId: s
 
     // Keep the original words in the header as the player moves through entries.
     return (
-        <div className="flex flex-col h-[calc(100vh-3.5rem)]">
+        <div className="flex min-h-0 flex-1 flex-col bg-race-board">
             <ErrorDisplay />
             {gamePlayerLink.found && <GameCompletionDialog game={game} gamePlayerLink={gamePlayerLink} />}
-            <header className="flex-none bg-muted/30 border-b-2 border-border p-4 grid grid-cols-2 lg:grid-cols-[minmax(260px,1fr)_minmax(0,2fr)_minmax(260px,1fr)] items-center gap-4 lg:gap-8 h-20">
-                <div className="flex flex-col">
-                    <span className="text-xs uppercase font-bold text-muted-foreground tracking-widest">
-                        Start Word
-                    </span>
-                    <span
-                        className="text-lg font-black uppercase tracking-tight truncate max-w-[200px]"
-                        title={game.startWord}
-                    >
+            <header className="race-summary grid grid-cols-[1fr_auto_1fr] items-center gap-2 border-b-2 border-border bg-card px-3 py-2 text-card-foreground sm:gap-6 sm:px-6">
+                <div className="flex min-w-0 flex-col">
+                    <span className="text-xs font-bold uppercase tracking-wider">Start word</span>
+                    <span className="truncate text-lg font-extrabold uppercase" title={game.startWord}>
                         {game.startWord}
                     </span>
                 </div>
 
-                <div className="col-start-2 h-px w-full bg-border max-w-md mx-auto relative hidden lg:block">
-                    <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-background px-2 text-xs text-muted-foreground font-mono uppercase">
-                        {game.mode === 'collide' ? 'COLLIDE' : 'TO'}
+                {game.aiHintsEnabled ? (
+                    <RouteHintPanel
+                        key={`${currentStartStep.word}:${currentTargetStep.word}`}
+                        gameId={game.id}
+                        startStep={currentStartStep}
+                        targetStep={currentTargetStep}
+                        mode={game.mode}
+                    />
+                ) : (
+                    <span className="text-xs font-bold uppercase tracking-wider">
+                        {game.mode === 'collide' ? 'Collide' : 'To'}
                     </span>
-                </div>
+                )}
 
-                <div className="col-start-2 lg:col-start-3 flex items-center justify-end gap-4 lg:gap-8 min-w-0">
-                    {game.aiHintsEnabled && (
-                        <RouteHintPanel
-                            key={`${currentStartStep.word}:${currentTargetStep.word}`}
-                            gameId={game.id}
-                            startStep={currentStartStep}
-                            targetStep={currentTargetStep}
-                            mode={game.mode}
-                        />
-                    )}
-
-                    <div className="flex flex-col items-end text-right min-w-0">
-                        <span className="text-xs uppercase font-bold text-muted-foreground tracking-widest">
-                            Target Word
-                        </span>
-                        <span
-                            className="text-lg font-black uppercase tracking-tight truncate max-w-[200px]"
-                            title={game.targetWord}
-                        >
-                            {game.targetWord}
-                        </span>
-                    </div>
+                <div className="flex min-w-0 flex-col text-right">
+                    <span className="text-xs font-bold uppercase tracking-wider">Target word</span>
+                    <span className="truncate text-lg font-extrabold uppercase" title={game.targetWord}>
+                        {game.targetWord}
+                    </span>
                 </div>
             </header>
 
-            <div className="flex-1 min-h-0 flex flex-row overflow-hidden relative">{raceLanes}</div>
+            <div className="min-h-0 flex-1">{raceLanes}</div>
         </div>
     );
 }
@@ -133,8 +119,8 @@ export default async function GamePage({ params }: { params: Promise<{ gameId: s
  */
 function UnavailableDictionaryRecord({ message }: { message: string }) {
     return (
-        <main className="min-h-[calc(100vh-3.5rem)] grid place-items-center p-6">
-            <section className="max-w-lg rounded-lg border bg-card p-6 text-center shadow-sm">
+        <main className="grow grid place-items-center p-6">
+            <section className="max-w-lg rounded-lg border bg-card p-6 text-card-foreground text-center shadow-sm">
                 <h1 className="text-xl font-bold">Current word unavailable</h1>
                 <p className="mt-3 text-muted-foreground">{message}</p>
                 <Link
@@ -149,15 +135,15 @@ function UnavailableDictionaryRecord({ message }: { message: string }) {
 }
 
 /**
- * Render the two outward-moving histories of a collide game side by side.
+ * Give each side of Collide half the play area and its own scrollable entry.
+ * On narrow phones in portrait orientation the target entry sits below the
+ * start entry. Turning the phone sideways puts them next to each other.
  *
- * @param props - Both histories and their currently selected dictionary records.
- * @param props.startLinks - Nonempty RaceStep history from the game's start word.
- * @param props.targetLinks - Nonempty RaceStep history from its target word.
- * @param props.startRecord - Filtered WordRecord for the latest start-side word.
- * @param props.targetRecord - Filtered WordRecord for the latest target-side word.
- * @returns Two RaceLane views. Completion is calculated from persisted histories,
- * not by this layout component.
+ * @param props - Both histories and the dictionary entries for their latest words.
+ * @param props.startLinks - Words visited from the start, including the first word.
+ * @param props.targetLinks - Words visited from the target, including the target itself.
+ * @param props.startRecord - Selected sections for the last word in `startLinks`.
+ * @param props.targetRecord - Selected sections for the last word in `targetLinks`.
  */
 const CollideLanes = ({
     startLinks,
@@ -171,28 +157,9 @@ const CollideLanes = ({
     targetRecord: WordRecord;
 }) => {
     return (
-        <>
-            <div className="flex-1 min-w-0 border-r-2 border-border relative">
-                <div className="absolute inset-0">
-                    <RaceLane
-                        links={startLinks}
-                        record={startRecord}
-                        side="start"
-                    />
-                </div>
-            </div>
-            <div className="flex-1 min-w-0 relative">
-                <div className="absolute inset-0">
-                    <RaceLane
-                        links={targetLinks}
-                        record={targetRecord}
-                        side="target"
-                    />
-                </div>
-            </div>
-
-            {/* Mobile Collide Indicator/Separator */}
-            <div className="absolute left-1/2 top-0 bottom-0 w-0.5 bg-border z-10 md:hidden pointer-events-none"></div>
-        </>
+        <div className="collide-lanes grid h-full gap-0.5 bg-border">
+            <RaceLane links={startLinks} record={startRecord} side="start" />
+            <RaceLane links={targetLinks} record={targetRecord} side="target" />
+        </div>
     );
 };

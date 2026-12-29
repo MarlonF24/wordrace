@@ -1,3 +1,4 @@
+import Image from "next/image";
 import type { Metadata } from "next";
 import { Space_Grotesk, Manrope } from "next/font/google";
 import { getPlayerIdFromCookie } from "@/lib/server/player-cookie";
@@ -19,7 +20,7 @@ const manrope = Manrope({
 
 export const metadata: Metadata = {
   title: "WordRace",
-  description: "A fun word racing game",
+  description: "Follow links through dictionary entries and reach your target in as few clicks as possible.",
 };
 
 /**
@@ -40,11 +41,12 @@ export default async function RootLayout({
   return (
     <html lang="en">
       <body
-        className={`${manrope.variable} ${spaceGrotesk.variable} antialiased flex flex-col min-h-screen bg-background text-foreground`}
+        className={`${manrope.variable} ${spaceGrotesk.variable} antialiased flex flex-col h-dvh bg-background text-foreground`}
       >
-        <header className="sticky top-0 z-50 w-full border-b border-white bg-chart-1 text-nav-foreground">
-          <div className="container flex h-14 items-center justify-center px-6 max-w-6xl mx-auto">
-            <span className="text-2xl font-black tracking-tight uppercase">WordRace</span>
+        <header className="shrink-0 border-b-2 border-border bg-primary text-primary-foreground">
+          <div className="flex h-12 items-center justify-center gap-2 sm:h-14 [@media(max-height:450px)]:h-10">
+            <Image src="/icon.svg" width={28} height={28} alt="" className="border-2 border-border" />
+            <span className="font-(family-name:--font-space-grotesk) text-2xl font-bold tracking-tight">WordRace</span>
           </div>
         </header>
         {children}

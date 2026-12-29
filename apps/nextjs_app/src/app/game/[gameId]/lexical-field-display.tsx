@@ -1,87 +1,57 @@
+/** Display selected links on a whole dictionary entry or inside one meaning. */
 import { Badge } from "@/components/ui/badge";
-import {
-    type FlatObjectSelectableLexicalKey,
-    type RichText,
-    type SelectableEntryLexicalKey,
-    type WordRecord,
-    OBJECT_FIELDS_TO_PRINT,
-} from "@/lib/db/dictionary/types";
-
+import type { RichText } from "@/lib/db/dictionary/types";
 import { PosBadge } from "./pos-badge";
 import { RichTextRenderer } from "./rich-text-renderer";
 
 /**
- * Show the same parts of an item whether it belongs to a whole entry
- * or a single meaning. For example, a synonym uses `word` in both places.
- * Skip a missing property so an incomplete item cannot break the page.
+ * Show each synonym, example or other item in its own badge. The words
+ * inside a badge follow the same click rules as words in a definition.
+ *
+ * @param props - The items to show on one side of the race.
+ * @param props.texts - One list of words and literal text per badge.
+ * @param props.side - History to extend when the player follows a link.
  */
-export function SectionItems({
-    section,
-    items,
-    side,
-}: {
-    section: FlatObjectSelectableLexicalKey;
-    items: readonly Partial<Record<string, RichText>>[];
-    side: "start" | "target";
-}) {
-    // Preserve the dictionary's item order and the configured order of properties.
-    const properties = OBJECT_FIELDS_TO_PRINT[section];
-    return items.map((item, index) => properties.map((property) => {
-        const tokens = item[property];
-        if (!tokens) return null;
-
-        return (
-            <Badge
-                key={`${index}-${property}`}
-                variant="secondary"
-                className="text-base font-semibold py-1.5 px-3 border-2 border-border bg-primary text-secondary-foreground transition-all shadow-sm flex flex-wrap gap-x-0 h-auto whitespace-normal max-w-full rounded-none"
-            >
-                <RichTextRenderer tokens={tokens} side={side} />
-            </Badge>
-        );
-    }));
+export function SectionItems({ texts, side }: { texts: RichText[]; side: "start" | "target" }) {
+    return (
+        <div className="flex flex-wrap gap-2">
+            {texts.map((tokens, index) => (
+                <Badge
+                    key={index}
+                    variant="secondary"
+                    className="h-auto max-w-full flex-wrap gap-x-0 rounded-none bg-muted px-3 py-1.5 text-base font-semibold whitespace-normal text-card-foreground shadow-sm"
+                >
+                    <RichTextRenderer tokens={tokens} side={side} />
+                </Badge>
+            ))}
+        </div>
+    );
 }
 
 /**
- * Render one selected entry-level section across all entries for a word.
+ * Show one section across all entries that have text for it. For example,
+ * the Synonyms panel can have separate lists for the noun and verb entries.
  *
- * OBJECT_FIELDS_TO_PRINT selects the printable properties, such as a synonym's
- * word or a category's name. Entries without the section contribute no content.
- *
- * @param props - Section, filtered dictionary record, and lane.
- * @param props.lexicalKey - Name of an entry-level section such as synonyms.
- * @param props.record - WordRecord already filtered to the current game's fields.
- * @param props.side - RaceHistory receiving clicks in all rendered values.
- * @returns Values grouped under the source entries' part-of-speech labels.
+ * @param props - One section of the current word on one side of the race.
+ * @param props.entries - Only entries with text in this section, in dictionary
+ * order. Each entry supplies its part of speech and the items to display.
+ * @param props.side - History to extend when the player follows a link.
  */
 export function LexicalFieldDisplay({
-    lexicalKey,
-    record,
-    side
+    entries,
+    side,
 }: {
-    lexicalKey: SelectableEntryLexicalKey;
-    record: WordRecord;
+    entries: { pos: string; texts: RichText[] }[];
     side: "start" | "target";
 }) {
-
-    // Only entries with this section should contribute a part-of-speech heading.
     return (
-        <div className="flex flex-col space-y-8">
-            {record.lexicalEntries.map((entry, entryIdx) => {
-                const items = entry[lexicalKey];
-                if (!items) return null;
-
-                return (
-                    <div key={entryIdx} className="flex flex-col gap-3">
-                        <div className="flex items-center">
-                            <PosBadge pos={entry.pos} />
-                        </div>
-                        <div className="flex flex-wrap gap-2">
-                            <SectionItems section={lexicalKey} items={items} side={side} />
-                        </div>
-                    </div>
-                );
-            })}
+        <div className="space-y-8">
+            {entries.map(({ pos, texts }, index) => (
+                <div key={index} className="flex flex-col items-start gap-3">
+                    <PosBadge pos={pos} />
+                    <SectionItems texts={texts} side={side} />
+                </div>
+            ))}
         </div>
     );
 }

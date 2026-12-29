@@ -9,7 +9,7 @@ page refresh loads the same race.
 1. [The proxy](../proxy.ts) assigns an anonymous `playerId` cookie on a page
    visit. [The root layout](layout.tsx) makes sure that player exists.
 2. [The start form](start-game-form.tsx) collects two words, a mode, the
-   dictionary sections to show, and the settings for base forms and hints.
+   dictionary sections to show, and the settings for lemmatization and hints.
    [The server action](start-game-action.ts) reads the cookie, calls
    `createGame` and redirects to `/game/[gameId]` on success.
 3. [The game layout](game/%5BgameId%5D/layout.tsx) shares the game settings,
@@ -19,18 +19,26 @@ page refresh loads the same race.
 
 ## From dictionary text to a move
 
-A **lane** shows a list of visited words and the entry for the last word.
+A **lane** shows the entry for the current word. On wide screens it also
+shows the words the player visited to get there.
 [RaceLane](game/%5BgameId%5D/race-lane.tsx) renders one lane for Normal
-and the page puts two beside each other for Collide.
+and two for Collide. On narrow portrait screens the target entry sits below the
+start entry. Each entry scrolls independently.
 
-- [WordRecordDisplay](game/%5BgameId%5D/word-record-display.tsx) always offers
-  a Definitions tab. [SensesDisplay](game/%5BgameId%5D/senses.tsx) shows the
-  meanings grouped by part of speech. It keeps more specific definitions
-  beneath the meanings they extend. Other tabs appear when an entry has
-  a selected section such as synonyms.
+- [WordRecordDisplay](game/%5BgameId%5D/word-record-display.tsx) keeps links
+  for a single meaning beside its number. Links for a whole entry, such as
+  synonyms, get a separate section. If all meanings are empty, the page opens
+  the first section with text.
+- [SectionTabs](game/%5BgameId%5D/section-tabs.tsx) measures each lane.
+  When the tabs would overflow, a menu shows the current section. Resizing
+  the window keeps the same section selected.
+- [SensesDisplay](game/%5BgameId%5D/senses.tsx) preserves the dictionary's
+  numbering even if the player hides definitions. If only meaning 12 has
+  synonyms, the page can show 1–11 on one line and put the expandable
+  synonyms beside 12. A parent stays visible if any child has selected text.
 - [RichTextRenderer](game/%5BgameId%5D/rich-text-renderer.tsx) leaves spaces,
   punctuation and disallowed words in the text. A button carries the word
-  as displayed, its base form and its part of speech in that sentence.
+  as displayed, its lemma and its part of speech in that sentence.
   Normal allows every tag. Collide disables some common words such as
   pronouns. The [game service](../lib/db/data/service.ts) defines the list.
 - [The move action](../lib/db/data/actions.ts) reads the player ID from the

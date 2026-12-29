@@ -37,12 +37,15 @@ async function fetchRouteHint(gameId: string, signal: AbortSignal): Promise<Rout
 }
 
 /**
- * Show the route-search result for the current game state.
+ * Show an estimate of how many moves remain in this race.
+ * When either word changes, request a new estimate. The server reads the
+ * saved words itself, so the browser sends only the game ID.
  *
- * @param gameId - Active game ID used by the internal API route.
- * @param startStep - Current start-lane step, included to refetch after moves.
- * @param targetStep - Current target-lane step, included to refetch after collide moves.
- * @param mode - Game mode used only for accessible status text.
+ * @param props - The race and the player's current position.
+ * @param props.gameId - Race to look up for this player.
+ * @param props.startStep - Latest word reached from the start.
+ * @param props.targetStep - Fixed target in Normal or latest word reached from the target in Collide.
+ * @param props.mode - Which search to name when no distance is available.
  */
 export function RouteHintPanel({
     gameId,
@@ -55,7 +58,8 @@ export function RouteHintPanel({
     targetStep: RaceStep;
     mode: GameMode;
 }) {
-    // Keep display loading state separate from a valid No route or Offline response.
+    // While a request is in progress, show “Searching...” even if the
+    // previous request ended with “No route” or “Offline”.
     const [hint, setHint] = useState<RouteHint | null>(null);
     const [loading, setLoading] = useState(true);
 
@@ -82,14 +86,15 @@ export function RouteHintPanel({
         return () => controller.abort();
     }, [gameId, startStep.word, targetStep.word]);
 
-    // Derive accessible display text without interpreting null as a zero-move route.
+    // A missing estimate leaves room for the name of the search.
+    // Zero is a real estimate when the two words already match.
     const category = loading ? "Searching..." : hint?.category ?? "Offline";
     const detail = hint?.steps === null || hint?.steps === undefined
         ? mode === "collide" ? "collide search" : "route search"
         : `about ${hint.steps} links`;
 
     return (
-        <div className="flex flex-col items-center gap-1 text-center">
+        <div className="route-hint flex flex-col items-center gap-1 text-center">
             <span className="text-[10px] uppercase font-bold text-muted-foreground tracking-widest">Route Hint</span>
             <Badge className={loading ? "bg-muted text-muted-foreground" : CATEGORY_STYLES[hint?.category ?? "Offline"]}>
                 {category}

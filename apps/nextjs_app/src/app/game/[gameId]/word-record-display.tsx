@@ -1,82 +1,84 @@
-import { Card, CardContent } from "@/components/ui/card";
-import { SensesDisplay } from "./senses";
-
-import { 
-  type WordRecord,
-  SELECTABLE_ENTRY_LEXICAL_KEYS, 
-} from "@/lib/db/dictionary/types";
-
-
-import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
-import { LexicalFieldDisplay } from "./lexical-field-display";
+import { LEXICAL_KEY_DISPLAYS } from '@/app/dictionary-sections';
+import { Card, CardContent } from '@/components/ui/card';
+import { TabsContent } from '@/components/ui/tabs';
+import { type WordRecord, SELECTABLE_ENTRY_LEXICAL_KEYS } from '@/lib/db/dictionary/types';
+import { LexicalFieldDisplay } from './lexical-field-display';
+import { meaningRows, sectionTexts } from './meaning-rows';
+import { SectionTabs } from './section-tabs';
+import { SensesDisplay } from './senses';
 
 /**
- * Show the current word and tabs for its selected dictionary sections.
+ * Show the current word and the dictionary sections available for this race.
+ * Synonyms for a whole entry get their own panel. Synonyms for a single
+ * meaning stay beside its number so players can tell which use they describe.
  *
- * The caller supplies a {@link WordRecord} already filtered by getWordRecordForGame. Definitions
- * always has a tab; other entry-level tabs appear only when present on an entry.
- *
- * @param props - Dictionary record and lane to render.
- * @param props.word - Current history word shown in the heading, which can retain
- * its displayed form even though record.word is a lowercase lookup key.
- * @param props.record - Selected entries and nested meanings for that word.
- * @param props.side - RaceHistory receiving clicks from every tab: start or target.
- * @returns The word heading and scrollable dictionary-section tabs.
+ * @param props - The current word and its entry on one side of the race.
+ * @param props.word - Spelling from the player's history. It can keep its
+ * original capital letters even though `record.word` is lowercase.
+ * @param props.record - Entry returned by `getWordRecordForGame` after it
+ * removes the dictionary sections the player left unchecked.
+ * @param props.side - History to extend when a move succeeds.
+ * @returns The word heading and a scrollable panel. If no meaning has text,
+ * the first entry section with text opens instead.
  */
-export function WordRecordDisplay(
-  { word, record, side }: {
-    word: string, 
-    record: WordRecord,
-    side: "start" | "target",
-  }
-) {
-  // Entry tabs show sections such as categories that belong to the whole word.
-  // The Definitions tab also contains examples and other fields on individual meanings.
-  const entrySections = SELECTABLE_ENTRY_LEXICAL_KEYS.filter((section) =>
-    record.lexicalEntries.some((entry) => section in entry)
-  );
-  const tabs = ["definitions", ...entrySections] as const;
+export function WordRecordDisplay({ word, record, side }: {
+    word: string;
+    record: WordRecord;
+    side: 'start' | 'target';
+}) {
+    // When definitions are hidden, the numbered meanings may still contain
+    // examples and related words. Keep their original positions.
+    const meanings = record.lexicalEntries.map(entry => ({
+        pos: entry.pos,
+        rows: meaningRows(entry.senses),
+    }));
+    const hasMeanings = meanings.some(entry => entry.rows.some(row => row.kind === 'meaning'));
+    const hasDefinitions = meanings.some(entry => entry.rows.some(row => row.kind === 'meaning' && row.glosses));
+    const meaningSection = {
+        value: 'definitions',
+        label: hasDefinitions ? LEXICAL_KEY_DISPLAYS.glosses.label : 'Meanings',
+        content: <SensesDisplay entries={meanings} side={side} />,
+    };
 
-  return (
-    <main className="h-full w-full flex flex-col items-center justify-start py-4 px-4 md:p-4 gap-4 md:gap-6 overflow-hidden relative">
-        <div className="flex-none flex flex-col items-center gap-1 md:gap-2 text-center mt-1">
-          <h2 className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Current Word</h2>
-          <h1 className="text-2xl md:text-3xl lg:text-5xl font-black tracking-tighter text-foreground uppercase truncate max-w-[90vw] px-4" title={word}>{word}</h1>
-        </div>
+    // Offer a separate section only when some entry has text to display there.
+    const entrySections = [];
+    for (const key of SELECTABLE_ENTRY_LEXICAL_KEYS) {
+        const entries = record.lexicalEntries.flatMap(entry => {
+            const texts = sectionTexts(key, entry[key]);
+            return texts.length ? [{ pos: entry.pos, texts }] : [];
+        });
+        if (entries.length) {
+            entrySections.push({
+                value: key,
+                label: LEXICAL_KEY_DISPLAYS[key].label,
+                content: <LexicalFieldDisplay entries={entries} side={side} />,
+            });
+        }
+    }
 
-        <Tabs defaultValue="definitions" className="w-full max-w-4xl flex flex-col flex-1 min-h-0">
-          <div className="w-full flex justify-center mb-4">
-            <div className="w-full max-w-fit overflow-x-auto scrollbar-none rounded-xl border-2 border-border bg-muted/50 p-1">
-              <TabsList className="bg-transparent border-none p-0 flex flex-nowrap min-w-max">
-                {tabs.map(value => (
-                  <TabsTrigger 
-                    key={value} 
-                    value={value} 
-                    className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground font-bold uppercase text-xs tracking-widest px-6 py-2 rounded-lg transition-all"
-                  >
-                    {value}
-                  </TabsTrigger>
-                ))}
-              </TabsList>
+    // Prefer the numbered meanings. If they have no text, open the first
+    // entry section with text and keep the numbering available in Meanings.
+    const initialSection = hasMeanings ? meaningSection : entrySections[0] ?? meaningSection;
+    const sections = [meaningSection, ...entrySections];
+
+    return (
+        <main className="race-entry flex h-full w-full flex-col items-center gap-2 p-3 md:gap-4 md:p-4">
+            <div className="word-heading flex w-full items-center justify-center gap-2 md:flex-col md:gap-1">
+                <h2 className="shrink-0 text-[10px] font-bold uppercase tracking-widest">Current word</h2>
+                <h1 className="min-w-0 max-w-full truncate text-xl font-black uppercase tracking-tight md:text-3xl lg:text-4xl" title={word}>{word}</h1>
             </div>
-          </div>
 
-          {tabs.map(tab => (
-            <TabsContent key={tab} value={tab} className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden focus-visible:outline-none focus-visible:ring-0 outline-none">
-              <Card className="h-full p-2 border-2 shadow-[4px_4px_0px_0px_var(--shadow-color)] bg-card flex flex-col rounded-xl overflow-hidden">
-                <CardContent className="flex-1 overflow-y-auto md:p-6 scrollbar-thin">
-                  {tab === "definitions" ? (
-                    <SensesDisplay record={record} side={side} />
-                  ) : (
-                    <div className="space-y-6">
-                      <LexicalFieldDisplay lexicalKey={tab} record={record} side={side} />
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-            </TabsContent>
-          ))}
-        </Tabs>
-      </main>
-  );
+            <SectionTabs sections={sections.map(({ value, label }) => ({ value, label }))} initialSection={initialSection.value}>
+                {sections.map(({ value, content }) => (
+                    <TabsContent key={value} value={value} className="min-h-0 flex-1 data-[state=inactive]:hidden">
+                        <Card className="h-full overflow-hidden p-2 shadow-[4px_4px_0_var(--shadow-color)]">
+                            <CardContent className="flex-1 overflow-y-auto p-2 wrap-anywhere md:p-4">
+                                {content}
+                            </CardContent>
+                        </Card>
+                    </TabsContent>
+                ))}
+            </SectionTabs>
+        </main>
+    );
 }

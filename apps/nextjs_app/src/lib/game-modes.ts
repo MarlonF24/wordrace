@@ -9,10 +9,10 @@ export type GameMode = (typeof GAME_MODE_VALUES)[number];
 export const GAME_MODES: Record<GameMode, { label: string; description: string }> = {
     normal: {
         label: 'Normal',
-        description: 'Follow links from the start word to the target word.',
+        description: 'Follow links to the target word.',
     },
     collide: {
         label: 'Collide',
-        description: 'Follow links from both sides until the words match. Some words, such as pronouns, are disabled.',
+        description: 'Move either side until both words match.',
     },
 };

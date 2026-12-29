@@ -1,18 +1,43 @@
 # WordRace
 
-Start with a word, open its dictionary entry and click a word in the text to move
-to the next entry. The player who starts the game chooses which sections can
-supply moves, such as definitions, examples or synonyms.
+**Can you get from dog to cat in two clicks?** WordRace turns English
+Wiktionary into a game. Pick two words, then click words in the dictionary
+to get from one to the other in as few moves as possible.
 
-- **Normal** — Follow links from the start word until you reach the target.
-- **Collide** — Move from either end. Finish when both sides show the same word.
+[Play locally](apps/nextjs_app/README.md) · [How to play](#how-to-play) ·
+[How it works](#what-happens-when-you-click-a-word) · [Developer guides](#where-to-start)
 
-For example, suppose the definitions of both “dog” and “cat” contain “animal”.
-In Collide you could click “animal” once on each side and finish in two moves.
-In a normal race from “dog” to “cat”, you would still need a link from “animal”
-to “cat”, or another path that eventually reaches “cat”.
+![WordRace start screen showing a two-click route from vampire through bat to baseball](docs/images/wordrace.png)
+
+## How to play
+
+Click an underlined word to open its entry. Each click costs one move.
+The same pair of words gives you two different puzzles.
+
+- **Normal** — Start at **dog** and try to reach **cat**. If the definition
+  of *dog* mentions *pet*, and *pet* mentions *cat*, you can win in two clicks.
+- **Collide** — Start with both entries open. Move on either side until
+  the two words match. In the example below, both definitions mention *pet*.
+  Click it once on each side to win. You never need a link from *pet* to *cat*.
+  Some words, including pronouns, stay visible but you can't click them in Collide.
+
+![A Collide race with sample entries for dog and cat. Both definitions contain the clickable word pet.](docs/images/collide.png)
+
+In **Game options**, try adding synonyms or examples to open up new routes.
+You can also turn on hints to see how close you might be to the finish.
+
+## Try it locally
+
+The [local setup guide](apps/nextjs_app/README.md) includes a three-word
+dictionary for both puzzles above. You need Bun and PostgreSQL. You can
+play without downloading the full dictionary or running the search service.
 
 ## Where to start
+
+The **Next.js** app uses **TypeScript** to turn dictionary text into playable
+links. **PostgreSQL** stores the entries, game rules and moves. For hints,
+a separate **Python** service built with **FastAPI** searches for a route
+using the rules you chose.
 
 | I want to… | Start here |
 | --- | --- |
@@ -132,7 +157,7 @@ private Compose network. Each application has its own release workflow.
 See [production deployment](docs/deployment.md#production-deployment) for
 configuration, downtime during migrations and the order for the first deployment.
 
-## Credits And Data Sources
+## Credits and data sources
 
 Dictionary entries come from [English Wiktionary](https://en.wiktionary.org/),
 extracted into JSONL by [Wiktextract](https://github.com/tatuylonen/wiktextract)

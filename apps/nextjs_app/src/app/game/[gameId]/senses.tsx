@@ -1,165 +1,146 @@
-import { cn } from '@/lib/utils';
-import { Collapsible, CollapsibleTrigger, CollapsibleContent } from '@/components/ui/collapsible';
+/** Show numbered meanings, including gaps left by the player's section choices. */
 import { ChevronDown } from 'lucide-react';
+import { LEXICAL_KEY_DISPLAYS } from '@/app/dictionary-sections';
+import { Collapsible, CollapsibleTrigger, CollapsibleContent } from '@/components/ui/collapsible';
+import { SectionItems } from './lexical-field-display';
+import type { MeaningRow, MeaningSection } from './meaning-rows';
+import { PosBadge } from './pos-badge';
 import { RichTextRenderer } from './rich-text-renderer';
 
-import type { GlossNode, WordRecord } from '@/lib/db/dictionary/types';
-import { SectionItems } from './lexical-field-display';
-import { PosBadge } from './pos-badge';
+type Side = 'start' | 'target';
 
 /**
- * Show selected meanings grouped by their source entry's part of speech.
+ * Show the numbered meanings (senses) for each dictionary entry.
+ * Each entry keeps its part of speech and starts numbering at one.
  *
- * A sense is one meaning. Its more specific meanings form the nested {@link GlossNode}
- * tree. The record has already been filtered to the game's selected sections.
- *
- * @param props - Record whose meanings should be displayed and their lane.
- * @param props.record - WordRecord containing entry POS labels and root meaning nodes.
- * @param props.side - RaceHistory receiving clicks on definition and extra-field text.
- * @returns Meaning lists, or an empty-state message when no entries exist.
+ * @param props - The entries for the current word on one side of the race.
+ * @param props.entries - Each entry's part of speech and the rows returned by
+ * `meaningRows`, including ranges with no text in the selected sections.
+ * @param props.side - History to extend when the player follows a link.
+ * @returns One list per entry, or a message if the word has no entries.
  */
-export function SensesDisplay({
-    record,
-    side,
-}: {
-    record: WordRecord;
-    side: 'start' | 'target';
+export function SensesDisplay({ entries, side }: {
+    entries: { pos: string; rows: MeaningRow[] }[];
+    side: Side;
 }) {
-    // Handle a record with no source entries before rendering nested meanings.
-    if (!record.lexicalEntries || record.lexicalEntries.length === 0) {
-        return (
-            <div className="flex items-center justify-center p-8 text-center min-h-[200px]">
-                <span className="text-muted-foreground uppercase text-xs font-bold tracking-widest">
-                    No definition found.
-                </span>
-            </div>
-        );
-    }
+    if (!entries.length) return <p>No meanings found.</p>;
 
     return (
-        <div className="relative h-full">
-            <div className="space-y-8 pb-20">
-                {record.lexicalEntries.map((entry, i) => (
-                    <div key={i} className="flex flex-col gap-4">
-                        <div className="flex items-center gap-2">
-                            <PosBadge pos={entry.pos} />
-                        </div>
-                        <ul className="space-y-4">
-                            {entry.senses.map((node, j) => (
-                                <GlossNodeDisplay
-                                    key={j}
-                                    node={node}
-                                    index={j}
-                                    depth={0}
-                                    side={side}
-                                />
-                            ))}
-                        </ul>
+        <div className="space-y-4">
+            {entries.map(({ pos, rows }, index) => {
+                // Put a single empty range beside the part of speech when space allows.
+                const empty = rows.length === 1 && rows[0].kind === 'empty';
+                return (
+                    <div key={index} className={empty ? 'flex flex-wrap items-center gap-3' : 'space-y-3'}>
+                        <PosBadge pos={pos} />
+                        <MeaningList rows={rows} depth={0} side={side} />
                     </div>
-                ))}
-            </div>
+                );
+            })}
         </div>
     );
 }
 
 /**
- * Render one meaning's definition segment, extra fields, and child meanings.
- *
- * GlossNode stores only information not retained on its parent. Root meanings use
- * numbers, their children use letters, and deeper descendants use bullets.
- *
- * @param props - Meaning node and its position in the displayed tree.
- * @param props.node - GlossNode with selected local fields and more-specific children.
- * @param props.index - Zero-based position among siblings, used for the marker.
- * @param props.depth - Number of parents above this node; zero denotes a root.
- * @param props.side - RaceHistory receiving clicks from this node and its descendants.
- * @returns One nested list item, preserving children even if local fields are absent.
+ * Turn a zero-based index into a label. At depth zero the labels are
+ * 1, 2, 3. Children use a through z, then aa, ab and so on. Deeper
+ * meanings use bullets.
  */
-function GlossNodeDisplay({
-    node,
-    index,
-    depth = 0,
-    side,
-}: {
-    node: GlossNode;
-    index: number;
-    depth?: number;
-    side: 'start' | 'target';
-}) {
-    const isTopLevel = depth === 0;
+function marker(index: number, depth: number): string {
+    if (depth === 0) return String(index + 1);
+    if (depth > 1) return '•';
 
-    // Number top-level meanings, letter their children, and use bullets below that.
-    let marker = '';
-    if (depth === 0) marker = `${index + 1}.`;
-    else if (depth === 1) marker = `${String.fromCharCode(97 + (index % 26))}.`;
-    else marker = '•';
+    // Build the label from right to left. Subtract one because a represents 1.
+    let letters = '';
+    for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) {
+        letters = String.fromCharCode(97 + (n - 1) % 26) + letters;
+    }
+    return letters;
+}
 
-    // Definitions stay visible. Offer the expandable list only when a
-    // different section on this meaning has at least one item to show.
-    const { glosses, ...otherSections } = node.lexicalFields;
-    const sectionNames = Object.keys(otherSections) as (keyof typeof otherSections)[];
-    const visibleSections = sectionNames.filter((section) => otherSections[section]?.length);
+/**
+ * Label a gap using its first and last indices, both inclusive. Below the
+ * lettered level, bullets have no number, so show how many meanings are empty.
+ */
+function emptyRange(first: number, last: number, depth: number) {
+    if (depth > 1) return last === first ? '•' : `• × ${last - first + 1}`;
+    if (first === last) return marker(first, depth);
+    return `${marker(first, depth)}–${marker(last, depth)}`;
+}
+
+/**
+ * Show each meaning under its original parent. A child can continue the
+ * parent's sentence, so the dictionary stores only the part it adds.
+ *
+ * @param props - One level of the list of meanings.
+ * @param props.rows - Meanings and empty ranges that share a parent.
+ * @param props.depth - Number of parents above this list. Zero starts a numbered list.
+ * @param props.side - History to extend for links at this level and below.
+ */
+function MeaningList({ rows, depth, side }: { rows: MeaningRow[]; depth: number; side: Side }) {
+    if (!rows.length) return null;
 
     return (
-        <li className={cn('flex flex-col gap-1', !isTopLevel && 'mt-1')}>
-            <div className="flex gap-2">
-                <span
-                    className={cn(
-                        'shrink-0 font-bold',
-                        isTopLevel ? 'text-lg w-5' : 'text-base w-4 text-muted-foreground'
-                    )}
-                >
-                    {marker}
-                </span>
-                {glosses && (
-                    <div
-                        className={cn(
-                            'leading-relaxed whitespace-pre-wrap flex-1',
-                            isTopLevel ? 'text-lg' : 'text-base text-muted-foreground/90'
-                        )}
-                    >
-                        <RichTextRenderer
-                            tokens={glosses}
-                            side={side}
-                        />
-                    </div>
-                )}
-            </div>
+        <ul className="space-y-3">
+            {rows.map(row => {
+                if (row.kind === 'empty') {
+                    return (
+                        <li key={row.index} className="text-sm text-muted-foreground">
+                            <span className="font-bold">{emptyRange(row.index, row.lastIndex, depth)}</span>
+                            {' · No text in selected sections'}
+                        </li>
+                    );
+                }
 
-            {visibleSections.length > 0 && (
-                <div className={cn('mt-2', isTopLevel ? 'ml-8' : 'ml-6')}>
-                    <Collapsible className="group/collapsible bg-muted/20 border-border/50 rounded-md border w-fit data-[state=open]:w-full transition-all duration-300">
-                        <CollapsibleTrigger className="flex w-full items-center justify-between p-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors group">
-                            <span>Extra Fields</span>
-                            <ChevronDown className="h-4 w-4 ml-2 group-data-[state=open]:rotate-180 transition-transform" />
-                        </CollapsibleTrigger>
-                        <CollapsibleContent className="p-3 space-y-3 border-t border-border/50 text-sm">
-                            {visibleSections.map((section) => (
-                                <div key={section} className="space-y-1">
-                                    <div className="text-xs font-bold text-muted-foreground uppercase">{section}:</div>
-                                    <div className="flex flex-wrap gap-1.5">
-                                        <SectionItems section={section} items={otherSections[section] ?? []} side={side} />
-                                    </div>
+                // If the definition is hidden, the first thing beside the
+                // number may be a button for synonyms or a list of children.
+                const { glosses, sections, children } = row;
+                return (
+                    <li key={row.index} className="flex items-start gap-2">
+                        <span className="min-w-5 shrink-0 font-bold leading-relaxed">
+                            {marker(row.index, depth)}{depth < 2 && '.'}
+                        </span>
+                        <div className="min-w-0 flex-1 space-y-2">
+                            {glosses && (
+                                <div className={depth ? 'leading-relaxed text-muted-foreground' : 'leading-relaxed md:text-lg'}>
+                                    <RichTextRenderer tokens={glosses} side={side} />
                                 </div>
-                            ))}
-                        </CollapsibleContent>
-                    </Collapsible>
-                </div>
-            )}
+                            )}
+                            {sections.length > 0 && <MeaningSections sections={sections} side={side} />}
+                            <MeaningList rows={children} depth={depth + 1} side={side} />
+                        </div>
+                    </li>
+                );
+            })}
+        </ul>
+    );
+}
 
-            {node.children && node.children.length > 0 && (
-                <ul className={cn('space-y-2 mt-2', isTopLevel ? 'pl-10' : 'pl-6')}>
-                    {node.children.map((child, idx) => (
-                        <GlossNodeDisplay
-                            key={idx}
-                            side={side}
-                            node={child}
-                            index={idx}
-                            depth={depth + 1}
-                        />
-                    ))}
-                </ul>
-            )}
-        </li>
+/**
+ * List the available sections on the button so players know what they can expand.
+ *
+ * @param props - Additional text for a single meaning.
+ * @param props.sections - Nonempty sections to show when the button opens.
+ * @param props.side - History to extend when the player follows a link.
+ */
+function MeaningSections({ sections, side }: { sections: MeaningSection[]; side: Side }) {
+    // For a single section the button already serves as its heading.
+    // When several sections share the button, label each group inside it.
+    const labels = sections.map(({ key }) => LEXICAL_KEY_DISPLAYS[key].label);
+    return (
+        <Collapsible className="group rounded-md border border-border/50 bg-muted/20">
+            <CollapsibleTrigger className="flex w-full items-center justify-between gap-2 p-2 text-left text-sm font-bold hover:bg-muted">
+                {labels.join(', ')}
+                <ChevronDown className="size-4 shrink-0 group-data-[state=open]:rotate-180" />
+            </CollapsibleTrigger>
+            <CollapsibleContent className="space-y-3 border-t border-border/50 p-3">
+                {sections.map(({ key, texts }) => (
+                    <div key={key} className="space-y-1">
+                        {sections.length > 1 && <h3 className="text-xs font-bold">{LEXICAL_KEY_DISPLAYS[key].label}</h3>}
+                        <SectionItems texts={texts} side={side} />
+                    </div>
+                ))}
+            </CollapsibleContent>
+        </Collapsible>
     );
 }

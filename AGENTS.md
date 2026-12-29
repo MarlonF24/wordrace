@@ -5,3 +5,7 @@
 - Evaluate held-out rule combinations and actual regular and Collide searches before claiming general performance.
 - Deploy one explicitly configured model. Do not introduce fallback-model routing.
 - Preserve the meaning of training features during serving. Changing their graph scope requires retraining and validation.
+
+# UI
+- use shadcn components and patterns, use its MCP server if needed.
+- otherwise, generally try to use established ui solutions whilst not making it look generic but original for the project.

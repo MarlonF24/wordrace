@@ -27,13 +27,13 @@ export function GameCompletionDialog({ game, gamePlayerLink }: {
 
     return (
         <Dialog open={true}>
-            <DialogContent showCloseButton={false}>
+            <DialogContent showCloseButton={false} className="max-h-[90dvh] overflow-y-auto wrap-anywhere bg-card text-card-foreground">
                 <DialogHeader>
                     <DialogTitle>Found!</DialogTitle>
                 </DialogHeader>
 
-                <div className="found-popup">
-                    <DialogDescription className="text-base text-foreground">
+                <div className="min-w-0">
+                    <DialogDescription className="text-base text-card-foreground">
                         Congratulations! You found {game.mode === "collide" ? (
                             <>a common word from <b>{game.startWord.toUpperCase()}</b> and <b>{game.targetWord.toUpperCase()}</b></>
                         ) : (
@@ -42,7 +42,7 @@ export function GameCompletionDialog({ game, gamePlayerLink }: {
                         <b>{moves}</b> {moves === 1 ? "link" : "links"}!
                     </DialogDescription>
 
-                    <div className="mt-5 flex flex-row gap-5">
+                    <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:justify-center">
                         <Button onClick={() => startGameAction(game)}>Same Settings</Button>
                         <Button onClick={() => redirect("/")}>Welcome Page</Button>
                     </div>

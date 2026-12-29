@@ -1,14 +1,13 @@
 "use client"
 
 import * as React from "react"
-import { CircleIcon } from "lucide-react"
 import { RadioGroup as RadioGroupPrimitive } from "radix-ui"
 
 import { cn } from "@/lib/utils"
 
 /**
- * Arrange mutually exclusive Radix options. Inherited value/defaultValue and
- * onValueChange props control selection; className adds to the group layout.
+ * Let the user choose one option. Pass `defaultValue` to set the initial
+ * choice, or use `value` and `onValueChange` to manage it in the parent.
  */
 function RadioGroup({
   className,
@@ -24,8 +23,8 @@ function RadioGroup({
 }
 
 /**
- * Render one radio option. Its inherited value identifies the choice and its
- * indicator follows Radix checked state; className augments the circular control.
+ * Give each option a distinct `value` within its group. Radix shows the
+ * centre dot when the group's selected value matches this option.
  */
 function RadioGroupItem({
   className,
@@ -35,17 +34,15 @@ function RadioGroupItem({
     <RadioGroupPrimitive.Item
       data-slot="radio-group-item"
       className={cn(
-        "aspect-square size-4 shrink-0 cursor-pointer rounded-full border-2 border-primary text-primary  transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50",
+        "grid size-4 shrink-0 cursor-pointer place-items-center rounded-full border-2 border-primary text-primary transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50",
         className
       )}
       {...props}
     >
       <RadioGroupPrimitive.Indicator
         data-slot="radio-group-indicator"
-        className="flex items-center justify-center"
-      >
-        <CircleIcon className="size-2.5 fill-current text-current" />
-      </RadioGroupPrimitive.Indicator>
+        className="size-2 rounded-full bg-current"
+      />
     </RadioGroupPrimitive.Item>
   )
 }

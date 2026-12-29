@@ -1,8 +1,8 @@
 # Run WordRace locally
 
 You can play a complete race with Bun, PostgreSQL and three dictionary entries.
-The Python service is optional. Turn off hints on the start form if you have
-not prepared a [search graph](../search_agent/search/graph/compact/README.md).
+The Python service is optional. In **Game options**, turn off **Route hints**
+if you have not prepared a [search graph](../search_agent/search/graph/compact/README.md).
 
 ## Prepare a development database
 
@@ -63,7 +63,7 @@ bun --env-file=../../.env run dev
 ```
 
 Open [localhost:3000](http://localhost:3000). Choose **dog** and **cat**, keep
-Definitions selected and start a normal race. Click **pet**, then **cat**.
+Definitions selected under **Game options** and start a normal race. Click **pet**, then **cat**.
 Try Collide with the same words and click **pet** on each side.
 
 See [how the pages handle moves](src/app/README.md) and
