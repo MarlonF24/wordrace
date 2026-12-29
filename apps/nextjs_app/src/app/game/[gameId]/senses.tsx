@@ -92,8 +92,8 @@ function MeaningList({ rows, depth, side }: { rows: MeaningRow[]; depth: number;
                     );
                 }
 
-                // If the definition is hidden, the first thing beside the
-                // number may be a button for synonyms or a list of children.
+                // When a meaning has no visible definition, its other sections
+                // are the main content. Keep those links in view.
                 const { glosses, sections, children } = row;
                 return (
                     <li key={row.index} className="flex items-start gap-2">
@@ -106,7 +106,9 @@ function MeaningList({ rows, depth, side }: { rows: MeaningRow[]; depth: number;
                                     <RichTextRenderer tokens={glosses} side={side} />
                                 </div>
                             )}
-                            {sections.length > 0 && <MeaningSections sections={sections} side={side} />}
+                            {sections.length > 0 && (
+                                <MeaningSections sections={sections} side={side} collapsible={!!glosses} />
+                            )}
                             <MeaningList rows={children} depth={depth + 1} side={side} />
                         </div>
                     </li>
@@ -117,15 +119,30 @@ function MeaningList({ rows, depth, side }: { rows: MeaningRow[]; depth: number;
 }
 
 /**
- * List the available sections on the button so players know what they can expand.
+ * Show a meaning's examples and related words directly or under a single button.
  *
  * @param props - Additional text for a single meaning.
- * @param props.sections - Nonempty sections to show when the button opens.
+ * @param props.sections - Nonempty sections in dictionary order.
  * @param props.side - History to extend when the player follows a link.
+ * @param props.collapsible - Let the player expand the sections below a visible definition.
  */
-function MeaningSections({ sections, side }: { sections: MeaningSection[]; side: Side }) {
-    // For a single section the button already serves as its heading.
-    // When several sections share the button, label each group inside it.
+function MeaningSections({ sections, side, collapsible }: {
+    sections: MeaningSection[];
+    side: Side;
+    collapsible: boolean;
+}) {
+    // A button naming a single section already serves as its heading.
+    const showHeadings = !collapsible || sections.length > 1;
+    const headingSize = collapsible ? 'text-xs' : 'text-sm md:text-base';
+    const items = sections.map(({ key, texts }) => (
+        <div key={key} className="space-y-1">
+            {showHeadings && <h3 className={`font-bold ${headingSize}`}>{LEXICAL_KEY_DISPLAYS[key].label}</h3>}
+            <SectionItems texts={texts} side={side} />
+        </div>
+    ));
+    if (!collapsible) return items;
+
+    // Name the available sections before the player opens them.
     const labels = sections.map(({ key }) => LEXICAL_KEY_DISPLAYS[key].label);
     return (
         <Collapsible className="group rounded-md border border-border/50 bg-muted/20">
@@ -134,12 +151,7 @@ function MeaningSections({ sections, side }: { sections: MeaningSection[]; side:
                 <ChevronDown className="size-4 shrink-0 group-data-[state=open]:rotate-180" />
             </CollapsibleTrigger>
             <CollapsibleContent className="space-y-3 border-t border-border/50 p-3">
-                {sections.map(({ key, texts }) => (
-                    <div key={key} className="space-y-1">
-                        {sections.length > 1 && <h3 className="text-xs font-bold">{LEXICAL_KEY_DISPLAYS[key].label}</h3>}
-                        <SectionItems texts={texts} side={side} />
-                    </div>
-                ))}
+                {items}
             </CollapsibleContent>
         </Collapsible>
     );

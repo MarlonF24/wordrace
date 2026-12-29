@@ -8,21 +8,18 @@ import { SectionTabs } from './section-tabs';
 import { SensesDisplay } from './senses';
 
 /**
- * Show the current word and the dictionary sections available for this race.
+ * Show the dictionary sections available for the current word.
  * Synonyms for a whole entry get their own panel. Synonyms for a single
  * meaning stay beside its number so players can tell which use they describe.
  *
- * @param props - The current word and its entry on one side of the race.
- * @param props.word - Spelling from the player's history. It can keep its
- * original capital letters even though `record.word` is lowercase.
+ * @param props - The current entry and the side it belongs to.
  * @param props.record - Entry returned by `getWordRecordForGame` after it
  * removes the dictionary sections the player left unchecked.
  * @param props.side - History to extend when a move succeeds.
- * @returns The word heading and a scrollable panel. If no meaning has text,
+ * @returns A scrollable panel. If no meaning has text,
  * the first entry section with text opens instead.
  */
-export function WordRecordDisplay({ word, record, side }: {
-    word: string;
+export function WordRecordDisplay({ record, side }: {
     record: WordRecord;
     side: 'start' | 'target';
 }) {
@@ -62,23 +59,16 @@ export function WordRecordDisplay({ word, record, side }: {
     const sections = [meaningSection, ...entrySections];
 
     return (
-        <main className="race-entry flex h-full w-full flex-col items-center gap-2 p-3 md:gap-4 md:p-4">
-            <div className="word-heading flex w-full items-center justify-center gap-2 md:flex-col md:gap-1">
-                <h2 className="shrink-0 text-[10px] font-bold uppercase tracking-widest">Current word</h2>
-                <h1 className="min-w-0 max-w-full truncate text-xl font-black uppercase tracking-tight md:text-3xl lg:text-4xl" title={word}>{word}</h1>
-            </div>
-
-            <SectionTabs sections={sections.map(({ value, label }) => ({ value, label }))} initialSection={initialSection.value}>
-                {sections.map(({ value, content }) => (
-                    <TabsContent key={value} value={value} className="min-h-0 flex-1 data-[state=inactive]:hidden">
-                        <Card className="h-full overflow-hidden p-2 shadow-[4px_4px_0_var(--shadow-color)]">
-                            <CardContent className="flex-1 overflow-y-auto p-2 wrap-anywhere md:p-4">
-                                {content}
-                            </CardContent>
-                        </Card>
-                    </TabsContent>
-                ))}
-            </SectionTabs>
-        </main>
+        <SectionTabs sections={sections.map(({ value, label }) => ({ value, label }))} initialSection={initialSection.value}>
+            {sections.map(({ value, content }) => (
+                <TabsContent key={value} value={value} className="min-h-0 flex-1 data-[state=inactive]:hidden">
+                    <Card className="max-h-full overflow-hidden p-2 shadow-[4px_4px_0_var(--shadow-color)]">
+                        <CardContent className="flex-auto overflow-y-auto p-2 wrap-anywhere md:p-4">
+                            {content}
+                        </CardContent>
+                    </Card>
+                </TabsContent>
+            ))}
+        </SectionTabs>
     );
 }

@@ -14,7 +14,6 @@ import {
     type RaceStep,
     getGameSettings,
     hasSelectedSection,
-    type DictionarySections,
     type GameSettings,
 } from './schema';
 import { makeEnabledKeySet, type EnabledKeySet } from '@/lib/enabled-keys';
@@ -98,8 +97,9 @@ export async function getPlayerRace(gameId: string, playerId: string) {
  * “eats” becomes “eat”. If the player chose “eat” and “eats”, the two sides
  * would already match, so the server refuses to start that race.
  *
- * Both words must appear in the dictionary and have at least one of the
- * selected sections. In Collide, both must also have an allowed part of speech.
+ * Both words must exist in the dictionary. The start needs a selected
+ * section to play from. In Collide the target does too, because the player
+ * can move from either word.
  *
  * @param playerId - Player who creates and joins the game.
  * @param gameData - The player's choices from the start form or an earlier game.
@@ -122,16 +122,16 @@ export async function createGame(playerId: string, gameData: GameSettings) {
     const targetWord = wordForGame(targetToken, settings);
     if (startWord === targetWord) throw new Error('Start and target words cannot be the same');
 
-    // Both words must exist and have at least one of the selected sections.
-    await Promise.all([getWordRecordForGame(settings, startWord), getWordRecordForGame(settings, targetWord)]);
+    // Check the same spellings that the race will save. For example, when
+    // the player enters “eats”, the fixed target may actually be “eat”.
+    const race = { ...settings, startWord, targetWord };
+    await Promise.all([getWordRecordForGame(race, startWord), getWordRecordForGame(race, targetWord)]);
 
     // Keep dictionary reads outside the transaction. Only the two writes must
     // succeed together so a failed registration cannot leave a game with no player.
     return db.transaction(async (transaction) => {
         const [game] = await transaction.insert(gameTable).values({
-            ...settings,
-            startWord,
-            targetWord,
+            ...race,
             availablePos: AVAILABLE_POS_BY_MODE[settings.mode],
         }).returning();
 
@@ -155,21 +155,26 @@ export async function createGame(playerId: string, gameData: GameSettings) {
  * Calls with the same game object and word share a result during one React
  * server request. This avoids repeat reads when both sides show the same word.
  *
- * @param game - Dictionary fields selected for this game.
+ * @param game - Race settings with the target spelling already resolved.
  * @param word - Spelling to look up. If the game uses lemmas, pass “eat” for “eats”.
  * @returns The word record with unselected fields removed.
- * @throws DictionaryRecordError if the word is missing or has no selected fields.
+ * @throws DictionaryRecordError if the word is missing. A word with no
+ * selected sections is allowed only as the fixed target of a Normal race.
  */
-export const getWordRecordForGame = cache(
-    (game: DictionarySections, word: string) => getWordRecord(word, game)
-);
+export const getWordRecordForGame = cache((game: GameSettings, word: string) => {
+    // Reaching the fixed target ends the race. Match the exact spelling
+    // PostgreSQL uses to decide whether the two histories have met.
+    const isFixedTarget = game.mode === 'normal' && word === game.targetWord;
+    return getWordRecord(word, game, { requireSelectedSection: !isFixedTarget });
+});
 
 /**
  * Check a clicked word and append it to the player's history on one side.
  *
  * The server chooses between the displayed spelling and the word's dictionary
  * form (lemma) using the saved game rules. Before saving the move, it checks
- * that the destination exists and has at least one selected section.
+ * that the destination exists. Only the fixed target in Normal can lack
+ * all selected sections.
  * The browser supplies the token. The server does not check whether that
  * token appeared in the previous entry.
  *

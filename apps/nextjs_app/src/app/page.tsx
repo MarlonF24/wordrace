@@ -44,8 +44,8 @@ function ExampleRoute() {
 export default function WelcomePage() {
   return (
     <main className="welcome flex grow shrink-0 items-center justify-center px-4 py-5 sm:px-7 md:py-8">
-      <div className="welcome-layout grid w-full max-w-5xl grid-cols-1 items-center justify-items-center gap-5 md:grid-cols-[minmax(0,1fr)_minmax(21rem,42%)] md:gap-8">
-        <div className="welcome-intro flex flex-col items-center gap-3 text-center md:items-start md:justify-self-start md:gap-6 md:text-left">
+      <div className="welcome-layout grid w-full max-w-5xl grid-cols-1 items-center justify-items-center gap-5 md:grid-cols-[minmax(0,max-content)_minmax(21rem,42%)] md:justify-center md:gap-[clamp(2rem,6vw,5rem)]">
+        <div className="welcome-intro flex flex-col items-center gap-3 text-center md:items-start md:gap-6 md:text-left">
           <h1 className="font-(family-name:--font-space-grotesk) text-[clamp(2.5rem,11vw,3.5rem)] font-bold leading-[0.98] tracking-tight md:text-[clamp(3rem,6.6vw,5.25rem)]">
             Race from{" "}
             <span className="block text-primary">word to word</span>

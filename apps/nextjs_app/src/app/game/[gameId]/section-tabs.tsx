@@ -23,7 +23,10 @@ export function SectionTabs({ sections, initialSection, children }: {
     children: ReactNode;
 }) {
     const [selected, setSelected] = useState(initialSection);
-    const [showMenu, setShowMenu] = useState(false);
+
+    // Reserve the row's height until we know which control fits. Otherwise
+    // a narrow screen can briefly show clipped tabs before React starts.
+    const [control, setControl] = useState<'tabs' | 'menu' | null>(sections.length === 1 ? 'tabs' : null);
     const availableSpace = useRef<HTMLDivElement>(null);
     const tabRow = useRef<HTMLDivElement>(null);
 
@@ -36,7 +39,7 @@ export function SectionTabs({ sections, initialSection, children }: {
 
         // Collide lanes can have different sets of labels. Measure each row
         // at its natural width, including after the page font finishes loading.
-        const checkFit = () => setShowMenu(row.offsetWidth > container.clientWidth);
+        const checkFit = () => setControl(row.offsetWidth > container.clientWidth ? 'menu' : 'tabs');
         checkFit();
         const observer = new ResizeObserver(checkFit);
         observer.observe(container);
@@ -51,24 +54,28 @@ export function SectionTabs({ sections, initialSection, children }: {
                 className={cn('relative flex shrink-0 justify-center overflow-clip', sections.length === 1 && 'hidden sm:flex')}
             >
                 {/* Keep the row measurable while the menu is visible. Hidden tabs
-                    cannot take focus or change the height of the playing area. */}
+                    must disappear immediately, so only animate their colors. */}
                 <div
                     ref={tabRow}
-                    className={cn('w-max shrink-0 rounded-xl border-2 border-border bg-card p-1', showMenu && 'invisible absolute')}
+                    className={cn(
+                        'w-max shrink-0 rounded-xl border-2 border-border bg-card p-1',
+                        control !== 'tabs' && 'invisible',
+                        control === 'menu' && 'absolute',
+                    )}
                 >
                     <TabsList aria-label="Dictionary section" className="flex border-none bg-transparent p-0">
                         {sections.map(({ value, label }) => (
                             <TabsTrigger
                                 key={value}
                                 value={value}
-                                className="px-3 py-2 text-xs font-bold tracking-widest text-card-foreground uppercase group-data-[variant=default]/tabs-list:data-[state=active]:shadow-none data-[state=active]:bg-primary data-[state=active]:text-primary-foreground"
+                                className="transition-colors px-3 py-2 text-xs font-bold tracking-widest text-card-foreground uppercase group-data-[variant=default]/tabs-list:data-[state=active]:shadow-none data-[state=active]:bg-primary data-[state=active]:text-primary-foreground"
                             >
                                 {label}
                             </TabsTrigger>
                         ))}
                     </TabsList>
                 </div>
-                {showMenu && (
+                {control === 'menu' && (
                     <Select value={selected} onValueChange={setSelected}>
                         <SelectTrigger aria-label="Dictionary section" className="w-full max-w-xs border-2 border-border bg-primary font-bold text-primary-foreground data-[size=default]:h-12">
                             <SelectValue />

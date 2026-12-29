@@ -25,13 +25,17 @@ import {
  * @param word - Dictionary key to look up; matching ignores letter case.
  * @param sections - The sections selected for the whole entry, each
  * individual meaning, or both. A game supplies all three groups.
+ * @param options - Controls whether the entry must provide a section to play from.
+ * @param options.requireSelectedSection - Set to false for a finish word that
+ * needs no further moves. The word must still exist in the dictionary.
  * @returns The word record with unselected sections removed.
- * @throws DictionaryRecordError when the word is missing or none of the selected
- * fields are present. This checks field presence, not whether its value is empty.
+ * @throws DictionaryRecordError if the word is missing or a required selection
+ * has no matching field. An empty list still counts as a field.
  */
 export async function getWordRecord(
     word: string,
-    sections: DictionarySections
+    sections: DictionarySections,
+    { requireSelectedSection = true } = {},
 ): Promise<WordRecord> {
     // The importer groups all spellings that have the same lowercase form.
     const queryWord = word.toLowerCase();
@@ -73,8 +77,8 @@ export async function getWordRecord(
         if (filterMeanings(entry.senses, selectedSenseLexicalFields)) hasSelectedField = true;
     }
 
-    // Reject a record if no selected field was found anywhere in its entries or meanings.
-    if (!hasSelectedField) {
+    // A selected field on any entry or nested meaning satisfies the requirement.
+    if (requireSelectedSection && !hasSelectedField) {
         throw new DictionaryRecordError(
             `Word "${queryWord}" has no content for the selected dictionary fields. Choose another word.`
         );

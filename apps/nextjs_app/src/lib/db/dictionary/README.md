@@ -47,9 +47,10 @@ does not check whether the destination has a dictionary record.
 
 [getWordRecord](service.ts) looks up a spelling in lowercase, filters a fresh
 copy of its entries and keeps the tree of meanings intact. A child may still
-have an example after the parent loses its definition. A word with no matching
-row or no selected field anywhere in the record raises `DictionaryRecordError`.
-A selected field counts as present even when it contains an empty list.
+have an example after the parent loses its definition. A missing word raises
+`DictionaryRecordError`. By default, so does a word with no selected field.
+An empty list counts as a present field. For the fixed target in Normal,
+the game sets `requireSelectedSection` to false because no further move is needed.
 
 ## Update the dictionary
 

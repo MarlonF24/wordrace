@@ -34,8 +34,10 @@ start entry. Each entry scrolls independently.
   the window keeps the same section selected.
 - [SensesDisplay](game/%5BgameId%5D/senses.tsx) preserves the dictionary's
   numbering even if the player hides definitions. If only meaning 12 has
-  synonyms, the page can show 1–11 on one line and put the expandable
-  synonyms beside 12. A parent stays visible if any child has selected text.
+  synonyms, the page can show 1–11 on one line and put the synonyms beside
+  12. A meaning with a visible definition keeps its other sections behind
+  a button. Without a definition, those sections appear immediately.
+  A parent stays visible if any child has selected text.
 - [RichTextRenderer](game/%5BgameId%5D/rich-text-renderer.tsx) leaves spaces,
   punctuation and disallowed words in the text. A button carries the word
   as displayed, its lemma and its part of speech in that sentence.
@@ -46,7 +48,10 @@ start entry. Each entry scrolls independently.
   even if it has no dictionary entry of its own. If the lookup fails, the
   page displays the reason and the history stays unchanged.
 - [RaceHistory](game/%5BgameId%5D/race-history.tsx) counts displayed words,
-  including the initial word, and shows the gap between consecutive moves.
+  including the initial word. On smaller screens, use **History** beside
+  the current word (a clock icon in narrow lanes). Each side of Collide
+  has its own list. The newest word appears first, with the time since
+  the previous word.
   [The completion dialog](game/%5BgameId%5D/game-completion-dialog.tsx)
   reports moves and total race time. **Same Settings** starts a fresh game.
 

@@ -58,10 +58,14 @@ PostgreSQL combines all three groups in `lexicalFields` for hint requests.
 The web application keeps the groups separate when filtering display text.
 
 [addRaceStep](data/service.ts) uses `availablePos` to check how the clicked word
-is used in its sentence. It then asks [getWordRecord](dictionary/service.ts)
-whether the destination has at least one selected section. A successful move
-appends a word and timestamp to this player's chosen history. A failed
-dictionary lookup returns a message through [the server action](data/actions.ts).
+is used in its sentence. The destination must exist in the dictionary.
+[getWordRecordForGame](data/service.ts) also requires at least one selected
+section on every word the player can move from. For example, in a race
+with only synonyms enabled, the Normal target can have no synonyms. In
+Collide the player can move from either word, so both need the section.
+
+A successful move appends a word and timestamp to this player's chosen history.
+A failed lookup returns a message through [the server action](data/actions.ts).
 
 ## Where to make changes
 

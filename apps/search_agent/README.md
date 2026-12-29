@@ -76,9 +76,9 @@ even when a route exists. A server error has a different status.
   Each omitted list allows all its choices. An empty list allows none.
   The same occurrence must satisfy both selections.
 - The [graph export](search/graph/export.py) includes only nonempty words
-  without whitespace. The game also checks whether the destination has a
-  selected section. Search does not perform that last check. This can
-  explain a difference between a hint and a playable route.
+  without whitespace. Except for the fixed target in a regular race, the
+  game requires each destination to have a selected section. Search skips
+  this check, so a hint can include a move the game would reject.
 
 ## Search limits and implementations
 

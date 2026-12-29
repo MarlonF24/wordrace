@@ -4,14 +4,21 @@ import { useActionState, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
-import { ArrowRight, SlidersHorizontal } from 'lucide-react';
+import { ArrowRight, Info, SlidersHorizontal } from 'lucide-react';
 import { startGameAction } from './start-game-action';
 import { GAME_MODES, type GameMode } from '@/lib/game-modes';
 import { makeEnabledKeySet, type EnabledKeySet } from '@/lib/enabled-keys';
 import type { GameSettings } from '@/lib/db/data/schema';
 import {
-    Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger,
+    Dialog,
+    DialogClose,
+    DialogContent,
+    DialogDescription,
+    DialogHeader,
+    DialogTitle,
+    DialogTrigger,
 } from '@/components/ui/dialog';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Checkbox } from '@/components/ui/checkbox';
 
 import {
@@ -22,6 +29,45 @@ import {
     type SelectableLexicalKey,
 } from '@/lib/db/dictionary/types';
 import { LEXICAL_KEY_DISPLAYS } from './dictionary-sections';
+
+/** Explain the Collide rules without selecting the mode or submitting the form. */
+function CollideInfo() {
+    const [open, setOpen] = useState(false);
+
+    // Mouse users can hover. Leave taps and keyboard activation to the popover.
+    return (
+        <Popover open={open} onOpenChange={setOpen}>
+            <PopoverTrigger
+                type="button"
+                aria-label="Which words does Collide exclude?"
+                className="absolute top-1 right-1 grid size-7 place-items-center rounded-full hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring sm:top-1.5 sm:right-1.5"
+                onPointerEnter={(event) => {
+                    if (event.pointerType === 'mouse') setOpen(true);
+                }}
+                onPointerLeave={(event) => {
+                    if (event.pointerType === 'mouse') setOpen(false);
+                }}
+            >
+                <Info className="size-4" color="var(--primary)" strokeWidth={3.35} aria-hidden="true" />
+            </PopoverTrigger>
+            <PopoverContent
+                side="top"
+                align="end"
+                collisionPadding={12}
+                className="max-w-[calc(100vw-1.5rem)] space-y-2 border-2 border-border text-sm"
+                onOpenAutoFocus={(event) => event.preventDefault()}
+                onCloseAutoFocus={(event) => event.preventDefault()}
+            >
+                <p className="font-bold">Which words can I use?</p>
+                <p>
+                    Collide skips common words like “the”, “and”, “to” and “it”. You can’t start with them or click them
+                    to join the two paths.
+                </p>
+                <p>It depends on how a word is used. You can click “can” in “a can of soup” but not in “I can swim”.</p>
+            </PopoverContent>
+        </Popover>
+    );
+}
 
 /**
  * Copy the selected sections that belong in this group. For example,
@@ -84,8 +130,14 @@ export default function StartGameForm() {
             mode,
             lemmatise,
             aiHintsEnabled,
-            exclusiveEntryLexicalFields: selectedSections(selectedLexicalFields, SELECTABLE_EXCLUSIVE_ENTRY_LEXICAL_KEYS),
-            exclusiveSenseLexicalFields: selectedSections(selectedLexicalFields, SELECTABLE_EXCLUSIVE_SENSE_LEXICAL_KEYS),
+            exclusiveEntryLexicalFields: selectedSections(
+                selectedLexicalFields,
+                SELECTABLE_EXCLUSIVE_ENTRY_LEXICAL_KEYS
+            ),
+            exclusiveSenseLexicalFields: selectedSections(
+                selectedLexicalFields,
+                SELECTABLE_EXCLUSIVE_SENSE_LEXICAL_KEYS
+            ),
             sharedLexicalFields: selectedSections(selectedLexicalFields, SELECTABLE_SHARED_LEXICAL_KEYS),
         };
 
@@ -143,14 +195,10 @@ export default function StartGameForm() {
             className="border-border text-xs"
             onClick={() => {
                 const selectAll = selectedLexicalFields.size < SELECTABLE_LEXICAL_KEYS.length;
-                setSelectedLexicalFields(
-                    new Set<SelectableLexicalKey>(selectAll ? SELECTABLE_LEXICAL_KEYS : [])
-                );
+                setSelectedLexicalFields(new Set<SelectableLexicalKey>(selectAll ? SELECTABLE_LEXICAL_KEYS : []));
             }}
         >
-            {selectedLexicalFields.size === SELECTABLE_LEXICAL_KEYS.length
-                ? 'Deselect All'
-                : 'Select All'}
+            {selectedLexicalFields.size === SELECTABLE_LEXICAL_KEYS.length ? 'Deselect All' : 'Select All'}
         </Button>
     );
 
@@ -164,7 +212,10 @@ export default function StartGameForm() {
             }}
         >
             {error && (
-                <span role="alert" className="wrap-anywhere bg-destructive/15 text-destructive text-sm font-medium p-2 rounded-lg border border-destructive/20">
+                <span
+                    role="alert"
+                    className="wrap-anywhere bg-destructive/15 text-destructive text-sm font-medium p-2 rounded-lg border border-destructive/20"
+                >
                     {error}
                 </span>
             )}
@@ -202,28 +253,40 @@ export default function StartGameForm() {
             </div>
 
             <div className="mode-options flex flex-col gap-2">
-                <span id="mode-label" className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Game mode</span>
-                <RadioGroup aria-labelledby="mode-label" defaultValue="normal" name="mode" className="grid-cols-2 gap-3">
+                <span id="mode-label" className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                    Game mode
+                </span>
+                <RadioGroup
+                    aria-labelledby="mode-label"
+                    defaultValue="normal"
+                    name="mode"
+                    className="grid-cols-2 gap-3"
+                >
                     {Object.entries(GAME_MODES).map(([mode, { label, description }]) => (
-                        <label
-                            key={mode}
-                            htmlFor={`mode-${mode}`}
-                            className="flex cursor-pointer flex-col gap-1 rounded-lg border-2 border-border p-2.5 hover:bg-muted/50 has-data-[state=checked]:bg-primary/25 sm:p-3"
-                        >
-                            <span className="flex items-center gap-2 font-bold">
-                                <RadioGroupItem
-                                    value={mode}
-                                    id={`mode-${mode}`}
-                                    aria-label={label}
-                                    aria-describedby={`mode-${mode}-description`}
-                                    className="border-border text-card-foreground"
-                                />
-                                {label}
-                            </span>
-                            <span id={`mode-${mode}-description`} className="mode-description text-xs leading-snug text-muted-foreground sm:text-sm">
-                                {description}
-                            </span>
-                        </label>
+                        <div key={mode} className="relative">
+                            <label
+                                htmlFor={`mode-${mode}`}
+                                className="flex h-full cursor-pointer flex-col gap-1 rounded-lg border-2 border-border p-2.5 hover:bg-muted/50 has-data-[state=checked]:bg-primary/25 sm:p-3"
+                            >
+                                <span className="flex items-center gap-1.5 font-bold max-[360px]:text-sm">
+                                    <RadioGroupItem
+                                        value={mode}
+                                        id={`mode-${mode}`}
+                                        aria-label={label}
+                                        aria-describedby={`mode-${mode}-description`}
+                                        className="border-border text-card-foreground"
+                                    />
+                                    {label}
+                                </span>
+                                <span
+                                    id={`mode-${mode}-description`}
+                                    className="mode-description text-xs leading-snug text-muted-foreground sm:text-sm"
+                                >
+                                    {description}
+                                </span>
+                            </label>
+                            {mode === 'collide' && <CollideInfo />}
+                        </div>
                     ))}
                 </RadioGroup>
             </div>
@@ -239,7 +302,9 @@ export default function StartGameForm() {
                     <DialogContent className="max-h-[90dvh] overflow-y-auto border-2 border-border bg-card p-5 text-card-foreground sm:max-w-2xl lg:max-w-3xl">
                         <DialogHeader className="pr-6 text-left">
                             <DialogTitle>Game options</DialogTitle>
-                            <DialogDescription>Choose how links work and which parts of each entry to show.</DialogDescription>
+                            <DialogDescription>
+                                Choose how links work and which parts of each entry to show.
+                            </DialogDescription>
                         </DialogHeader>
 
                         <div className="grid gap-4 border-b border-border pb-4 sm:grid-cols-2">
@@ -272,9 +337,7 @@ export default function StartGameForm() {
                                 />
                                 <div className="space-y-1 leading-none">
                                     <span className="font-semibold text-sm">Route hints</span>
-                                    <p className="text-xs text-muted-foreground">
-                                        Estimate how many moves are left.
-                                    </p>
+                                    <p className="text-xs text-muted-foreground">Estimate how many moves are left.</p>
                                 </div>
                             </label>
                         </div>
@@ -285,7 +348,9 @@ export default function StartGameForm() {
                         </div>
                         {lexicalFieldsControl}
                         <DialogClose asChild>
-                            <Button type="button" className="h-11 border-border">Done</Button>
+                            <Button type="button" className="h-11 border-border">
+                                Done
+                            </Button>
                         </DialogClose>
                     </DialogContent>
                 </Dialog>

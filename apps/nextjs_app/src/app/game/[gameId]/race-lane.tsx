@@ -1,5 +1,5 @@
 import { type RaceStep } from "@/lib/db/data";
-import { RaceHistory } from "./race-history";
+import { HistoryDialog, RaceHistory } from "./race-history";
 import { WordRecordDisplay } from "./word-record-display";
 import { type WordRecord } from "@/lib/db/dictionary/types";
 
@@ -38,30 +38,26 @@ export function RaceLane({
         </aside>
     );
 
-    // Key the record panel by word so a move creates a fresh dictionary view.
-    const definitionComponent = (
-        <div key={lastWord} className="flex-1 min-w-0 bg-race-board relative overflow-hidden flex flex-col h-full">
-             <WordRecordDisplay
-                word={lastWord}
-                record={record}
-                side={side}
-             />
-        </div>
+    // Keep the heading and history button mounted as the player moves.
+    // Only the dictionary sections need to reset for a new word.
+    const entry = (
+        <main className="race-entry flex h-full min-w-0 flex-1 flex-col items-center gap-2 overflow-hidden bg-race-board p-3 md:gap-4 md:p-4">
+            <div className="word-heading @container flex w-full shrink-0 items-center justify-between gap-2 xl:flex-col xl:justify-center xl:gap-1">
+                <h2 className="sr-only text-[10px] font-bold uppercase tracking-widest xl:not-sr-only">Current word</h2>
+                <h1 className="min-w-0 max-w-full truncate text-xl font-black uppercase tracking-tight md:text-3xl lg:text-4xl" title={lastWord}>
+                    {lastWord}
+                </h1>
+                <HistoryDialog currentLinks={links} />
+            </div>
+            <WordRecordDisplay key={lastWord} record={record} side={side} />
+        </main>
     );
 
     return (
-        <div className="flex flex-row h-full w-full overflow-hidden">
-            {side === "start" ? (
-                <>
-                    {historyComponent}
-                    {definitionComponent}
-                </>
-            ) : (
-                 <>
-                    {definitionComponent}
-                    {historyComponent}
-                </>
-            )}
+        <div className="flex h-full w-full overflow-hidden">
+            {side === "start" && historyComponent}
+            {entry}
+            {side === "target" && historyComponent}
         </div>
     );
 }

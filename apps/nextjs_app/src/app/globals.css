@@ -60,6 +60,12 @@
   --tracking-normal: -0.02em;
 }
 
+/* Override the default 4px --shadow-xs on all Shadcn checkboxes */
+[data-slot="checkbox"] {
+  box-shadow: 2.5px 2.5px 0px 0px var(--border);
+}
+
+
 @theme inline {
   --color-race-board: #365f86;
   --color-background: var(--background);
@@ -247,7 +253,8 @@ body {
   }
 
   .welcome-layout {
-    grid-template-columns: minmax(0, 1fr) minmax(21rem, 45%);
+    grid-template-columns: minmax(0, max-content) minmax(21rem, 45%);
+    justify-content: center;
     gap: 1rem;
   }
 

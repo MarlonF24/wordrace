@@ -1,4 +1,7 @@
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { History } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { Card, CardHeader, CardTitle } from "@/components/ui/card"
 import { type RaceStep } from "@/lib/db/data"
 import { cn } from "@/lib/utils"
 
@@ -14,7 +17,7 @@ function formatMoveDuration(current: RaceStep, previous: RaceStep) {
     // Compare consecutive saved timestamps, not the current browser clock.
     const elapsedMilliseconds = current.timestamp - previous.timestamp
     const elapsedWholeSeconds = Math.floor(elapsedMilliseconds / 1000)
-    
+
     // Use tenths for short gaps and whole minutes/seconds for longer gaps.
     if (elapsedWholeSeconds < 60) {
         const tenths = Math.floor((elapsedMilliseconds % 1000) / 100)
@@ -26,18 +29,51 @@ function formatMoveDuration(current: RaceStep, previous: RaceStep) {
     return `${minutes}m ${seconds}s`
 }
 
-/**
- * Show one lane's saved words and time spent before each move.
- *
- * @param props - RaceHistory to display and optional layout classes.
- * @param props.currentLinks - RaceStep array in oldest-to-newest order. The first
- * word is labeled Start; the heading count includes that initial entry.
- * @param props.className - Classes merged into the history card's outer styling.
- * @returns A scrollable history card; this view does not change saved moves.
- */
-export function RaceHistory({ currentLinks, className }: { currentLinks: RaceStep[], className?: string }) {
-    if (!currentLinks) return null
+/** One side of a race, starting with the word the player chose. */
+type HistoryProps = {
+    /** The initial word followed by every saved move in order. */
+    currentLinks: RaceStep[]
+}
 
+/**
+ * Open one side's history without replacing the dictionary or losing its scroll position.
+ * The button appears only when the permanent sidebar is hidden.
+ *
+ * @param props - History for this side of the race.
+ * @param props.currentLinks - The initial word followed by the moves made from it.
+ */
+export function HistoryDialog({ currentLinks }: HistoryProps) {
+    // Identify the path by its starting word so the two Collide buttons are distinct.
+    const title = `History from ${currentLinks[0].word}`
+
+    return (
+        <Dialog>
+            <DialogTrigger asChild>
+                <Button type="button" size="sm" aria-label={title} className="h-10 border-border font-bold xl:hidden">
+                    <History aria-hidden="true" />
+                    <span className="hidden @xs:inline">History</span>
+                </Button>
+            </DialogTrigger>
+            <DialogContent className="flex max-h-[85dvh] flex-col gap-0 overflow-hidden border-2 border-border bg-card p-0 text-card-foreground sm:max-w-sm">
+                <div className="max-h-[40dvh] overflow-y-auto border-b-2 border-border py-3 pl-4 pr-12">
+                    <DialogTitle className="wrap-anywhere">{title}</DialogTitle>
+                    <DialogDescription>Newest first · Time since the previous word</DialogDescription>
+                </div>
+                <HistoryList currentLinks={currentLinks} />
+            </DialogContent>
+        </Dialog>
+    )
+}
+
+/**
+ * Show a permanent history beside the dictionary on wide screens.
+ * The count includes the starting word, which costs no moves.
+ *
+ * @param props - The words for this side and the border facing the dictionary.
+ * @param props.currentLinks - Saved words in the order the player visited them.
+ * @param props.className - Positions the border on the left or right.
+ */
+export function RaceHistory({ currentLinks, className }: HistoryProps & { className?: string }) {
     return (
         <Card className={cn("h-full w-full border-r-2 bg-card flex flex-col overflow-hidden rounded-none border-l-0 border-y-0", className)}>
             <CardHeader className="flex-none border-b-2 border-border p-3 md:p-4">
@@ -45,35 +81,38 @@ export function RaceHistory({ currentLinks, className }: { currentLinks: RaceSte
                     History <span className="text-muted-foreground ml-1">({currentLinks.length})</span>
                 </CardTitle>
             </CardHeader>
-            <CardContent className="flex-1 overflow-y-auto p-0 flex flex-col-reverse justify-end scrollbar-thin">
-                {currentLinks.map((step, index) => {
-                    const isStart = index === 0
-                    
-                    // The initial word has no preceding move; later rows show the saved time gap.
-                    const previousStep = currentLinks[index - 1]
-                    
-                    const moveDuration = previousStep
-                        ? formatMoveDuration(step, previousStep)
-                        : "Start"
-
-                    return (
-                        <div
-                            key={step.timestamp.toString() + index}
-                            className={cn(
-                                "px-3 py-2 md:px-6 md:py-3 border-b border-border flex justify-between items-center gap-2 shrink-0 group hover:bg-muted/50 transition-colors",
-                                isStart && "bg-muted/30"
-                            )}
-                        >
-                            <span className="font-bold text-sm md:text-lg uppercase truncate flex-1 min-w-0" title={step.word}>
-                                {step.word}
-                            </span>
-                            <span className="text-[10px] md:text-xs font-mono font-bold text-muted-foreground bg-secondary px-1.5 py-0.5 rounded border border-border opacity-60 group-hover:opacity-100 transition-opacity">
-                                {moveDuration}
-                            </span>
-                        </div>
-                    )
-                })}
-            </CardContent>
+            <HistoryList currentLinks={currentLinks} />
         </Card>
+    )
+}
+
+/** Show the latest word first. Calculate each time gap in the original order. */
+function HistoryList({ currentLinks }: HistoryProps) {
+    // Pair each word with its time before reversing the rows for display.
+    // Reversing the saved steps themselves would change the current word.
+    const rows = currentLinks.map((step, index) => {
+        const previous = currentLinks[index - 1]
+        const duration = previous ? formatMoveDuration(step, previous) : "Start"
+
+        return (
+            <li
+                key={index}
+                className={cn(
+                    "flex items-center justify-between gap-2 border-b border-border px-4 py-3",
+                    !previous && "bg-muted/30"
+                )}
+            >
+                <span className="min-w-0 font-bold uppercase wrap-anywhere">{step.word}</span>
+                <span className="shrink-0 rounded border border-border bg-secondary px-1.5 py-0.5 font-mono text-xs font-bold text-secondary-foreground">
+                    {duration}
+                </span>
+            </li>
+        )
+    })
+
+    return (
+        <ol className="min-h-0 overflow-y-auto overscroll-contain">
+            {rows.reverse()}
+        </ol>
     )
 }

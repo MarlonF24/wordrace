@@ -64,8 +64,9 @@ sometimes called its base form, such as **eat** for **eats**.
    of speech is allowed. The tag describes how the word is used in this sentence.
    A different label from Wiktionary describes the dictionary entry as a whole.
 3. The web server reads the player's ID from a cookie and checks the game rules.
-   If the destination exists and contains a selected section, it appends the
-   word to that player's history. The initial words count as zero moves.
+   The destination must exist and have a selected section, with one exception.
+   In Normal the target only needs to exist because reaching it ends the race.
+   The server saves each successful move. The initial words cost no moves.
 4. PostgreSQL compares the latest word on each side and calculates the move count
    and elapsed time. In a normal race, the target side keeps its original word.
 
