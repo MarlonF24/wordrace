@@ -1,9 +1,9 @@
-"""Compare target-neighbourhood evidence and legal-move supervision with fresh final targets.
+"""Choose two models for a final test on new words and game rules.
 
-Each recipe shares labels and target partitions. Independent CPU processes assess
-whole rule cases. Parallel timings measure throughput; serial checks are retained
-for deployment decisions. Feature preparation adds target-neighborhood columns
-without changing the common labels, partitions, or base feature meanings.
+Use the same examples and expected answers for each model, even when a
+model needs extra information about words near the target. Rank models
+on regular searches, then test the finalists in both game modes. Repeat
+some regular searches one at a time to measure how long a single query takes.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from search_agent.search.contracts import (
     SearchPolicies,
     SearchPolicy,
 )
+from search_agent.search.graph.artifacts import GRAPH_NODES_FILENAME
 
 from ..artifacts import (
     freeze_json,
@@ -65,6 +66,7 @@ from ..training.fit import (
 from ..training.objectives import (
     ObjectiveSettings,
 )
+from . import BACKGROUND_DIRECTORY, GRAPH_DIRECTORY, WORD_VECTORS
 from .candidate_execution import (
     execute,
     export_candidate,
@@ -198,8 +200,8 @@ def assess_worker(
     route_report(
         candidates,
         settings.root,
-        settings.inputs / "resources/graph",
-        settings.inputs / "resources/vertex_embeddings.npy",
+        settings.inputs / GRAPH_DIRECTORY,
+        settings.inputs / WORD_VECTORS,
         partition,
         output,
         500,
@@ -220,7 +222,16 @@ def assess(
     fresh: Path | None = None,
     modes: tuple[str, ...] | None = None,
 ) -> pl.DataFrame:
-    """Parallelize independent rule cases and merge them with the standard report writer."""
+    """Run every candidate on the same queries and combine the workers' reports.
+
+    Use partition 1 for validation and 2 for testing. By default, evaluate
+    regular searches alone unless fresh supplies new cases for both modes.
+    Set modes explicitly to change this choice. A positive limit caps the
+    number of rule cases and workers.
+
+    Choose a new name when changing models, policies or queries. Workers
+    reuse any completed results under settings.root / name.
+    """
     workers = min(available_workers(settings), limit or settings.workers)
 
     # Keep completed case results independent of worker assignments on a resumed run.
@@ -230,6 +241,8 @@ def assess(
         destination = cases / path.name
         if not destination.exists():
             path.rename(destination)
+
+    # Workers split the cases. Each worker compares all candidates for its cases.
     jobs = [
         (candidates, settings, partition, name, limit, fresh, worker, workers, modes)
         for worker in range(workers)
@@ -244,12 +257,28 @@ def assess(
     )
 
 
+def training_data(root: Path, features: GraphFeatureSettings) -> TrainingDataSettings:
+    """Give each model the same examples and split, with the columns its inputs require."""
+    training = root / "data/training"
+    return TrainingDataSettings(
+        path=training / "dataset.pt",
+        examples_path=training / "examples.pt",
+        structural_path=training / features.dataset_filename,
+        split_seed=4139,
+        validation_fraction=0.125,
+        test_fraction=0.125,
+    )
+
+
 def plan(settings: ModelComparisonSettings) -> list[FitRecipe]:
-    """Declare matched comparisons of target features and ranking objectives."""
+    """Compare models with and without information about words near the target."""
+    # Add the target measurements without changing the existing graph inputs.
     baseline = GraphFeatureSettings(
         landmarks=settings.landmarks, filtered_local=False, relation_histograms=True
     )
     enriched = baseline.model_copy(update={"target_neighbourhood": True})
+
+    # Compare tree sizes and test whether the word vectors help.
     recipes: list[FitRecipe] = []
     for name, spec, language, leaves in (
         (CONTROL_MODEL_NAME, baseline, True, 31),
@@ -257,44 +286,32 @@ def plan(settings: ModelComparisonSettings) -> list[FitRecipe]:
         ("boost-target-wide", enriched, True, 63),
         ("boost-target-graph-only", enriched, False, 31),
     ):
-        data = TrainingDataSettings(
-            path=settings.root / "data/training/dataset.pt",
-            examples_path=settings.root / "data/training/examples.pt",
-            structural_path=settings.root / "data/training" / spec.dataset_filename,
-            split_seed=4139,
-            validation_fraction=0.125,
-            test_fraction=0.125,
-        )
         recipes.append(
             FitRecipe(
                 hypothesis="Matched target-neighbourhood comparison.",
                 features=spec,
                 settings=ClassicalModelTrainingSettings(
-                    data=data,
+                    data=training_data(settings.root, spec),
                     output_dir=settings.root / "fits" / name,
                     language=language,
                     leaves=leaves,
                 ),
             )
         )
+
+    # The neural models use the graph alone. Only the last one also learns
+    # which legal moves to prefer when several are available.
     for name, spec, ranking in (
         ("neural-control", baseline, 0),
         ("neural-target", enriched, 0),
         ("neural-target-ranking", enriched, 1),
     ):
-        data = recipes[0].settings.data.model_copy(
-            update={
-                "structural_path": settings.root
-                / "data/training"
-                / spec.dataset_filename
-            }
-        )
         recipes.append(
             FitRecipe(
                 hypothesis="Isolate target evidence and legal-move ranking while retaining calibrated costs.",
                 features=spec,
                 settings=ExperimentSettings(
-                    data=data,
+                    data=training_data(settings.root, spec),
                     model=ResidualMLPSettings(
                         features=FeatureInputSettings(
                             language=False, graph_feature_count=spec.column_count
@@ -312,23 +329,25 @@ def plan(settings: ModelComparisonSettings) -> list[FitRecipe]:
 
 
 def launch(settings: ModelComparisonSettings) -> None:
-    """Fit controls and targeted candidates, select on development data, then assess fresh rules/targets."""
+    """Prepare a single data split or run the comparison through model export."""
     if settings.mode == "prepare":
         prepare_partition(settings)
         return
+
+    # A restart may use a different number of workers or memory budget.
+    # Keep those choices out of the settings that must match the earlier run.
     root = settings.root
     root.mkdir(parents=True, exist_ok=True)
+    worker_fields = ExperimentWorkerSettings.model_fields.keys() - {"root"}
     freeze_json(
         root / "settings.json",
-        settings.model_dump_json(
-            indent=2, exclude={"workers", "reserve_memory_mib", "worker_memory_mib"}
-        ),
+        settings.model_dump_json(indent=2, exclude=worker_fields),
     )
     (root / "execution.json").write_text(
-        settings.model_dump_json(
-            indent=2, include={"workers", "reserve_memory_mib", "worker_memory_mib"}
-        )
+        settings.model_dump_json(indent=2, include=worker_fields)
     )
+
+    # Share the prepared tables so that every model uses the same word numbers.
     data = root / "data"
     data.mkdir(exist_ok=True)
     if not (data / "tables").exists():
@@ -337,7 +356,7 @@ def launch(settings: ModelComparisonSettings) -> None:
         )
     shutil.copyfile(settings.dataset / "inputs.json", data / "inputs.json")
 
-    # Prepare feature sidecars in separate processes to release memory between stages.
+    # Each process exits after writing one set of extra measurements, freeing its memory.
     import subprocess
 
     for stage in ("training", "validation", "test"):
@@ -357,6 +376,8 @@ def launch(settings: ModelComparisonSettings) -> None:
         root / "plan.json",
         json.dumps([recipe.model_dump(mode="json") for recipe in recipes], indent=2),
     )
+
+    # Compare every model under the same rules for choosing which word to try next.
     policies = SearchPolicies(
         regular=SearchPolicy(heuristic_weight=8),
         collide=CollideSearchPolicy(ordering="uniform_cost", alternate_lanes=True),
@@ -367,6 +388,9 @@ def launch(settings: ModelComparisonSettings) -> None:
     ]
     prediction_report(candidates, root, 1, root / "development-predictions")
     summary = assess(candidates, settings, 1, "development-routes", limit=24)
+
+    # Only fitted candidates can advance. Rank by success, then extra moves,
+    # then the time within which 95% of queries finished.
     eligible = summary.filter(
         pl.col("model").is_in([candidate.directory.name for candidate in candidates])
     )
@@ -396,9 +420,9 @@ def launch(settings: ModelComparisonSettings) -> None:
     # New target words and previously unsampled rule combinations prevent reusing exposed final outcomes.
     fresh = root / "fresh"
     source_settings = RouteExampleSettings(
-        graph_dir=settings.inputs / "resources/graph",
-        embeddings=settings.inputs / "resources/vertex_embeddings.npy",
-        background_dir=settings.inputs / "data",
+        graph_dir=settings.inputs / GRAPH_DIRECTORY,
+        embeddings=settings.inputs / WORD_VECTORS,
+        background_dir=settings.inputs / BACKGROUND_DIRECTORY,
         output_dir=fresh,
         shared_tables=data / "tables",
         landmarks=settings.landmarks,
@@ -415,7 +439,7 @@ def launch(settings: ModelComparisonSettings) -> None:
         for case in json.loads((data / "inputs.json").read_text())["cases"]
     ]
     rules = [
-        case.model_copy(update={"target_count": 96})
+        case.model_copy(update={"target_count": source_settings.goals})
         for case in rule_cases(source_settings)
         if case.stage == "test" and case.constraints not in prior
     ]
@@ -432,7 +456,7 @@ def launch(settings: ModelComparisonSettings) -> None:
         settings, source_settings.model_copy(update={"rules_path": rules_path}), rules
     )
 
-    # Reuse the same preparation entry point for current-layout fresh labels and sidecars.
+    # The new examples need the same measurements as the original test set.
     destination = root / "fresh-prepared"
     (destination / "data").mkdir(parents=True, exist_ok=True)
     (destination / "data/tables").symlink_to(data / "tables", target_is_directory=True)
@@ -451,7 +475,7 @@ def launch(settings: ModelComparisonSettings) -> None:
     benchmark_compact(
         root / "fresh-routes/queries.parquet",
         {case.identifier: case.constraints for case in rules},
-        source_settings.graph_dir / "nodes.parquet",
+        source_settings.graph_dir / GRAPH_NODES_FILENAME,
         data / "tables",
         root / "compact-queries.parquet",
     )
@@ -462,9 +486,8 @@ def launch(settings: ModelComparisonSettings) -> None:
     for candidate in selected:
         export_candidate(
             candidate,
-            settings.inputs,
-            root / "data/tables",
-            policies,
+            source_settings.graph_dir,
+            data / "tables",
             root / "serving-candidates" / candidate.directory.name,
         )
     (root / "complete.json").write_text(

@@ -1,4 +1,8 @@
-"""Execute frozen fit recipes and package selected models with their required assets."""
+"""Train each model in a separate process and package the selected models.
+
+The package records how to search with that model and which graph files it
+needs. Creating the package leaves the running search API unchanged.
+"""
 
 import json
 import os
@@ -8,7 +12,10 @@ import sys
 import time
 from pathlib import Path
 
-from search_agent.search.contracts import SearchPolicies
+from search_agent.search.graph.artifacts import (
+    GRAPH_IDENTITY_FILENAME,
+    GRAPH_NODES_FILENAME,
+)
 
 from ..artifacts import (
     freeze_json,
@@ -35,6 +42,8 @@ def execute(recipe: FitRecipe, root: Path) -> EvaluationCandidate:
         root / "recipes" / f"{recipe.settings.output_dir.parent.name}-{name}.json"
     )
     freeze_json(recipe_path, recipe.model_dump_json(indent=2))
+
+    # Keep training output in the model's log, including errors from failed runs.
     started = time.monotonic()
     print(f"Starting {name}", flush=True)
     with (root / f"{name}.log").open("a") as log:
@@ -50,6 +59,8 @@ def execute(recipe: FitRecipe, root: Path) -> EvaluationCandidate:
             stderr=subprocess.STDOUT,
             check=False,
         )
+
+    # Record failures before raising so the run history includes unsuccessful fits.
     report = {
         "trial": name,
         "seconds": time.monotonic() - started,
@@ -64,44 +75,38 @@ def execute(recipe: FitRecipe, root: Path) -> EvaluationCandidate:
 
 def export_candidate(
     candidate: EvaluationCandidate,
-    inputs: Path,
+    graph_dir: Path,
     tables_source: Path,
-    policies: SearchPolicies,
     output: Path,
 ) -> None:
-    """Package one fixed-seed candidate with general assets, never a rule catalogue."""
-    # Package one network with the word mapping and shared tables it consumes.
+    """Save a model with the search settings it used during assessment.
+
+    Copy the model and vocabulary. Hard-link the larger tables, which must
+    be on the same filesystem as the output and stay unchanged after export.
+    """
+    # The word numbers in the model's tables refer to this particular vocabulary.
     output.mkdir(parents=True, exist_ok=True)
     model_filename = "model" + candidate.weights.suffix
     shutil.copyfile(candidate.directory / candidate.weights, output / model_filename)
-    shutil.copyfile(
-        inputs / "resources/graph/nodes.parquet",
-        output / "nodes.parquet",
-    )
-    shutil.copyfile(inputs / "resources/graph/graph.json", output / "graph.json")
+    for filename in (GRAPH_NODES_FILENAME, GRAPH_IDENTITY_FILENAME):
+        shutil.copyfile(graph_dir / filename, output / filename)
+
+    # Skip optional tables when the model never reads those measurements.
     tables = output / "tables"
     if not tables.exists():
+        features = candidate.features
+        unused_tables: list[str] = []
+        if not features or not features.relation_histograms:
+            unused_tables.append("relations")
+        if not features or not features.witness_references:
+            unused_tables.append("paths")
         shutil.copytree(
             tables_source,
             tables,
             copy_function=os.link,
-            ignore=shutil.ignore_patterns(
-                *(
-                    ["relations"]
-                    if not (
-                        candidate.features and candidate.features.relation_histograms
-                    )
-                    else []
-                ),
-                *(
-                    ["paths"]
-                    if not (
-                        candidate.features and candidate.features.witness_references
-                    )
-                    else []
-                ),
-            ),
+            ignore=shutil.ignore_patterns(*unused_tables),
         )
+
     # Fingerprint numerical assets so serving detects changed or incomplete downloads.
     files = tuple(
         SavedFile(path=path.relative_to(output), sha256=sha256_file(path))
@@ -113,15 +118,14 @@ def export_candidate(
             path=Path(model_filename), sha256=sha256_file(output / model_filename)
         ),
         nodes=SavedFile(
-            path=Path("nodes.parquet"), sha256=sha256_file(output / "nodes.parquet")
+            path=Path(GRAPH_NODES_FILENAME),
+            sha256=sha256_file(output / GRAPH_NODES_FILENAME),
         ),
         tables=files,
         features=candidate.features,
-        search=policies,
+        search=candidate.search,
     )
     (output / "serving.json").write_text(manifest.model_dump_json(indent=2))
     for filename in ("config.json", "identity.json"):
         shutil.copyfile(candidate.directory / filename, output / filename)
-    (output / "inference.json").write_text(
-        candidate.model_copy(update={"search": policies}).model_dump_json(indent=2)
-    )
+    (output / "inference.json").write_text(candidate.model_dump_json(indent=2))

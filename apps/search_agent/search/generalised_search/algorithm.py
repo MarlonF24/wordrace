@@ -1,8 +1,10 @@
-"""Constrained traversal with injectable readers for dictionary graph neighbours.
+"""Find a route by growing paths until they reach a common word.
 
-Traversal generators yield solutions whenever a cheaper route is discovered.
-The shared runner enforces their execution limits and retains the latest solution
-when its expansion allowance or timeout ends.
+Each side of the search has a reader that lists possible steps and a
+scorer that ranks the paths worth trying next. We check for a meeting
+as soon as we find a path to a word the other side has reached. The
+first meeting can take more moves than a later one, so keep the cheapest
+answer found before time or the allowed number of expansions runs out.
 """
 
 from __future__ import annotations
@@ -202,11 +204,11 @@ class GeneralisedShortestPathSearch:
         max_solutions: PositiveInt | None = None,
         solution_callback: Callable[[], None] | None = None,
     ) -> GeneralisedShortestPathSearch:
-        """Expand only the start_frontier lane, meeting the stationary target_frontier when it is reached.
+        """Follow links from the start until a path reaches the target.
 
-        The unused target_frontier reader is the same callable. No reverse lookup or
-        target_frontier-side scoring is performed. Queue scores declared as lower bounds
-        can prune continuations after a cheaper route is found.
+        The target stays in the list of known words on the other side.
+        We never read or score links from that side. This makes one-way
+        search possible when the dictionary provides only outgoing links.
         """
         return cls(
             scorer,
@@ -235,11 +237,11 @@ class GeneralisedShortestPathSearch:
         max_solutions: PositiveInt | None = None,
         solution_callback: Callable[[], None] | None = None,
     ) -> GeneralisedShortestPathSearch:
-        """Follow successors from both roots, retaining cheaper common-word meetings.
+        """Follow outgoing links from either end until both paths share a word.
 
-        alternate_lanes selects turn-taking rather than comparing queue scores.
-        Other limits have the same meaning as the constructor, including a
-        exclusive combined max_cost and independent max_lane_cost caps.
+        Set alternate_lanes to take turns while both sides have work.
+        Otherwise the lower queue score goes first. A valid pair must cost
+        less than max_cost in total and less than max_lane_cost on each side.
         """
         selection = (
             FrontierSelection.ALTERNATE
@@ -273,7 +275,7 @@ class GeneralisedShortestPathSearch:
         max_solutions: PositiveInt | None = None,
         solution_callback: Callable[[], None] | None = None,
     ) -> GeneralisedShortestPathSearch:
-        """Follow successors and predecessors, using score ordering and retaining improvements.
+        """Follow clicks from the start and look for possible previous words from the target.
 
         Both readers must describe the same graph and legal-link rules. Scores
         guide ordering; declared lower bounds can also prune work because each
@@ -306,7 +308,7 @@ class GeneralisedShortestPathSearch:
         max_solutions: PositiveInt | None = None,
         solution_callback: Callable[[], None] | None = None,
     ) -> GeneralisedShortestPathSearch:
-        """Configure forward/reverse uniform-cost search with automatic cost-bound pruning.
+        """Explore the cheapest paths first on each side of a regular search.
 
         The default work estimates count queued words. Pass array readers'
         estimate_work methods to compare stored relations instead. batch_size
@@ -642,12 +644,17 @@ class GeneralisedShortestPathSearch:
         *,
         timeout_seconds: NonNegativeFloat = math.inf,
     ) -> MeetingResult | None:
-        """Return neutral meeting paths in the directions supplied by the caller.
+        """Return the cheapest meeting found, or None if the search found none.
 
-        Words are normalized by LookupWord. max_expansions counts neighbour reads
-        across both lanes. timeout_seconds is cooperative. None means no answer
-        was found within these limits, rather than a proof of unreachability.
-        The traversal timeout starts after reader and scorer preparation.
+        Each path starts at its own endpoint, converted to lowercase. The
+        target path follows the target reader's direction. Use regular_result()
+        to join a backwards path to the forward one, or collide_result() to
+        keep two forward paths.
+
+        Reading links for one word uses one expansion, even if it has no
+        neighbours. Both sides share max_expansions. The timer starts after
+        preparing the readers and scorers. Work between checks can take the
+        search past timeout_seconds. Either limit can hide a better route.
         """
         meeting = await self._search_meeting(
             start, target, edge_constraints, max_expansions, timeout_seconds

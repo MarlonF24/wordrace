@@ -48,9 +48,6 @@ from search_agent.search.generalised_search.scoring import UniformCostScorer
 from ..serving.config import (
     ServingManifest,
 )
-from ..serving.predictor import (
-    LearnedCostPredictor,
-)
 
 logger = logging.getLogger(__name__)
 """Logger for messages emitted by this module."""
@@ -286,14 +283,9 @@ async def measure(settings: ProductionSettings) -> None:
 
             operation = collide_operation
         case "learned-database" | "learned-snapshot":
-            predictor = LearnedCostPredictor.load(
-                settings.manifest, torch.device("cpu")
-            )
+            # Keep the model and its search settings fixed while comparing link sources.
             algorithm = build_learned_search(
-                predictor,
-                ServingManifest.model_validate_json(
-                    settings.manifest.read_text()
-                ).search,
+                settings.manifest,
                 link_lookup=snapshot.outgoing
                 if settings.method == "learned-snapshot"
                 else None,

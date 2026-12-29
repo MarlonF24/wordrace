@@ -3,11 +3,8 @@ import { Collapsible, CollapsibleTrigger, CollapsibleContent } from '@/component
 import { ChevronDown } from 'lucide-react';
 import { RichTextRenderer } from './rich-text-renderer';
 
-import { type SelectableSenseLexicalKey, type WordRecord, OBJECT_FIELDS_TO_PRINT } from '@/lib/db/dictionary/types';
-
-import { type GlossNode, type SelectableLexicalFields } from '@/lib/db/dictionary';
-
-import { LexicalFieldBadge } from './lexical-field-display';
+import type { GlossNode, WordRecord } from '@/lib/db/dictionary/types';
+import { SectionItems } from './lexical-field-display';
 import { PosBadge } from './pos-badge';
 
 /**
@@ -97,13 +94,11 @@ function GlossNodeDisplay({
     else if (depth === 1) marker = `${String.fromCharCode(97 + (index % 26))}.`;
     else marker = '•';
 
-    type NonGlossSelectableLexicalKey = Exclude<SelectableSenseLexicalKey, 'glosses'>;
-
-    // Hide absent/empty extra values while leaving the definition segment separate.
-    const nonGlossLexicalFieldEntries = Object.entries(node.lexicalFields).filter(
-        ([k, v]) => k !== 'glosses' && v && (!Array.isArray(v) || v.length > 0)
-    ) as [NonGlossSelectableLexicalKey, SelectableLexicalFields[NonGlossSelectableLexicalKey]][];
-    const hasNonGlossLexicalFields = nonGlossLexicalFieldEntries.length > 0;
+    // Definitions stay visible. Offer the expandable list only when a
+    // different section on this meaning has at least one item to show.
+    const { glosses, ...otherSections } = node.lexicalFields;
+    const sectionNames = Object.keys(otherSections) as (keyof typeof otherSections)[];
+    const visibleSections = sectionNames.filter((section) => otherSections[section]?.length);
 
     return (
         <li className={cn('flex flex-col gap-1', !isTopLevel && 'mt-1')}>
@@ -116,7 +111,7 @@ function GlossNodeDisplay({
                 >
                     {marker}
                 </span>
-                {node.lexicalFields.glosses && (
+                {glosses && (
                     <div
                         className={cn(
                             'leading-relaxed whitespace-pre-wrap flex-1',
@@ -124,14 +119,14 @@ function GlossNodeDisplay({
                         )}
                     >
                         <RichTextRenderer
-                            tokens={node.lexicalFields.glosses}
+                            tokens={glosses}
                             side={side}
                         />
                     </div>
                 )}
             </div>
 
-            {hasNonGlossLexicalFields && (
+            {visibleSections.length > 0 && (
                 <div className={cn('mt-2', isTopLevel ? 'ml-8' : 'ml-6')}>
                     <Collapsible className="group/collapsible bg-muted/20 border-border/50 rounded-md border w-fit data-[state=open]:w-full transition-all duration-300">
                         <CollapsibleTrigger className="flex w-full items-center justify-between p-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors group">
@@ -139,31 +134,14 @@ function GlossNodeDisplay({
                             <ChevronDown className="h-4 w-4 ml-2 group-data-[state=open]:rotate-180 transition-transform" />
                         </CollapsibleTrigger>
                         <CollapsibleContent className="p-3 space-y-3 border-t border-border/50 text-sm">
-                            {nonGlossLexicalFieldEntries.map(([key, fieldValue]) => {
-                                const fieldKey = key as Exclude<SelectableSenseLexicalKey, 'glosses'>;
-
-                                const printKeys = OBJECT_FIELDS_TO_PRINT[fieldKey] || [];
-
-                                const items = Array.isArray(fieldValue) ? fieldValue : [fieldValue];
-
-                                return (
-                                    <div key={key} className="space-y-1">
-                                        <div className="text-xs font-bold text-muted-foreground uppercase">{key}:</div>
-                                        <div className="flex flex-wrap gap-1.5">
-                                            {items.map((item, itemIdx) => {
-                                                // Read only the printable properties configured for this dictionary field.
-                                                return (printKeys as (keyof typeof item)[]).map((pk) => (
-                                                    <LexicalFieldBadge
-                                                        key={`${itemIdx}-${pk}`}
-                                                        tokens={item[pk]}
-                                                        side={side}
-                                                    />
-                                                ));
-                                            })}
-                                        </div>
+                            {visibleSections.map((section) => (
+                                <div key={section} className="space-y-1">
+                                    <div className="text-xs font-bold text-muted-foreground uppercase">{section}:</div>
+                                    <div className="flex flex-wrap gap-1.5">
+                                        <SectionItems section={section} items={otherSections[section] ?? []} side={side} />
                                     </div>
-                                );
-                            })}
+                                </div>
+                            ))}
                         </CollapsibleContent>
                     </Collapsible>
                 </div>

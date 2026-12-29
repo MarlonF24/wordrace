@@ -1,4 +1,11 @@
-"""Evaluate general models on new targets, unseen masks and actual two-lane searches."""
+"""Compare models on the same word pairs and game rules.
+
+Use prediction_report to check estimated route costs and reachability.
+Use route_report to run actual searches and see how often each model
+helps find a route within the budget. A model can predict costs accurately
+and still explore the wrong words first. For the timing of one search,
+see search_execution.search_case.
+"""
 
 from __future__ import annotations
 
@@ -543,8 +550,19 @@ def route_report(
 
 
 def write_route_report(results: pl.DataFrame, output: Path) -> pl.DataFrame:
-    """Write equal-rule summaries and plots from checked per-query results."""
+    """Save individual searches and summarize how well each model found routes.
+
+    queries.parquet keeps every query. The CSVs compare pairs known to be
+    connected, including failed attempts. by-case.csv describes each set
+    of rules. summary.csv averages those results with equal weight per case.
+
+    For example, if the 95th percentile times are 20 ms and 80 ms, p95_ms
+    in the summary is 50 ms even if one case has ten times as many queries.
+    """
+    # Keep unreachable examples for diagnosis even though they cannot be solved.
     results.write_parquet(output / "queries.parquet")
+
+    # Failures still take time. Only successful routes have a number of extra moves.
     grouped = (
         results.filter(pl.col("reachable"))
         .group_by("model", "scope", "mode", "case")
@@ -558,6 +576,8 @@ def write_route_report(results: pl.DataFrame, output: Path) -> pl.DataFrame:
         )
     )
     grouped.write_csv(output / "by-case.csv")
+
+    # Give each rule case equal influence, even when few pairs are reachable.
     summary = (
         grouped.group_by("model", "scope", "mode")
         .agg(
@@ -576,7 +596,7 @@ def write_route_report(results: pl.DataFrame, output: Path) -> pl.DataFrame:
 
 
 def plot_searches(cases: pl.DataFrame, path: Path) -> None:
-    """Show search success variation across rule cases and mean CPU latency per model.
+    """Plot success rates across rules against the mean of their 95th percentile times.
 
     Error bars span the 10th to 90th percentiles across rule cases. They describe
     variation between settings, rather than confidence in a population mean.

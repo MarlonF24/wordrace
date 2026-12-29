@@ -1,9 +1,10 @@
-"""Verify snapshot identity and joint-tag traversal independently of embeddings."""
+"""Check that search follows the right words and rules after a graph export."""
 
 import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
 import polars as pl
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,13 +15,17 @@ from search_agent.search.generalised_search.link_lookup.array_lookup import Arra
 from search_agent.search.generalised_search.link_lookup.database_lookup import (
     DatabaseLinkLookup,
 )
-from search_agent.search.graph.adjacency import prepare_tagged_edges
+from search_agent.search.graph.adjacency import allowed_tags, prepare_tagged_edges
 from search_agent.search.graph.artifacts import GraphIdentity
-from search_agent.search.graph.export import graph_edge_query, graph_node_query
+from search_agent.search.graph.export import (
+    compact_command,
+    graph_edge_query,
+    graph_node_query,
+)
 
 
 def graph_fixture(directory: Path) -> tuple[Path, GraphIdentity]:
-    """Store duplicate relations and an isolated vertex in one identified snapshot."""
+    """Write two identical definition links, one synonym link and a word with no links."""
     directory.mkdir()
     pl.DataFrame({"node_id": [0, 1, 2], "word": ["a", "b", "isolated"]}).write_parquet(
         directory / "nodes.parquet"
@@ -50,7 +55,7 @@ def graph_fixture(directory: Path) -> tuple[Path, GraphIdentity]:
 def test_arrays_follow_all_directions_without_combining_relation_labels(
     tmp_path: Path,
 ) -> None:
-    """Direction inversion and union preserve labels, deduplication, and isolated words."""
+    """Find a → b in either direction without combining rules from separate occurrences."""
     directory, _ = graph_fixture(tmp_path / "graph")
     graph = ArrayGraph.load(directory / "nodes.parquet", directory / "tagged")
     rules = EdgeConstraints(
@@ -59,7 +64,7 @@ def test_arrays_follow_all_directions_without_combining_relation_labels(
     )
 
     async def check() -> None:
-        """Verify direction changes preserve each relation's joint field and POS labels."""
+        """The noun in the definition allows a move even when we look up its source."""
         outgoing = await graph.outgoing.bind_constraints(rules)(["a", "b", "isolated"])
         incoming = await graph.incoming.bind_constraints(rules)(["a", "b"])
         union = await graph.bidirectional.bind_constraints(rules)(["a", "b"])
@@ -68,6 +73,8 @@ def test_arrays_follow_all_directions_without_combining_relation_labels(
         assert [edge.target for edge in incoming["b"]] == ["a"]
         assert [edge.target for edge in union["a"]] == ["b"]
         assert [edge.target for edge in union["b"]] == ["a"]
+
+        # The verb occurs only in synonyms. Allowing verbs in definitions gives no moves.
         mismatched = rules.model_copy(
             update={"available_pos": frozenset({WinkPosTag.VERB})}
         )
@@ -76,8 +83,29 @@ def test_arrays_follow_all_directions_without_combining_relation_labels(
     asyncio.run(check())
 
 
+def test_compact_export_preserves_word_ids_and_counts_distinct_moves(
+    tmp_path: Path,
+) -> None:
+    """Load a fresh build and count one move even when several occurrences qualify."""
+    # Prepare a separate copy just as an operator would before switching graphs.
+    source, identity = graph_fixture(tmp_path / "source")
+    destination = tmp_path / "compact"
+    compact_command(source, destination)
+    graph = ArrayGraph.load_compact(destination)
+    assert graph.identity == identity
+
+    # Ask for a repeated word, a missing word and an isolated word in the same batch.
+    adjacency = graph.outgoing.adjacencies[0]
+    counts = adjacency.degree(np.array([0, -1, 0, 2]), allowed_tags(EdgeConstraints()))
+    assert counts.tolist() == [1, 0, 1, 0]
+
+    # Rebuilding in place could mix word IDs and links while the API reads them.
+    with pytest.raises(ValueError, match="new or empty"):
+        compact_command(source, destination)
+
+
 def test_equal_sized_different_node_mapping_is_rejected(tmp_path: Path) -> None:
-    """Matching array lengths cannot authorize exchanging word identities."""
+    """Reject links after two words exchange IDs, even if the word count stays the same."""
     directory, _ = graph_fixture(tmp_path / "graph")
     pl.DataFrame({"node_id": [0, 1, 2], "word": ["b", "a", "isolated"]}).write_parquet(
         directory / "nodes.parquet"
@@ -96,7 +124,7 @@ def test_export_selects_vocabulary_without_embedding_dependency() -> None:
 
 
 def test_database_lowercases_tokens_without_enforcing_snapshot_membership() -> None:
-    """Case variants collapse while live token coverage remains broader than the export."""
+    """Keep one copy of each spelling, including words absent from the saved graph."""
     session = AsyncMock(spec=AsyncSession)
     result = MagicMock()
     result.__iter__.return_value = [

@@ -1,7 +1,8 @@
-"""Define fixed-target heuristic contracts independently of implementations.
+"""Estimate the cost of reaching a target from each word that search discovers.
 
-A heuristic estimates path-independent remaining cost between words under fixed
-lookup constraints. Scorers combine those estimates with live search context.
+For example, after a player clicks “pet”, search can ask how many moves
+might remain from “pet” to “cat”. A heuristic answers that question without
+counting the moves already spent getting to “pet”.
 """
 
 from collections.abc import Awaitable, Callable, Collection
@@ -14,11 +15,12 @@ type WordScores = dict[LookupWord, float]
 
 
 class BoundHeuristic(Protocol):
-    """Estimate remaining costs to a fixed target, with explicit bound promises.
+    """Estimate costs for one target and one set of rules, chosen by bind_target.
 
-    Signed estimates and infinity are allowed for ordering. The true remaining
-    cost is zero at the target. Admissibility and consistency are implementation
-    promises about these fixed traversal rules, not properties established by training.
+    Search can use any estimate to decide which word to try first, including
+    a negative number or infinity. Skipping paths on the strength of an
+    estimate requires a guarantee about its accuracy. The two properties
+    below describe what the implementation can guarantee for these rules.
     """
 
     async def __call__(self, words: Collection[LookupWord]) -> WordScores:
@@ -27,28 +29,36 @@ class BoundHeuristic(Protocol):
 
     @property
     def is_admissible(self) -> bool:
-        """Whether every estimate is at most the true shortest remaining cost."""
+        """Can we rely on every estimate being at most the cheapest remaining cost?
+
+        If the best route takes three unit-cost moves, 2 and 3 are allowed
+        estimates. An estimate of 4 would break this guarantee.
+        """
         return False
 
     @property
     def is_consistent(self) -> bool:
-        """Whether h(n) <= edge_cost(n,m) + h(m) for every permitted edge."""
+        """Can the estimate drop by at most the cost of each legal move?
+
+        For a move costing 1, dropping from 4 to 2 breaks this guarantee.
+        In general, h(n) <= edge_cost(n,m) + h(m) for every permitted link.
+        """
         return False
 
 
 @runtime_checkable
 class Heuristic(Protocol):
-    """Prepare path-independent h(source_word, target_word) for fixed lookup rules."""
+    """Choose the destination and allowed moves before scoring groups of words."""
 
     async def bind_target(
         self, target: LookupWord, constraints: LinkLookupConstraints
     ) -> BoundHeuristic:
-        """Prepare reusable target inputs; return a batch estimator for source words."""
+        """Return a function that estimates the cost from each supplied word to target."""
         ...
 
 
 class CallableHeuristic(BoundHeuristic):
-    """Attach bound promises to one prepared async word-scoring callable."""
+    """Keep the scoring function and its guarantees together for one search."""
 
     def __init__(
         self,
@@ -57,11 +67,11 @@ class CallableHeuristic(BoundHeuristic):
         is_admissible: bool = False,
         is_consistent: bool = False,
     ) -> None:
-        """Retain a prepared estimator and its declared mathematical guarantees.
+        """Use score_words to estimate a cost for every requested word.
 
-        score_words must return an estimate for every requested word. The guarantee
-        flags describe this callable under its bound target and lookup rules; they
-        are supplied by its implementation rather than inferred from its outputs."""
+        Set the flags only for guarantees the function satisfies across all
+        allowed words. Search relies on them without checking the estimates.
+        """
         self.score_words = score_words
         """Asynchronous word scorer already prepared for its target and rules."""
         self._is_admissible, self._is_consistent = is_admissible, is_consistent

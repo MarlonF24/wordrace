@@ -1,4 +1,9 @@
-"""Define shared input columns, cost-label conventions and saved input schemas."""
+"""Define the order and meaning of the numbers that describe one word pair.
+
+Training and prediction must put each value in the same column. A model
+can accept a row of the right length even when two columns have swapped
+meanings, so we save the layout along with the inputs.
+"""
 
 from __future__ import annotations
 

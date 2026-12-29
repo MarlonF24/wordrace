@@ -1,8 +1,8 @@
-"""Prepare queue-priority functions from both live frontier views.
+"""Decide which paths to explore first on one side of a search.
 
-Scoring determines ordering, while the algorithm calculates solution bounds and interprets meeting
-semantics. Uninformed scoring describes a semantic promise to ignore domain state;
-only the narrower path-metrics helper restricts its formula to cost and depth.
+A scorer can inspect both sides through FrontierView. Lower scores go
+first. The algorithm decides whether a score also proves that extending
+a path cannot improve the best route found so far.
 """
 
 from abc import ABC, abstractmethod

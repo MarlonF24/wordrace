@@ -1,4 +1,9 @@
-"""Bind shared tagged graph arrays to one traversal direction and request rules."""
+"""Look up legal moves in the saved graph without querying PostgreSQL.
+
+ArrayGraph.load_compact opens the directory built by the compact command. Choose outgoing to follow a click,
+incoming to find words that lead here, or bidirectional to allow either.
+Call bind_constraints with the game rules to reuse that choice for a search.
+"""
 
 from __future__ import annotations
 
@@ -18,7 +23,11 @@ from search_agent.search.graph.adjacency import (
     TaggedNeighbours,
     allowed_tags,
 )
-from search_agent.search.graph.artifacts import GraphIdentity
+from search_agent.search.graph.artifacts import (
+    GRAPH_NODES_FILENAME,
+    GRAPH_TAGGED_DIRECTORY,
+    GraphIdentity,
+)
 
 from ..contracts import SearchLink
 from ..frontier import BoundLinkLookup, LinkBatch
@@ -26,7 +35,7 @@ from .contracts import LinkLookup
 
 
 class BoundArrayLinkLookup(BoundLinkLookup):
-    """Read unique neighbors under a precomputed immutable rule mask."""
+    """List each reachable word once using the rules chosen for this search."""
 
     def __init__(
         self, lookup: ArrayLinkLookup, constraints: LinkLookupConstraints
@@ -51,17 +60,12 @@ class BoundArrayLinkLookup(BoundLinkLookup):
                 result[word] = ()
                 continue
 
-            # Each selected direction retains original labels before neighbor union.
+            # A word may be reachable in both directions. Return one move for it.
             target_words: set[str] = set()
             for adjacency in self.lookup.adjacencies:
-                section = slice(
-                    adjacency.offsets[vertex], adjacency.offsets[vertex + 1]
-                )
-                selected = adjacency.neighbours[section][
-                    self.permitted[adjacency.tags[section]]
-                ]
+                neighbours = adjacency.allowed_neighbours(vertex, self.permitted)
                 target_words.update(
-                    self.lookup.words[int(target)] for target in np.unique(selected)
+                    self.lookup.words[int(target)] for target in neighbours
                 )
             result[word] = tuple(SearchLink(target) for target in sorted(target_words))
         return result
@@ -88,12 +92,17 @@ class ArrayLinkLookup(LinkLookup):
         direction: Direction attached to every bound lookup's constraints."""
 
     def bind_constraints(self, rules: EdgeConstraints) -> BoundArrayLinkLookup:
+        """Choose the allowed link codes once for all batches in this search."""
         return BoundArrayLinkLookup(
             self, LinkLookupConstraints.from_rules(rules, self.direction)
         )
 
     def estimate_work(self, words: Collection[str]) -> int:
-        """Estimate inspected tagged relations, including both scans for their union."""
+        """Count the links we would inspect before filtering by the game rules.
+
+        A word with many links costs more to read even if few are allowed.
+        The search uses this count to choose which side to explore next.
+        """
         return sum(
             int(adjacency.offsets[vertex + 1] - adjacency.offsets[vertex])
             for word in words
@@ -103,11 +112,10 @@ class ArrayLinkLookup(LinkLookup):
 
 
 class ArrayGraph:
-    """Share node identities and three direction-configured lookup factories.
+    """Look up words by number and follow links in either direction.
 
-    identity identifies the raw graph used to construct both adjacency directions.
-    Rule binding creates only a small mask and reader; the graph is not filtered
-    or copied per search request.
+    All searches share the same words and links. Each search picks which
+    kinds of links to follow, so changing the game rules needs no new graph.
     """
 
     def __init__(
@@ -135,9 +143,20 @@ class ArrayGraph:
         """Reader allowing both directions of each original link."""
 
     @classmethod
+    def load_compact(cls, directory: Path) -> ArrayGraph:
+        """Open the graph that the compact command prepared for the search API."""
+        return cls.load(
+            directory / GRAPH_NODES_FILENAME, directory / GRAPH_TAGGED_DIRECTORY
+        )
+
+    @classmethod
     def load(cls, nodes_path: Path, adjacency_dir: Path) -> ArrayGraph:
-        """Load nodes and arrays only when their required graph identities match."""
-        # Matching counts cannot establish that vertex IDs refer to the same words.
+        """Read the word list and links, which experiments may store separately.
+
+        Reject links built from a different graph. Otherwise the same number
+        could refer to one word in the list and another in the links.
+        """
+        # Check the word list against graph.json before trusting it to describe the links.
         identity = GraphIdentity.read(nodes_path.parent)
         nodes = identity.verify_nodes(nodes_path)
         if TaggedAdjacencyLayout.read(adjacency_dir).graph != identity:

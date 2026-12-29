@@ -2,7 +2,6 @@ import type { Metadata } from "next";
 import { Space_Grotesk, Manrope } from "next/font/google";
 import { getPlayerIdFromCookie } from "@/lib/server/player-cookie";
 import { DATA_DB } from "@/lib/db";
-import { PlayerProvider } from "@/components/context/player";
 
 import "./globals.css";
 
@@ -24,15 +23,9 @@ export const metadata: Metadata = {
 };
 
 /**
- * Load the cookie-identified player and supply it to all application pages.
- *
- * Create the database player row only when this cookie identity has none. The
- * proxy assigns the cookie; this layout provides the resulting full player row.
- *
- * @param props - App Router layout content.
- * @param props.children - Page/layout content rendered inside PlayerProvider.
- * @returns The HTML document, shared header, and player-aware application content.
- * @throws Error when getPlayerIdFromCookie cannot obtain the cookie identity.
+ * Register the anonymous player before rendering the start form or race.
+ * The proxy supplies the browser's player ID. The server reads it from the
+ * cookie again when the player starts a race or makes a move.
  */
 export default async function RootLayout({
   children,
@@ -40,16 +33,9 @@ export default async function RootLayout({
   children: React.ReactNode;
 }>) {
 
-  // Resolve the cookie identity, creating its database row only on the first visit.
+  // Concurrent first visits with the same cookie must create only one player.
   const playerId = await getPlayerIdFromCookie();
-
-  let player = await DATA_DB.db.query.playerTable.findFirst({where: {id: playerId}});
-  
-  if (!player) {
-    player = await DATA_DB.createPlayerAction(playerId);
-  }
-
-
+  await DATA_DB.ensurePlayerExists(playerId);
 
   return (
     <html lang="en">
@@ -61,9 +47,7 @@ export default async function RootLayout({
             <span className="text-2xl font-black tracking-tight uppercase">WordRace</span>
           </div>
         </header>
-        <PlayerProvider value={player}>
-          {children}
-        </PlayerProvider>
+        {children}
       </body>
     </html>
   );

@@ -1,28 +1,75 @@
-# Database Layer
+# What WordRace saves
 
-The database layer is split into dictionary data and live game data.
+PostgreSQL holds two kinds of information. The [dictionary](dictionary/README.md)
+is shared by all games. The [game tables](data/schema.ts) store which rules
+each race uses and how far each player has travelled.
 
-## Dictionary Data
+## One game, separate histories
 
-`dictionary/` owns the processed lexical source used to render records and to expose graph links. It contains the raw and processed dictionary schemas, the seed pipeline, domain types, and record filtering service.
+The `players` table records the ID assigned to a browser. Each `games` row
+contains the original words, mode and settings. A row in `game_player_link`
+connects one player to one game. The pair of IDs is unique.
 
-## Game Data
+[createGame](data/service.ts) checks that the player selected a section and that
+both starting words are usable. The game uses the first token of each input.
+When base forms are enabled, those tokens supply their base forms. The server
+inserts the game and its creator's two histories in one transaction. If either
+write fails, PostgreSQL keeps neither row.
 
-`data/` owns players, games, player-game links, and race history.
+Both histories start at the same time. In a normal game the target stays fixed.
+In Collide the player can extend either history. For example, after two clicks
+the histories could look like this.
 
-- `schema.ts`: Drizzle tables and generated fields for game state.
-- `service.ts`: domain operations for creating players, creating games, joining games, loading records for a game, and appending race steps.
-- `actions.ts`: server-action wrappers for client components.
-- `db.ts` and `relations.ts`: Drizzle client and relationship wiring.
+| Column | Words in order | Moves |
+| --- | --- | --- |
+| `startLinks` | dog → pet | 1 |
+| `targetLinks` | cat → pet | 1 |
 
-## Shared DB Utilities
+PostgreSQL compares the last words to calculate `found`. Both end at “pet”,
+so the race is complete. `linkCount` is 2. `durationMs` is the larger of the
+two elapsed times, each measured from the first to the latest word on that
+side. It excludes time spent looking at the finished race.
 
-- `pool.ts`: Postgres pool construction used by Drizzle clients.
-- `index.ts`: convenience exports for the two schema-specific modules.
+## Adding a game setting
 
-Game services validate dictionary records before inserting or appending race steps. This keeps UI clicks and direct server action calls on the same integrity path.
+If the player chooses a value and **Same Settings** should keep it, declare
+its column in `gameSettingColumns` in [the game schema](data/schema.ts).
+This also adds the field to `GameSettings` and tells `getGameSettings` to
+copy it when a player starts over. Supply its value on the
+[start form](../../app/start-game-form.tsx), apply the rule wherever it
+affects play and follow the migration instructions below.
 
-Games persist `availablePos` as a set-like JSON object of uppercase Wink tags.
-Normal mode enables every tag; collide mode excludes grammatical filler tags.
-Both endpoints and every appended race step are checked against the persisted
-set. Dictionary entry POS remains the separate Wiktionary source vocabulary.
+Keep values assigned to each new race on `gameTable` outside that group.
+For example, the browser can send the entire previous game when a player
+clicks **Same Settings**. A TypeScript type cannot remove its ID. The server
+copies just the chosen settings, then determines which parts of speech the
+mode allows. Because the insert leaves out `id` and `createdAt`, PostgreSQL
+assigns both values for the new race.
+
+## Which words can be played?
+
+The game stores each selection as a set of keys. For example, `{"glosses": true}`
+enables definitions. An unselected key is absent. `getEnabledKeys` reads the
+keys, so inserting a key with value `false` would still send it to search.
+
+The form separates sections by where they occur in a dictionary entry.
+PostgreSQL combines all three groups in `lexicalFields` for hint requests.
+The web application keeps the groups separate when filtering display text.
+
+[addRaceStep](data/service.ts) uses `availablePos` to check how the clicked word
+is used in its sentence. It then asks [getWordRecord](dictionary/service.ts)
+whether the destination has at least one selected section. A successful move
+appends a word and timestamp to this player's chosen history. A failed
+dictionary lookup returns a message through [the server action](data/actions.ts).
+
+## Where to make changes
+
+- [Game schema](data/schema.ts) defines saved fields, constraints and calculations.
+  [Relations](data/relations.ts) let `getPlayerRace` load the game and player
+  progress together.
+- [Dictionary schema](dictionary/schema.ts) defines the source rows, processed
+  entries and links used to build the search graph.
+- [The connection pool](pool.ts) serves both database clients. From
+  `apps/nextjs_app`, `bun run db:migrate` applies checked-in migrations and
+  closes the pool. Read the [migration guide](../../../../../docs/deployment.md#database-migration-baselines)
+  before changing a schema.

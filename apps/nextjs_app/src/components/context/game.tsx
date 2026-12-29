@@ -1,24 +1,19 @@
 "use client";
 
 import { createContext, useContext } from "react";
-import { gameTable } from "@/lib/db/data";
-import { type InferSelectModel } from "drizzle-orm";
+import type { Game } from "@/lib/db/data/schema";
 
 /**
- * Full selected game row, including its UUID and rules, shared with client components.
- * Field meanings are defined on gameTable; the value is null outside a provider.
+ * The game page gives every word button the same rules. Outside the
+ * page there is no current game, so the context starts as null.
  */
-export const GameContext = createContext<InferSelectModel<typeof gameTable> | null>(null);
+export const GameContext = createContext<Game | null>(null);
 
 
 /**
- * Make the loaded game's rules and endpoints available to client descendants.
- *
- * @param props - Game row and content that uses it.
- * @param props.value - Full selected gameTable row, not just its UUID.
- * @param props.children - Components allowed to read this game through useGame.
+ * Share the game loaded for this URL with the controls in both lanes.
  */
-export function GameProvider({ children, value }: { children: React.ReactNode; value: InferSelectModel<typeof gameTable> }) {
+export function GameProvider({ children, value }: { children: React.ReactNode; value: Game }) {
     return (
         <GameContext.Provider value={value}>
             {children}
@@ -27,10 +22,8 @@ export function GameProvider({ children, value }: { children: React.ReactNode; v
 }
 
 /**
- * Read the loaded game row from the nearest GameProvider.
- *
- * @returns Full game settings and generated field unions from gameTable.
- * @throws Error when the component has no GameProvider ancestor.
+ * Read the game's ID, initial words and rules. Each player's progress
+ * is stored separately. Throws if the component is outside GameProvider.
  */
 export function useGame() {
     const game = useContext(GameContext);

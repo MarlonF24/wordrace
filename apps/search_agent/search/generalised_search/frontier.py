@@ -1,9 +1,10 @@
-"""Maintain admitted paths and fixed queue priorities for one search root.
+"""Track the paths found from one end of a search.
 
-The algorithm supplies exclusive cost limits. This module retains the cheapest path per word,
-maintains queue priorities, expands batches, and keeps the best queued words under
-an optional queue-size limit. OPEN names the words waiting for expansion. It does not calculate
-solution bounds or interpret how the two traversal directions form a game route.
+Keep two records. best_by_word remembers the cheapest path found to each
+word we accepted. The queue (OPEN) holds only words whose links we still
+plan to read. A word can leave the queue and later become the meeting
+point when the other side reaches it. That is why dropping a queued word
+must leave its path in best_by_word.
 """
 
 from __future__ import annotations
@@ -60,7 +61,7 @@ class BoundScorer(Protocol):
 
     @property
     def is_upper_bounded_by_current_cost(self) -> bool:
-        """Whether every priority satisfies f(n) <= g(n)."""
+        """Is the score at most the cost already spent reaching this word (f ≤ g)?"""
         return False
 
     @property

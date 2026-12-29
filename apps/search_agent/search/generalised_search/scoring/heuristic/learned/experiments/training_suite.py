@@ -1,10 +1,9 @@
-"""Train and assess the model suite from an identified graph and stored word vectors.
+"""Train seven models and compare the routes they find.
 
-A shared-background teacher is fitted on direction-aware examples first.
-Its frozen predictions collect search examples for the larger training dataset.
-The seven target-neighborhood candidates then use that dataset's common labels,
-target partitions, and feature tables. Validation selects candidates before
-independent assessment on fresh targets and held-out rule combinations.
+A smaller model, the teacher, guides searches so the training examples
+include words that search actually considers. Separate searches compute the
+correct answers. Select two models on regular routes, then test them on
+new words and rules in both game modes. See EXPERIMENTS.md for the command.
 """
 
 from __future__ import annotations
@@ -44,6 +43,7 @@ from ..training.fit import (
 from ..training.objectives import (
     ObjectiveSettings,
 )
+from . import BACKGROUND_DIRECTORY, GRAPH_DIRECTORY, WORD_VECTORS
 from .data_preparation import (
     ExperimentWorkerSettings,
     prepare_backgrounds,
@@ -58,7 +58,7 @@ from .model_comparison import (
 
 
 class TrainingSuiteSettings(ExperimentWorkerSettings):
-    """Locate immutable inputs and bound resources for the complete training suite."""
+    """Choose the source files, output directory and resources for one experiment."""
 
     model_config = SettingsConfigDict(cli_kebab_case=True, extra="forbid")
     inputs: Path
@@ -94,7 +94,7 @@ def record_phase(settings: TrainingSuiteSettings, phase: str) -> None:
 
 
 def teacher_recipe(settings: TrainingSuiteSettings, bootstrap: Path) -> FitRecipe:
-    """Describe the shared-background teacher with the current layout and configured budget."""
+    """Configure a small model that uses graph measurements alone to guide data collection."""
     features = GraphFeatureSettings(landmarks=settings.landmarks, filtered_local=False)
     return FitRecipe(
         hypothesis="Use shared graph geometry to guide collection of search-frontier examples.",
@@ -127,18 +127,20 @@ def teacher_recipe(settings: TrainingSuiteSettings, bootstrap: Path) -> FitRecip
 
 def launch(settings: TrainingSuiteSettings) -> None:
     """Train the teacher, collect search examples, and compare the seven model recipes."""
+    # A restart must use the same settings as the examples already on disk.
     settings.root.mkdir(parents=True, exist_ok=True)
     freeze_json(
         settings.root / "suite-settings.json", settings.model_dump_json(indent=2)
     )
     record_phase(settings, "backgrounds")
     prepare_backgrounds(settings.inputs, settings.landmarks)
+
     # Fit the teacher on separate targets before using it to collect search examples.
     bootstrap = settings.root / "bootstrap"
     bootstrap_data = RouteExampleSettings(
-        graph_dir=settings.inputs / "resources/graph",
-        embeddings=settings.inputs / "resources/vertex_embeddings.npy",
-        background_dir=settings.inputs / "data",
+        graph_dir=settings.inputs / GRAPH_DIRECTORY,
+        embeddings=settings.inputs / WORD_VECTORS,
+        background_dir=settings.inputs / BACKGROUND_DIRECTORY,
         output_dir=bootstrap / "data",
         landmarks=settings.landmarks,
         include_relation_histograms=True,
@@ -154,6 +156,8 @@ def launch(settings: TrainingSuiteSettings) -> None:
         bootstrap_data,
         settings.minimum_free_gib,
     )
+
+    # Save the recipe alongside the model that will guide the next searches.
     recipe = teacher_recipe(settings, bootstrap)
     freeze_json(bootstrap / "teacher-recipe.json", recipe.model_dump_json(indent=2))
     record_phase(settings, "teacher-fit")
@@ -193,6 +197,8 @@ def launch(settings: TrainingSuiteSettings) -> None:
             landmarks=settings.landmarks,
         )
     )
+
+    # Record success only after the comparison has finished packaging both models.
     (settings.root / "complete.json").write_text(
         json.dumps({"source_revision": settings.source_revision}) + "\n"
     )

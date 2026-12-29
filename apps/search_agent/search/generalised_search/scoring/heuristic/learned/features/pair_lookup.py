@@ -1,8 +1,9 @@
-"""Assemble word-pair inputs from explicit language and graph providers.
+"""Collect model inputs for several candidate words that share a target.
 
-Language implementations live in features.language. Numerical graph tables and
-providers live in features.graph. This module aligns their rows by word and
-combines them with rule flags through PairFeatureAssembler, independently of the model family.
+During a search for cat we may want to compare pet with animal. Read
+the vector for cat once, then build one row for (pet, cat) and another
+for (animal, cat). Keep that order when combining language vectors,
+graph measurements and game rules so each prediction goes to the right word.
 """
 
 from __future__ import annotations

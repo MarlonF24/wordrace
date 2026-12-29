@@ -1,4 +1,8 @@
-"""FastAPI boundary for regular and collide searches over dictionary words."""
+"""Find routes for WordRace through the /search and /collide-search endpoints.
+
+At startup the API loads the algorithm selected by SEARCH_ALGORITHM. Requests
+supply two words and the rules that decide which dictionary links are legal.
+"""
 
 from __future__ import annotations
 
@@ -22,8 +26,8 @@ from search_agent.search.igraph_search.search import IgraphSearch
 
 
 def _build_search_algorithm() -> SearchAlgorithms:
-    """Construct the configured route search implementation."""
-    # Construct only the selected algorithm and pass prepared objects to its scorer.
+    """Prepare both game modes with the algorithm selected for this server."""
+    # Load the files and libraries for the chosen algorithm only.
     match ENV.search_algorithm:
         case "uniform_cost":
             from search_agent.search.assembly import build_array_search
@@ -32,9 +36,7 @@ def _build_search_algorithm() -> SearchAlgorithms:
             )
 
             # Load one shared snapshot. Rules filter its relation labels per request.
-            array_graph = ArrayGraph.load(
-                ENV.search_graph_dir / "nodes.parquet", ENV.search_graph_dir / "tagged"
-            )
+            array_graph = ArrayGraph.load_compact(ENV.search_graph_dir)
             return build_array_search(
                 array_graph,
                 max_expansions=ENV.search_max_expansions,
@@ -46,25 +48,10 @@ def _build_search_algorithm() -> SearchAlgorithms:
             return SearchAlgorithms(algorithm.search_regular, algorithm.search_collide)
 
         case "learned":
-            import torch
-
-            from search_agent.search.generalised_search.scoring.heuristic.learned.serving.predictor import (
-                LearnedCostPredictor,
-            )
-
-            cost_predictor = LearnedCostPredictor.load(
-                ENV.search_model_path, torch.device("cpu")
-            )
             from search_agent.search.assembly import build_learned_search
-            from search_agent.search.generalised_search.scoring.heuristic.learned.serving.config import (
-                ServingManifest,
-            )
 
             return build_learned_search(
-                cost_predictor,
-                ServingManifest.model_validate_json(
-                    ENV.search_model_path.read_text()
-                ).search,
+                ENV.search_model_path,
                 max_expansions=ENV.search_max_expansions,
                 timeout_seconds=ENV.search_timeout_seconds,
             )
@@ -75,7 +62,7 @@ def _build_search_algorithm() -> SearchAlgorithms:
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
-    """Prepare the selected search algorithm when serving starts, rather than at import."""
+    """Load the selected search once at startup and share it across requests."""
     application.state.search_algorithm = _build_search_algorithm()
     yield
 

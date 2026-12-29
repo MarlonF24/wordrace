@@ -14,37 +14,29 @@ ARG SEARCH_GRAPH_REPOSITORY=""
 ARG SEARCH_GRAPH_REVISION=""
 ARG HUGGINGFACE_HUB_VERSION=1.30.0
 
-# Download explicit filenames so missing artifacts fail instead of matching zero files.
-# Local builds use the same layout under search/graph/compact.
+# Keep the required files in "$@" so the download and the checks below use
+# the same list. Local builds supply these files in search/graph/compact.
 RUN --mount=type=secret,id=hf_token \
     set -eu; \
+    set -- graph/compact/nodes.parquet graph/compact/graph.json graph/compact/tagged/layout.json; \
+    for direction in in out; do \
+        for name in offsets neighbours tags; do \
+            set -- "$@" "graph/compact/tagged/${direction}_${name}.npy"; \
+        done; \
+    done; \
     if [ -n "$SEARCH_GRAPH_REPOSITORY" ]; then \
         test -n "$SEARCH_GRAPH_REVISION"; \
         if [ -s /run/secrets/hf_token ]; then \
             export HF_TOKEN="$(cat /run/secrets/hf_token)"; \
         fi; \
         uvx --from "huggingface-hub==$HUGGINGFACE_HUB_VERSION" hf download \
-            "$SEARCH_GRAPH_REPOSITORY" \
-            graph/compact/nodes.parquet \
-            graph/compact/graph.json \
-            graph/compact/tagged/layout.json \
-            graph/compact/tagged/in_offsets.npy \
-            graph/compact/tagged/in_neighbours.npy \
-            graph/compact/tagged/in_tags.npy \
-            graph/compact/tagged/out_offsets.npy \
-            graph/compact/tagged/out_neighbours.npy \
-            graph/compact/tagged/out_tags.npy \
+            "$SEARCH_GRAPH_REPOSITORY" "$@" \
             --repo-type dataset \
             --revision "$SEARCH_GRAPH_REVISION" \
             --local-dir /bundle; \
     fi; \
-    test -s graph/compact/graph.json; \
-    test -s graph/compact/nodes.parquet; \
-    test -s graph/compact/tagged/layout.json; \
-    for direction in in out; do \
-        for name in offsets neighbours tags; do \
-            test -s "graph/compact/tagged/${direction}_${name}.npy"; \
-        done; \
+    for file in "$@"; do \
+        test -s "$file" || { echo "Missing or empty graph file: $file" >&2; exit 1; }; \
     done; \
     rm -rf /bundle/.cache
 

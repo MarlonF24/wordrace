@@ -4,15 +4,14 @@ import { WordRecordDisplay } from "./word-record-display";
 import { type WordRecord } from "@/lib/db/dictionary/types";
 
 /**
- * Render the history and current dictionary record for one side of the race.
+ * Show the words visited on one side of the race and the entry for its latest word.
  *
- * @param props - Persisted history, its current record, and the side being played.
- * @param props.links - Nonempty RaceStep history in move order, including the root.
- * @param props.record - Filtered WordRecord for the last history word.
- * @param props.side - start places history on the left; target places it on the right
- * and directs word clicks to the second history. Collide mode supplies both lanes.
- * @returns RaceHistory and dictionary panels for this lane.
- * @throws Error when no last history word is available.
+ * @param props - The moves and dictionary entry for the same side.
+ * @param props.links - The initial word followed by each word the player clicked, in order.
+ * @param props.record - The parts of the latest entry that the game allows the player to see.
+ * @param props.side - Clicks extend the start path on the left or the target path
+ * on the right. Only Collide lets the player move from the target.
+ * @throws Error if the history has no current word to display.
  */
 export function RaceLane({
     links,
@@ -23,7 +22,7 @@ export function RaceLane({
     record: WordRecord;
     side: "start" | "target";
 }) {
-    // Display the final saved step rather than the game's original endpoint.
+    // After a move, the last saved word determines which entry the player sees.
     const lastWord = links.at(-1)?.word;
 
     if (!lastWord) throw new Error("Links should always have at least one step with a word");
@@ -32,8 +31,8 @@ export function RaceLane({
     const historyComponent = (
         <aside className="hidden xl:block w-48 h-full overflow-hidden flex-none">
             <RaceHistory
-                currentLinks={links} 
-                className={side === "target" ? "border-l-2 border-r-0 rounded-none h-full" : "border-r-2 border-l-0 rounded-none h-full"} 
+                currentLinks={links}
+                className={side === "target" ? "border-l-2 border-r-0 rounded-none h-full" : "border-r-2 border-l-0 rounded-none h-full"}
             />
         </aside>
     );
@@ -42,8 +41,8 @@ export function RaceLane({
     const definitionComponent = (
         <div key={lastWord} className="flex-1 min-w-0 bg-background relative overflow-hidden flex flex-col h-full">
              <WordRecordDisplay
-                word={lastWord} 
-                record={record} 
+                word={lastWord}
+                record={record}
                 side={side}
              />
         </div>

@@ -1,14 +1,15 @@
 /**
- * Define the dictionary shapes used before import and during game rendering.
+ * Describe a dictionary entry before and after WordRace prepares it for display.
  *
- * A word record groups entries for one lowercase lookup key. An entry describes
- * one part of speech; a sense is one meaning within that entry. A lexical field
- * is a dictionary section such as definitions (glosses), examples, or synonyms.
+ * One spelling can have several entries. For example, “run” can be a noun or
+ * a verb. Each entry has one part of speech and can have several meanings
+ * (senses). A dictionary section (lexical field) can belong to a whole entry
+ * or just one meaning. Synonyms can occur in either place.
  *
- * Raw types describe source JSON. Processed types replace printable strings with
- * RichText so the renderer can preserve text and decide which words are clickable.
- * The SELECTABLE_* lists identify sections exposed as game rules; they do not imply
- * that every entry contains those sections.
+ * `RawEntry` describes the JSON from Kaikki. `WordRecord` groups the converted
+ * entries for one lowercase spelling. Its text mixes literal strings with
+ * `RichToken` objects so the game can turn eligible words into buttons.
+ * The SELECTABLE lists tell the form which sections a player may choose.
  */
 import { type WinkPosTag, type WiktionaryPosTag } from '@/lib/part-of-speech';
 
@@ -18,39 +19,14 @@ export interface Linkage {
      * Related term exactly as supplied by the source. It may contain spaces;
      * tokenization does not automatically make the entire phrase one playable move.
      */
-    word: string; // may also be multiple words but called "word"
+    word: string;
 }
 
-export const LINKAGE_TYPES = [
-    'synonyms',
-    'antonyms',
-    'hypernyms',
-    'hyponyms',
-    'holonyms',
-    'meronyms',
+/** Each section of related words can appear on a whole entry or a single
+ * meaning. Both positions use lists of the same kind of item. */
+type RawSharedLexicalFields = Record<SelectableSharedLexicalKey, Linkage[]>;
 
-    'derived',
-    'related',
-    'coordinate_terms',
-] as const;
-
-/** Name of one source relation, such as synonyms or coordinate_terms. */
-export type LinkageType = (typeof LINKAGE_TYPES)[number];
-
-// lexical fields that exist both at entry and sense level
-/**
- * Related-word lists that the source can attach to either an entry or a sense.
- * Each key in LinkageType identifies its own list; it is not inherited automatically.
- */
-type RawSharedLexicalFields = Record<LinkageType, Linkage[]> & {};
-/** Name of a raw relation field permitted on both entries and meanings. */
-export type RawSharedLexicalKey = keyof RawSharedLexicalFields;
-
-//----------------------------------------
-/**
- * One source usage example. Only text is selected for game display by
- * OBJECT_FIELDS_TO_PRINT; reference and classification remain import metadata.
- */
+/** One usage example. The game keeps the sentence and leaves the citation in the raw entry. */
 interface Example {
     /** Example sentence or passage containing the dictionary word. */
     text: string;
@@ -60,7 +36,6 @@ interface Example {
     type: string;
 }
 
-// lexical fields that only exist at sense level
 /** Source dictionary sections that occur on individual meanings, not whole entries. */
 type RawExclusiveSenseLexicalFields = {
     /**
@@ -79,26 +54,21 @@ type RawExclusiveSenseLexicalFields = {
 /** Name of a raw field defined only for one meaning, including unselectable source metadata. */
 export type RawExclusiveSenseLexicalKey = keyof RawExclusiveSenseLexicalFields;
 
-// all lexical fields on a sense
 /** Source field shapes available on meanings: meaning-only fields plus shared relations. */
 export type RawSenseLexicalFields = RawExclusiveSenseLexicalFields & RawSharedLexicalFields;
-/** Name of any raw meaning field; broader than the selectable game field names. */
-export type SenseLexicalKey = keyof RawSenseLexicalFields;
 
-// Sense = default fields + exclusive sense lexical fields + shared lexical fields
 /**
  * One meaning from the source export, before building the shared-definition tree.
  * Its dictionary fields are optional because a source meaning need not contain
  * examples, synonyms, or every other field.
  */
 export type RawSense = {
-    /** Meaning identifier supplied by the source export; not a game or player ID. */
-    id: string;
+    /** Source identifier, when the export provides one. The importer groups meanings by their order. */
+    id?: string;
     /** Additional meaning identifiers supplied by the source export. */
-    senseid: string[];
+    senseid?: string[];
 } & Partial<RawSenseLexicalFields>;
 
-// ----------------------------------------
 /** Source metadata naming a subject/category associated with an entry. */
 export interface Category {
     /** Source category classification. The game selects name for display instead. */
@@ -116,7 +86,6 @@ export type Topic = {
     name: string;
 };
 
-// lexical fields that only exist at entry level
 /** Source sections attached to an entire entry rather than a single meaning. */
 export type RawExclusiveEntryLexicalFields = {
     /** Category metadata shared by the entry's meanings. */
@@ -152,27 +121,19 @@ export type RawEntry = {
  */
 export type RawLexicalFields = RawExclusiveEntryLexicalFields & RawExclusiveSenseLexicalFields & RawSharedLexicalFields;
 
-// ----------------------------
-// ----------------------------
-
+/** Sections the game can show for an individual meaning. */
 export const SELECTABLE_EXCLUSIVE_SENSE_LEXICAL_KEYS = [
     'glosses',
     'examples',
 ] as const satisfies ReadonlyArray<RawExclusiveSenseLexicalKey>;
 
-export const SELECTABLE_EXCLUSIVE_SENSE_LEXICAL_KEYS_SET: ReadonlySet<SelectableExclusiveSenseLexicalKey> = new Set(
-    SELECTABLE_EXCLUSIVE_SENSE_LEXICAL_KEYS
-);
-
+/** Sections that belong to an entire entry, regardless of which meaning is shown. */
 export const SELECTABLE_EXCLUSIVE_ENTRY_LEXICAL_KEYS = [
     'categories',
-    // "topics"
 ] as const satisfies ReadonlyArray<RawExclusiveEntryLexicalKey>;
 
-export const SELECTABLE_EXCLUSIVE_ENTRY_LEXICAL_KEYS_SET: ReadonlySet<SelectableExclusiveEntryLexicalKey> = new Set(
-    SELECTABLE_EXCLUSIVE_ENTRY_LEXICAL_KEYS
-);
-
+/** Sections that can occur on a whole entry or on one meaning. The order
+ * here also determines the first section IDs in the exported graph. */
 export const SELECTABLE_SHARED_LEXICAL_KEYS = [
     'antonyms',
     'synonyms',
@@ -183,11 +144,7 @@ export const SELECTABLE_SHARED_LEXICAL_KEYS = [
     'derived',
     'related',
     'coordinate_terms',
-] as const satisfies ReadonlyArray<RawSharedLexicalKey>;
-
-export const SELECTABLE_SHARED_LEXICAL_KEYS_SET: ReadonlySet<SelectableSharedLexicalKey> = new Set(
-    SELECTABLE_SHARED_LEXICAL_KEYS
-);
+] as const;
 
 /** Meaning-only section name exposed as a game option: glosses or examples. */
 export type SelectableExclusiveSenseLexicalKey = (typeof SELECTABLE_EXCLUSIVE_SENSE_LEXICAL_KEYS)[number];
@@ -210,8 +167,6 @@ export const SELECTABLE_ENTRY_LEXICAL_KEYS = [
 /** Any section that a game may display on an entry: shared relations or entry-only fields. */
 export type SelectableEntryLexicalKey = (typeof SELECTABLE_ENTRY_LEXICAL_KEYS)[number];
 
-export const SELECTABLE_ENTRY_LEXICAL_KEYS_SET: ReadonlySet<SelectableEntryLexicalKey> = new Set(SELECTABLE_ENTRY_LEXICAL_KEYS);
-
 export const SELECTABLE_LEXICAL_KEYS = [
     ...SELECTABLE_SHARED_LEXICAL_KEYS,
     ...SELECTABLE_EXCLUSIVE_SENSE_LEXICAL_KEYS,
@@ -230,31 +185,21 @@ export type RichToken = {
     word: string;
 };
 
-/** Display text made of clickable word tokens and literal text such as spaces or punctuation. */
+/** A sequence in reading order. Strings are displayed as written. The game
+ * checks each RichToken against its rules before making it a button. */
 export type RichText = (RichToken | string)[];
 
-/** Remove one array layer so object-valued fields can share one field shape. */
-type FlattenOneLevel<T> = T extends (infer Item)[] ? NonNullable<Item> : NonNullable<T>;
-
-/** Source value shapes for only the sections exposed as game options. */
-type RawSelectableLexicalFields = Pick<RawLexicalFields, SelectableLexicalKey>;
-
-// Object fields are described once whether the source stores one object or an array of objects.
 /**
- * Describe one value of each selectable source field, removing one array layer.
- * For example, examples maps to Example rather than Example[]. No data is transformed here.
+ * The source lists definitions as strings. Each other selectable section
+ * contains objects such as `{ word: "pet" }` or `{ text: "She eats fruit." }`.
+ * The importer handles definitions separately because they form a tree.
  */
-type FlatSelectableLexicalFields = {
-    [K in keyof RawSelectableLexicalFields]: FlattenOneLevel<RawSelectableLexicalFields[K]>;
+export type FlatObjectSelectableLexicalKey = Exclude<SelectableLexicalKey, 'glosses'>;
+
+/** The type of one source item, such as Example for the examples section. */
+export type FlatObjectSelectableLexicalFields = {
+    [K in FlatObjectSelectableLexicalKey]: RawLexicalFields[K][number];
 };
-
-/** Keys whose selected values are objects or arrays of objects. */
-export type FlatObjectSelectableLexicalKey = {
-    [K in SelectableLexicalKey]: FlatSelectableLexicalFields[K] extends object ? K : never;
-}[SelectableLexicalKey];
-
-/** Object values for the selectable fields that contain displayable strings. */
-export type FlatObjectSelectableLexicalFields = Pick<FlatSelectableLexicalFields, FlatObjectSelectableLexicalKey>;
 
 /**
  * Select property names of T whose values have type V.
@@ -264,13 +209,10 @@ type KeysOfValue<T, V> = {
     [K in keyof T]-?: T[K] extends V ? K : never;
 }[keyof T];
 
-/** String properties from each object that should appear in the game display. */
-export const OBJECT_FIELDS_TO_PRINT: {
-    [K in keyof FlatObjectSelectableLexicalFields]: readonly KeysOfValue<
-        FlatObjectSelectableLexicalFields[K],
-        string
-    >[];
-} = {
+/** Each section names the string properties that become clickable text.
+ * For example, an example sentence keeps its text and drops the citation.
+ * Both the importer and the page read this list. */
+export const OBJECT_FIELDS_TO_PRINT = {
     antonyms: ['word'],
     synonyms: ['word'],
     hypernyms: ['word'],
@@ -282,30 +224,20 @@ export const OBJECT_FIELDS_TO_PRINT: {
     examples: ['text'],
     categories: ['name'],
     coordinate_terms: ['word'],
-} as const;
-
-/** Replace source strings with tokenized display text while preserving the data shape. */
-type WithRichText<T> = T extends string
-    ? RichText
-    : T extends string[]
-      ? RichText[]
-      : T extends object
-        ? { [K in keyof T]: WithRichText<T[K]> }
-        : never;
-
-/** Display shape for one configured object-valued dictionary field. */
-export type ProcessedFlatObjectLexicalField<K extends FlatObjectSelectableLexicalKey> = {
-    [P in (typeof OBJECT_FIELDS_TO_PRINT)[K][number]]: RichText;
+} as const satisfies {
+    [K in FlatObjectSelectableLexicalKey]: readonly KeysOfValue<FlatObjectSelectableLexicalFields[K], string>[];
 };
 
-/** Processed display shape for one selectable dictionary field. */
+/** A source item after the importer converts its display properties to RichText.
+ * A missing property stays absent, even when the item itself is present. */
+export type ProcessedFlatObjectLexicalField<K extends FlatObjectSelectableLexicalKey> = {
+    [P in (typeof OBJECT_FIELDS_TO_PRINT)[K][number]]?: RichText;
+};
+
+/** A definition is one piece of text. Other sections are lists of items. */
 export type ProcessedLexicalField<K extends SelectableLexicalKey> = K extends FlatObjectSelectableLexicalKey
-    ? RawLexicalFields[K] extends unknown[]
-        ? ProcessedFlatObjectLexicalField<K>[]
-        : ProcessedFlatObjectLexicalField<K>
-    : K extends 'glosses'
-      ? RichText // A meaning's definition path becomes one text, excluding text kept on its parent.
-      : WithRichText<RawLexicalFields[K]>;
+    ? ProcessedFlatObjectLexicalField<K>[]
+    : RichText;
 
 /**
  * Processed section values that may appear on one meaning.
@@ -380,8 +312,6 @@ export type WordRecord = {
  * Combined section-value types used by renderers that handle both entry and
  * meaning fields. Actual records still preserve the distinction between those levels.
  */
-export type SelectableLexicalFields = Pick<EntryLexicalFields, SelectableEntryLexicalKey> &
-    Pick<SelectableSenseLexicalFields, SelectableExclusiveSenseLexicalKey>;
-
-/** Property name of WordRecord, such as word or lexicalEntries; not a lexical-section name. */
-export type EntryKey = keyof WordRecord;
+export type SelectableLexicalFields = {
+    [K in SelectableLexicalKey]: ProcessedLexicalField<K>;
+};

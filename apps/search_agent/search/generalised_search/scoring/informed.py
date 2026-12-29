@@ -1,4 +1,9 @@
-"""Compose fixed-target heuristic estimates with each candidate's path metrics."""
+"""Rank paths using an estimate of the cost to reach the opposite endpoint.
+
+Greedy search uses the estimate alone. A-star adds the cost of the path
+so far. In Collide, the paths can meet before either reaches the other
+endpoint, so the estimate can overstate the work needed for a meeting.
+"""
 
 from abc import abstractmethod
 from collections.abc import Callable, Collection

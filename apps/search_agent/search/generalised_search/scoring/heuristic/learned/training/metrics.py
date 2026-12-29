@@ -1,4 +1,9 @@
-"""Accumulate cost errors and reachability decisions over complete partitions."""
+"""Measure two kinds of prediction errors across validation or test examples.
+
+For every word pair, check whether the model predicts that a route exists.
+Only pairs with a route have a distance we can compare. A label of -1
+means unreachable and must never count as a distance of minus one move.
+"""
 
 from __future__ import annotations
 
@@ -67,14 +72,13 @@ class CostMetrics(nn.Module):
             labels: Exact route costs, with -1 marking unreachable pairs. The row order
                 must match `prediction`.
         """
-        # Classification sees every example. The cost metric excludes unreachable
-        # labels.
+        # A zero logit is a 50% probability. Count ties as predicting a route.
         reachable = labels >= 0
         self.macro_mae.update(prediction.cost, labels)
         self.classification.update(prediction.reachable_logit >= 0, reachable)
         self.reachable_count.update(reachable.sum())
-        # Update regression totals only with real route lengths, not the -1 class
-        # marker.
+
+        # Only reachable pairs have a distance we can compare with the prediction.
         if reachable.any():
             costs, targets = (
                 prediction.cost[reachable].float(),

@@ -11,11 +11,29 @@ number of moves. Supporting weighted edges later requires changing label
 generation and validating cost groups and graph features. Cost-based names do
 not imply that weighted generation is already implemented.
 
+## Follow one prediction
+
+Suppose a search is trying to reach **cat** and could try **pet** or
+**animal** next. The model gets a row for each of those two choices.
+Each row includes the rules for this search. Some models also use word
+vectors or measurements of the graph.
+
+For example, pet might have ten outgoing links across the dictionary,
+but only one link through a verb in a definition. A game restricted to
+those verbs must still use the same background measurements the model
+saw in training. A count of legal next words, however, must use just the
+one allowed destination. Changing what a column means requires retraining
+and checking the model again.
+
+For commands, see [train and evaluate a model](../../../../../README.md#train-and-evaluate-an-optional-model).
+For the distinction between a prediction and a search result, see
+[how search chooses a path](../../../README.md#which-word-goes-first).
+
 ## Reading experiment results
 
 Each experiment directory under `runs/` contains its own results. For the completed
 target-neighbourhood experiment, start with
-[`runs/targeted-round/REPORT.md`](runs/targeted-round/REPORT.md). Generated run files
+`runs/targeted-round/REPORT.md` if you have the local results. Generated run files
 are kept outside source control. That report links the plots, numerical summaries,
 per-query records and production ARM measurements.
 
@@ -102,16 +120,17 @@ comparisons here. NumPy and Torch already provide the row-wise norms and product
 | `data/route_examples.py` | Freeze rule cases, sample word pairs, compute exact route labels and assemble datasets. |
 | `data/loaders.py` | Validate datasets and keep complete word groups in separate training/evaluation partitions. |
 | `features/graph/index.py` | Build and read background graph measurements. |
-| `features/rules.py` | Define model rule flags and the joint labels used by stored dictionary links. |
+| `features/rules.py` | Encode the word form, sections, parts of speech and direction as model inputs. |
 | `features/graph/lookup.py` | Gather background inputs and count neighbours allowed by arbitrary rules. |
 | `features/graph/paths.py` | Build and filter bounded real paths through reference words. |
 | `features/language/lookup.py` | Define the embedding-provider interface and retrieve aligned PostgreSQL vectors. |
 | `features/language/vectors.py` | Calculate vector comparisons used by language features. |
-| `features/pair_lookup.py` | Combine injected language and graph providers into aligned word-pair inputs. |
+| `features/pair_lookup.py` | Match each candidate’s word vector to its graph measurements. |
 | `features/assembly.py`, `schema.py` | Assemble numerical rows and define their shared column meanings and label conventions. |
 | `models/` | Define neural architectures, typed settings, classical-model artifacts and weight loading. |
 | `training/` | Fit neural or classical models, calculate losses and save checkpoints. |
-| `evaluation/` | Assess predictions, actual search and feature contributions. |
+| [evaluation/search_execution.py](evaluation/search_execution.py) | Run one search. Time the first route and count the words explored. |
+| [evaluation/search_evaluation.py](evaluation/search_evaluation.py) | Compare predictions and searches across rule sets and write the reports. |
 | `experiments/training_suite.py` | Prepare graph inputs, fit the teacher, and run the complete model comparison. |
 | `experiments/data_preparation.py` | Generate resumable rule shards and assemble their training, validation, and test stages. |
 | `experiments/model_comparison.py` | Fit the seven matched recipes and assess selected candidates on fresh rules and targets. |
@@ -156,23 +175,28 @@ are rejected.
 | `iqe` | Encode both words with shared rule-conditioned weights, then apply the official asymmetric-distance component. |
 
 `FeatureInputSettings` selects language groups and the number of appended graph columns.
-GraphFeatureSettings.column_names() owns the graph column order. Input widths and endpoint selections follow those declarations. Saved column names verify meaning as well as size. `ExperimentSettings` combines
-model, data, objective and training settings. Their owning classes document each
-field. Language inclusion is a boolean. Elementwise product vectors are absent.
+`GraphFeatureSettings.column_names()` specifies the order of graph columns.
+A saved model checks these names because two sets of inputs can have the
+same width but different meanings. `ExperimentSettings` combines the model,
+data, objective and training settings.
+
 Current neural artifacts use format 5 and classical artifacts use format 4.
 Read earlier artifacts with their frozen experiment source, which preserves their original column layout.
 
 ## Serving and release
 
-`LearnedCostPredictor.load(path, device)` accepts one serving manifest containing
-a neural or classical model and its required assets. Numerical model files are
-loaded separately through `models.bundles.load_inference` for analysis. A manifest records file hashes, the word-to-vertex mapping,
-graph-feature settings and search policies. The
-predictor accepts any valid `LinkLookupConstraints` through `bind_target`, which returns
-a callable for batches of source words. `PredictedCostHeuristic` receives this
-prepared predictor and converts its outputs into queue scores.
-`search.assembly.build_learned_search` constructs separate regular and Collide algorithms around that same model.
-`models.bundles.load_inference` supplies the common numerical inference interface.
+Set `SEARCH_ALGORITHM=learned` and point `SEARCH_MODEL_PATH` at the JSON
+manifest for one trained model. The manifest identifies the model, word
+IDs, graph tables and search settings for each game mode. Keep the files
+together. `build_learned_search` reads the manifest once and uses the
+settings saved with that model. `LearnedCostPredictor.load` checks the files
+before the API accepts requests.
+
+For each search, `bind_target` prepares the goal and its rules once.
+`PredictedCostHeuristic` can then ask for predictions for several words
+at a time. A mode configured for uniform-cost search chooses paths by
+moves already taken and skips prediction. For offline analysis
+of the numerical model alone, use `models.bundles.load_inference`.
 
 Both feature families follow the same organization: their implementations live
 under `features/language/` or `features/graph/`, with provider interfaces and
@@ -211,36 +235,38 @@ or nonnegative numeric types. Invalid values fail before database or model work.
 Model settings use field constraints for individual values. Cross-field validators
 remain responsible for relationships such as matching graph features to model inputs.
 
-Each search creates one request-local expansion reader. Traversal yields each
-cheaper solution before awaiting further work. A shared runner consumes
-these solutions, applies one traversal timeout, and retains the latest solution
-when its timeout or expansion budget ends. The traversal generators contain no
-timeout contexts or limit-exception handling. The runner closes traversal on every
-exit and returns its retained result after handling its own limits.
+The time limit starts after the search prepares the target. Each time
+the search finds a cheaper route, it saves it before asking for the next
+scores. If the time or expansion limit is reached, the caller gets the
+best answer found so far. A synchronous calculation can run past the
+deadline until it gives control back to the event loop.
 
-An unlimited timeout schedules no timer. The production resource check
-passes its duration to the public search method rather than adding an outer timer.
-A caller can still wrap the entire request in `asyncio.timeout`, including target
-preparation. That caller owns the cancellation, which propagates normally. A lookup's
-own `TimeoutError` also propagates. The search consumes its own timeout expiry and
-returns the best route it discovered. Synchronous work can overrun until the reader
-yields control to the event loop.
+A separate `asyncio.timeout` around the whole request also covers target
+preparation. If that timer expires, cancellation reaches the caller.
+A timeout raised by a database lookup also propagates. Only the search's
+own timer lets it return the route found so far.
 
-## Traversal direction and dataset isolation
+## Which questions belong in the test set?
 
-The shared rule row ends with three direction columns in `EdgeDirection` order:
-outgoing, incoming, and bidirectional union. Training and serving use the same
-encoding. Raw/lemma background features retain the original directed graph meaning;
-request-specific neighborhood evidence and shared witness routes follow traversal.
+Suppose a game allows verbs in definitions. If we reserve those choices
+for testing, we must also reserve every version of that question with
+different word forms and directions. Otherwise the training examples
+could give away answers we intended to measure.
 
-Each field/POS family stays within one rule stage across both forms and all three
-directions. Target partitions use explicit IDs. Inverse-equivalent directed queries
-and symmetric union queries are retained in test before validation before training;
-lower-priority copies are excluded without moving target groups. Ranking partners
-remain within the retained training rows.
+The last three rule columns select one direction in `EdgeDirection` order.
+Outgoing follows a link, incoming retraces it, and bidirectional allows
+both. Asking for the distance from A to B forwards is the same as asking
+from B to A backwards. When either direction is allowed, swapping A and B
+also gives the same answer.
 
-The sole production generator is `data.route_examples`. Finite datasets and generic
-diagnostics live in `data.storage`; the embedding-sampled generation option has
-been removed. Dataset format 3 and serving format 3 require aligned graph identity
-metadata. New direction-aware models require fresh training and held-out-rule plus
-regular/Collide evaluations. Named profiles are evaluation cases, not serving limits.
+[The loader](data/loaders.py) uses the saved word IDs to spot these
+questions across partitions. It keeps test copies first, then validation,
+then training, without moving whole target groups. Both candidates in a
+training comparison must remain in the training rows.
+
+Use [the generator](data/route_examples.py) for production data. Dataset
+format 3 and serving format 3 record which graph supplied the word IDs.
+Train again when the meaning of an input changes. Check held-out rules
+and actual regular and Collide searches before drawing conclusions about
+performance. Named sets of rules are convenient examples for evaluation.
+Players can choose any valid combination.

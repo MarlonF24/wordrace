@@ -1,7 +1,8 @@
-"""Read authoritative outgoing token links using an injected database session.
+"""Find the words someone could click in the current dictionary.
 
-This provider does not require token targets to occur in Words or in a graph
-snapshot. Exported arrays are a vocabulary projection of these live links.
+Read the links recorded when the dictionary was processed. This lookup
+doesn't check that a destination has its own entry. The saved graph
+includes only links between words in the exported vocabulary.
 """
 
 from __future__ import annotations
@@ -23,10 +24,13 @@ from ..contracts import SearchLink
 from ..frontier import BoundLinkLookup, LinkBatch
 from .contracts import LinkLookup
 
-# The generated JSON is form -> dictionary field -> contextual POS -> token strings.
 type StoredLinks = dict[str, dict[str, dict[str, list[str]]]]
-"""Stored dictionary-field/POS link arrays read before applying traversal rules."""
-_STORED_LINKS = TypeAdapter(StoredLinks)
+"""Look up spellings by form, section and part of speech.
+
+For example, links["lemma"]["glosses"]["VERB"] contains the base forms
+of verbs found in definitions. A missing key contributes no moves.
+"""
+_STORED_LINKS: TypeAdapter[StoredLinks] = TypeAdapter(StoredLinks)
 
 
 class BoundDatabaseLinkLookup(BoundLinkLookup):
@@ -45,7 +49,11 @@ class BoundDatabaseLinkLookup(BoundLinkLookup):
         return self._constraints
 
     async def __call__(self, source_words: Collection[LookupWord]) -> LinkBatch:
-        """Fetch one outgoing batch; dictionary sources absent from the DB are omitted."""
+        """Return the destinations for each source word found in the database.
+
+        A missing entry has no key in the result. An entry with no allowed
+        links has a key whose value is an empty tuple.
+        """
 
         # Avoid a database round trip when the expansion batch contains no source words.
         if not source_words:
@@ -66,12 +74,12 @@ class BoundDatabaseLinkLookup(BoundLinkLookup):
             links = _STORED_LINKS.validate_python(stored if stored is not None else {})
             lexical_fields = links.get(self.constraints.link_field, {})
 
-            # Apply labels together, then normalize and deduplicate destination keys.
+            # Keep a destination once even if it occurs in several sections or spellings.
             targets: set[str] = set()
             for field in self.constraints.available_lexical_fields:
                 pos_links = lexical_fields.get(field.value, {})
 
-                # Read only token groups permitted by this request's contextual POS mask.
+                # Check how the word was used in this section of the source entry.
                 for pos in self.constraints.available_pos:
                     targets.update(
                         target.lower() for target in pos_links.get(pos.value, ())
@@ -90,11 +98,12 @@ class DatabaseLinkLookup(LinkLookup):
     """
 
     def __init__(self, session: AsyncSession) -> None:
-        """Retain the session supplied by the request's assembly boundary."""
+        """Reuse the caller's open session for every batch."""
         self.session = session
         """Caller-managed database session shared by rule-specific readers."""
 
     def bind_constraints(self, rules: EdgeConstraints) -> BoundDatabaseLinkLookup:
+        """Follow outgoing links under these rules for the rest of the search."""
         return BoundDatabaseLinkLookup(
             self.session,
             LinkLookupConstraints.from_rules(rules, EdgeDirection.OUTGOING),

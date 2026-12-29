@@ -9,18 +9,12 @@ import { ErrorDisplay } from './error-display';
 import { RouteHintPanel } from './route-hint-panel';
 
 /**
- * Load one player's saved race and render its current dictionary lanes.
+ * Show the current words and move history for the player visiting this URL.
+ * A normal race has one playable side. In Collide, load both entries together.
  *
- * Normal mode loads only the current start record. Collide mode loads both current
- * records concurrently. Expected missing-dictionary errors produce a recoverable
- * page; unexpected failures remain exceptions.
- *
- * @param props - Next.js dynamic-route input.
- * @param props.params - Promise resolving to gameId from /game/[gameId]. The player
- * comes from the browser cookie, not from route parameters.
- * @returns The game header, optional hint/completion UI, and one or two lanes.
- * @throws Error when the player has not joined, the game is missing, or a required
- * history is empty. The page does not automatically join unknown players.
+ * An existing race can outlive a dictionary entry. If that happens, offer
+ * a link to start again. A missing game, player or initial word is an error.
+ * Opening a game URL does not enroll the visitor.
  */
 export default async function GamePage({ params }: { params: Promise<{ gameId: string }> }) {
     // Resolve the route's game ID and the cookie identity independently.
@@ -28,12 +22,7 @@ export default async function GamePage({ params }: { params: Promise<{ gameId: s
     const playerId = await getPlayerIdFromCookie();
 
     // Load only this player's membership, together with the game's shared rules.
-    const result = await DATA_DB.db.query.gamePlayerLink.findFirst({
-        where: { gameId, playerId },
-        with: {
-            game: true,
-        },
-    });
+    const result = await DATA_DB.getPlayerRace(gameId, playerId);
 
     // A page load must not silently create or join an unknown membership.
     if (!result || !result.game) {
@@ -42,71 +31,46 @@ export default async function GamePage({ params }: { params: Promise<{ gameId: s
 
     const { game, ...gamePlayerLink } = result;
 
-    // Keep the two persisted histories separate; each must contain its initial word.
-    const startLinks: DATA_DB.RaceStep[] = gamePlayerLink.startLinks;
-
-    if (startLinks.length === 0) {
-        throw new Error('Start links should have been initialized on joinGame, found empty');
+    // Both sides start with a word. The target stays fixed during a normal race.
+    const { startLinks, targetLinks } = gamePlayerLink;
+    const currentStartStep = startLinks.at(-1);
+    const currentTargetStep = targetLinks.at(-1);
+    if (!currentStartStep || !currentTargetStep) {
+        throw new Error('Both sides of the race must have an initial word.');
     }
 
-    const targetLinks: DATA_DB.RaceStep[] = gamePlayerLink.targetLinks;
-    if (targetLinks.length === 0) {
-        throw new Error('Target links should have been initialized on joinGame for collide mode, found empty');
-    }
-
-    // The latest step on each side determines the current dictionary record and hint.
-    const currStartStep = startLinks[startLinks.length - 1];
-    const currTargetStep = targetLinks[targetLinks.length - 1];
-    const currStartWord = currStartStep.word;
-
-    // Start the mandatory record lookup before optionally loading the collide lane.
-    const startRecordPromise = getWordRecordForGame(game, currStartWord);
-
+    // Only Collide needs a second dictionary entry. Load it alongside the
+    // first so neither side waits for the other's database query.
     let startRecord: WordRecord;
     let targetRecord: WordRecord | undefined;
     try {
-        if (game.mode === 'collide') {
-            const targetWord = currTargetStep.word;
-            const targetRecordPromise = getWordRecordForGame(game, targetWord);
-            [startRecord, targetRecord] = await Promise.all([startRecordPromise, targetRecordPromise]);
-        } else {
-            startRecord = await startRecordPromise;
-        }
+        [startRecord, targetRecord] = await Promise.all([
+            getWordRecordForGame(game, currentStartStep.word),
+            game.mode === 'collide' ? getWordRecordForGame(game, currentTargetStep.word) : undefined,
+        ]);
     } catch (error) {
-        // Persisted games can outlive dictionary imports; show a recoverable
-        // state for that expected mismatch while preserving real exceptions.
+        // A later dictionary import may have removed a word the player reached.
         if (isDictionaryRecordError(error)) {
             return <UnavailableDictionaryRecord message={error.message} />;
         }
         throw error;
     }
 
-    // Choose a single playable history in normal mode or two in collide mode.
-    let raceLanes;
-    if (game.mode === 'collide') {
-        if (!targetRecord) {
-            throw new Error('Collide mode requires a loaded target dictionary record');
-        }
-        raceLanes = (
-            <CollideLanes
-                startLinks={startLinks}
-                targetLinks={targetLinks}
-                startRecord={startRecord}
-                targetRecord={targetRecord}
-            />
-        );
-    } else {
-        raceLanes = (
-            <div className="w-full h-full">
-                <RaceLane
-                    links={startLinks}
-                    record={startRecord}
-                    side={'start'}
-                />
-            </div>
-        );
-    }
+    // The target stays visible in the header even when only the start is playable.
+    const raceLanes = targetRecord ? (
+        <CollideLanes
+            startLinks={startLinks}
+            targetLinks={targetLinks}
+            startRecord={startRecord}
+            targetRecord={targetRecord}
+        />
+    ) : (
+        <div className="w-full h-full">
+            <RaceLane links={startLinks} record={startRecord} side="start" />
+        </div>
+    );
 
+    // Keep the original words in the header as the player moves through entries.
     return (
         <div className="flex flex-col h-[calc(100vh-3.5rem)]">
             <ErrorDisplay />
@@ -133,10 +97,10 @@ export default async function GamePage({ params }: { params: Promise<{ gameId: s
                 <div className="col-start-2 lg:col-start-3 flex items-center justify-end gap-4 lg:gap-8 min-w-0">
                     {game.aiHintsEnabled && (
                         <RouteHintPanel
-                            key={`${currStartStep.word}:${currTargetStep.word}`}
+                            key={`${currentStartStep.word}:${currentTargetStep.word}`}
                             gameId={game.id}
-                            startStep={currStartStep}
-                            targetStep={currTargetStep}
+                            startStep={currentStartStep}
+                            targetStep={currentTargetStep}
                             mode={game.mode}
                         />
                     )}

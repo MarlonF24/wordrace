@@ -6,7 +6,7 @@
         "shadcn@latest",
         "mcp"
       ],
-      "cwd": "${workspaceFolder}/web"
+      "cwd": "${workspaceFolder}/apps/nextjs_app"
     }
   }
 }

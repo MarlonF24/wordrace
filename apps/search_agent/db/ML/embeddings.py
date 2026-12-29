@@ -1,4 +1,8 @@
-"""Read semantic vectors and bounded centering statistics from the embedding store."""
+"""Look up word vectors in PostgreSQL and calculate an average for comparison.
+
+Each vector is a list of numbers that represents a word's meaning. Callers
+can subtract the same average from each vector before comparing words. This is useful for embeddings from a sentence transformer. The consistently short terms that the game uses will might be put in a condensed region of the embedding space, so subtracting the average can help distinguish them.
+"""
 
 from collections.abc import Collection
 
@@ -43,19 +47,14 @@ async def get_global_embedding_mean(
     session: AsyncSession,
     sample_limit: int = 1000,
 ) -> Float[np.ndarray, " dims"]:
-    """Return a cached mean over a bounded sample of stored embeddings.
+    """Average each position in up to sample_limit stored word vectors.
 
-    Args:
-        session: Async SQLAlchemy session used on the first request for a
-            given sample size.
-        sample_limit: Maximum number of embedding rows included in the mean.
-
-    Returns:
-        The mean embedding vector of ``sample_limit`` many sampled embeddings.
-        The mean for a specific sample size is cached in _GLOBAL_MEAN_CACHE for the lifetime of the process.
+    The first call for a limit reads rows without requesting any particular
+    order. Later calls with the same limit reuse the result for the life of
+    this process, even if the caller changes sessions or the table changes.
     """
 
-    # Reuse the same centering vector across target bindings with this sample size.
+    # The cache key is the requested limit, even if fewer rows were available.
     if sample_limit not in _GLOBAL_MEAN_CACHE:
         result = await session.execute(select(Embeddings.embedding).limit(sample_limit))
         _GLOBAL_MEAN_CACHE[sample_limit] = np.mean(

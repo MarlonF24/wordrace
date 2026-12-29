@@ -2,7 +2,6 @@ import { Card, CardContent } from "@/components/ui/card";
 import { SensesDisplay } from "./senses";
 
 import { 
-  type SelectableEntryLexicalKey, 
   type WordRecord,
   SELECTABLE_ENTRY_LEXICAL_KEYS, 
 } from "@/lib/db/dictionary/types";
@@ -31,11 +30,12 @@ export function WordRecordDisplay(
     side: "start" | "target",
   }
 ) {
-  // Offer a section tab only if at least one source entry retains that selected field.
-  const presentEntryLexicalFields = SELECTABLE_ENTRY_LEXICAL_KEYS.filter(key => record.lexicalEntries.some(entry => key in entry));
-
-  // Definitions remains the default even when no selected definition text is available.
-  const tabs = ["definitions", ...presentEntryLexicalFields] as (SelectableEntryLexicalKey | "definitions")[];
+  // Entry tabs show sections such as categories that belong to the whole word.
+  // The Definitions tab also contains examples and other fields on individual meanings.
+  const entrySections = SELECTABLE_ENTRY_LEXICAL_KEYS.filter((section) =>
+    record.lexicalEntries.some((entry) => section in entry)
+  );
+  const tabs = ["definitions", ...entrySections] as const;
 
   return (
     <main className="h-full w-full flex flex-col items-center justify-start py-4 px-4 md:p-4 gap-4 md:gap-6 overflow-hidden relative">

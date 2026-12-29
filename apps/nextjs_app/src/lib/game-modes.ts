@@ -1,24 +1,18 @@
-/** Browser-safe game-mode values and labels shared with the database schema. */
+/** The start form and the database use these names to identify each way to play. */
 
 export const GAME_MODE_VALUES = ['normal', 'collide'] as const;
 
-/**
- * One supported mode name persisted on gameTable: normal follows a route to the
- * fixed target; collide extends both outgoing histories toward a shared word.
- */
+/** In Normal the target stays fixed. In Collide the player can move on either side. */
 export type GameMode = (typeof GAME_MODE_VALUES)[number];
 
-/**
- * Player-facing names and explanations indexed by GameMode. Each label is a short
- * radio-option title, and description explains its goal or click restrictions.
- */
+/** Explain the goal of each mode next to its button on the start form. */
 export const GAME_MODES: Record<GameMode, { label: string; description: string }> = {
     normal: {
         label: 'Normal',
-        description: 'Race from Start to Target',
+        description: 'Follow links from the start word to the target word.',
     },
     collide: {
         label: 'Collide',
-        description: 'Meet in the middle; filler words are not clickable',
+        description: 'Follow links from both sides until the words match. Some words, such as pronouns, are disabled.',
     },
 };

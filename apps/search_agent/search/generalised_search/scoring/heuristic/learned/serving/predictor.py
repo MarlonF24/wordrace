@@ -1,4 +1,9 @@
-"""Turn word pairs and game rules into cost and reachability predictions."""
+"""Predict whether a word can reach a target and how many moves it might take.
+
+Load the model and its files once at startup. For each search, bind_target
+prepares the target word and rules. The search can then send successive
+groups of candidate words without preparing the target again.
+"""
 
 from __future__ import annotations
 
@@ -40,14 +45,14 @@ from .config import (
 
 
 class LearnedCostPredictor(CostPredictor):
-    """Predict word-pair costs and reachability with one prepared model."""
+    """Use one trained model for all rule combinations accepted by the game."""
 
     def __init__(
         self,
         model: CostModel,
         feature_lookup: PairFeatureLookup,
     ) -> None:
-        """Check input width and bind prepared model/feature objects without file lookup."""
+        """Check that the model and its input tables agree on columns, vectors and device."""
         # Reject a model/table mismatch before a request can reach the network.
         width = len(feature_lookup.graph.schema())
         if width != model.features.graph_feature_count:
@@ -65,17 +70,21 @@ class LearnedCostPredictor(CostPredictor):
         as the model. Owns word IDs, providers and numerical input construction."""
 
     @classmethod
-    def load(cls, path: Path, device: torch.device) -> LearnedCostPredictor:
-        """Load one serving manifest and validate its assets before accepting requests."""
-        # A manifest supplies and verifies every graph asset required by its model.
-        manifest = ServingManifest.model_validate_json(path.read_text())
+    def load(
+        cls, manifest: ServingManifest, directory: Path, device: torch.device
+    ) -> LearnedCostPredictor:
+        """Load the model described by a serving manifest.
 
+        Pass the directory containing the manifest so relative paths resolve
+        to the files packaged with this model. A missing file, a changed
+        file or a mismatch in word numbers prevents the model from loading.
+        """
         # Word IDs must select the same rows in every packaged table.
-        identity = GraphIdentity.read(path.parent)
-        nodes = identity.verify_nodes(manifest.nodes.resolve(path.parent))
+        identity = GraphIdentity.read(directory)
+        nodes = identity.verify_nodes(manifest.nodes.resolve(directory))
         if (
             manifest.features
-            and TaggedAdjacencyLayout.read(path.parent / "tables/tagged").graph
+            and TaggedAdjacencyLayout.read(directory / "tables/tagged").graph
             != identity
         ):
             raise ValueError(
@@ -84,18 +93,18 @@ class LearnedCostPredictor(CostPredictor):
 
         # Verify file contents before loading any numerical graph measurements.
         for table in manifest.tables:
-            table.resolve(path.parent)
+            table.resolve(directory)
         graph = (
-            GraphFeatureLookup.load(path.parent / "tables", manifest.features)
+            GraphFeatureLookup.load(directory / "tables", manifest.features)
             if manifest.features
             else EmptyGraphFeatures()
         )
         columns = graph.schema()
         model = load_inference(
-            manifest.model.resolve(path.parent), device, expected_graph_columns=columns
+            manifest.model.resolve(directory), device, expected_graph_columns=columns
         )
 
-        # Assemble providers explicitly at the loading boundary, keeping runtime injection uniform.
+        # The same word ID must pick out the right row in every graph table.
         feature_lookup = PairFeatureLookup(
             dict(zip(nodes["word"].to_list(), nodes["node_id"].to_list(), strict=True)),
             DatabaseEmbeddingLookup(model.features.language),

@@ -1,8 +1,9 @@
-"""Assemble numerical word inputs with operations that can travel with a model.
+"""Turn the measurements for each word pair into one row of model inputs.
 
-Word lookup and loading saved graph measurements happen outside this module.
-Differences and similarities are ordinary tensor operations, so an
-exported neural model can include them instead of reimplementing them in a server.
+The caller supplies vectors, rules and graph measurements in the same
+order. We compare the two words in each row and place those comparisons
+in the columns defined by features.schema. These calculations can be
+exported with the neural model because they require no database lookups.
 """
 
 from __future__ import annotations

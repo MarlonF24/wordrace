@@ -68,10 +68,14 @@ DEFAULT_EDGE_CONSTRAINTS = EdgeConstraints()
 
 
 class EdgeDirection(StrEnum):
-    """Select traversal of original edges, reversed edges, or their union.
+    """Choose which links to read from a word.
 
-    Declaration order also defines the direction columns in learned inputs.
-    This describes one frontier independently of the number of active frontiers.
+    If A links to B, outgoing can step from A to B and incoming can step
+    from B to A. Bidirectional permits either step. This choice applies
+    to one side of the search. A regular search can explore both sides
+    while using outgoing on one side and incoming on the other.
+
+    Learned models use these values in declaration order as input columns.
     """
 
     OUTGOING = "outgoing"
@@ -92,7 +96,7 @@ class EdgeDirection(StrEnum):
 
 
 class LinkLookupConstraints(EdgeConstraints):
-    """Combine legal edge labels with the direction followed by one frontier."""
+    """Specify which links one side of the search can follow and in which direction."""
 
     edge_direction: EdgeDirection
     """Direction in which this reader follows the dictionary's original links."""
@@ -133,9 +137,9 @@ class RegularSearchResult(BaseModel):
     """Store the words visited from start to target, including both endpoints."""
 
     start_path: tuple[str, ...]
-    """Ordered route beginning at the requested start and ending at
-    the requested target. Each adjacent pair is one move: four words mean
-    three moves. A one-word route requires no moves."""
+    """Words visited from the start. In a regular game the last word is
+    the target. In Collide it is the word where the two paths meet.
+    Four words represent three moves. A single word represents zero moves."""
 
 
 class CollideSearchResult(RegularSearchResult):
@@ -148,11 +152,12 @@ class CollideSearchResult(RegularSearchResult):
 
 
 class MeetingResult(BaseModel):
-    """Two root-to-meeting paths, each following its supplied reader's direction.
+    """The paths from each starting word to the same meeting word.
 
-    The caller chooses how to interpret the target path: regular_result()
-    reverses it for an incoming reader; collide_result() keeps it forward
-    for an outgoing reader.
+    Suppose we found (dog, animal) and (cat, animal). If we looked
+    backwards from cat, the second path tells us animal links to cat.
+    regular_result() returns (dog, animal, cat). If we followed clicks
+    from cat, collide_result() keeps both paths ending at animal.
     """
 
     start_path: tuple[str, ...]
@@ -163,7 +168,7 @@ class MeetingResult(BaseModel):
     """Sum of edge costs across both paths. Each dictionary move costs one unit."""
 
     def regular_result(self) -> RegularSearchResult:
-        """Join paths when the target reader follows predecessors in the original graph.
+        """Reverse the path from the target and include the meeting word only once.
 
         Also applies to one-way search, whose target path contains just its root.
         """
@@ -187,7 +192,7 @@ type SearchFunction[Result] = Callable[
 
 
 class SearchPolicy(BaseModel):
-    """Select search ordering without selecting or replacing the fitted model."""
+    """Choose how to rank words waiting to be explored by learned search."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
     ordering: Literal["astar", "greedy", "uniform_cost"] = "astar"
@@ -202,7 +207,7 @@ class SearchPolicy(BaseModel):
 
 
 class CollideSearchPolicy(SearchPolicy):
-    """Configure common-descendant search using the shared ordering options."""
+    """Choose which side moves next while looking for a shared word."""
 
     alternate_lanes: bool = False
     """Alternate nonempty lanes when true. Otherwise expand
@@ -210,7 +215,7 @@ class CollideSearchPolicy(SearchPolicy):
 
 
 class SearchPolicies(BaseModel):
-    """Use objective-specific ordering with the same configured prediction model."""
+    """Choose how to explore paths in each game mode using one shared model."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
     regular: SearchPolicy = Field(default_factory=SearchPolicy)

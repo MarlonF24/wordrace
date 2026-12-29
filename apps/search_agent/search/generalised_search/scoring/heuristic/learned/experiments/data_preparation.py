@@ -1,8 +1,9 @@
-"""Prepare identified graph backgrounds and resumable rule shards for model development.
+"""Prepare examples that teach the model how many moves a route takes.
 
-Workers share immutable reference tables and generate distinct rule cases. Each
-case keeps its field/POS family, word form, and traversal direction together.
-Complete stages retain their labels and target partitions when preparation restarts.
+First measure the dictionary graph once for each word form. Then divide the
+game rules among workers. Each worker saves separate results for its rules so
+that a restart can reuse completed work. Assemble those results into training,
+validation and test sets with the same word numbers throughout.
 """
 
 from __future__ import annotations
@@ -20,7 +21,11 @@ import torch
 from pydantic import PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from search_agent.search.contracts import EdgeConstraints
-from search_agent.search.graph.artifacts import GraphIdentity
+from search_agent.search.graph.artifacts import (
+    GRAPH_EDGES_FILENAME,
+    GRAPH_NODES_FILENAME,
+    GraphIdentity,
+)
 from search_agent.search.network_analysis.analysis import load_network
 
 from ..artifacts import (
@@ -37,6 +42,7 @@ from ..data.route_examples import (
 from ..features.graph.index import (
     GraphFeatureIndex,
 )
+from . import BACKGROUND_DIRECTORY, GRAPH_DIRECTORY
 
 
 class ExperimentWorkerSettings(BaseSettings):
@@ -54,7 +60,11 @@ class ExperimentWorkerSettings(BaseSettings):
 
 
 def available_workers(settings: ExperimentWorkerSettings) -> int:
-    """Use spare CPU and RAM while reserving memory for VS Code and graph-loading peaks."""
+    """Estimate how many workers fit on this Linux host, with a minimum of one.
+
+    Allow two CPUs for other work and leave the configured amount of memory
+    free when possible. The reported count never exceeds the requested count.
+    """
     memory = dict(
         line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines()
     )
@@ -79,7 +89,7 @@ def available_workers(settings: ExperimentWorkerSettings) -> int:
 
 
 def generate_rule_shard(arguments: tuple[RouteExampleSettings, Path]) -> str:
-    """Generate one disjoint rule catalogue in an isolated output directory."""
+    """Write examples for the rules assigned to this worker in its own directory."""
     settings, rules_path = arguments
     torch.set_num_threads(1)
     generate(settings.model_copy(update={"rules_path": rules_path}))
@@ -118,7 +128,7 @@ def generate_fresh(
     # Prepare the immutable tables once. Every generator reads the same files.
     source.output_dir.mkdir(parents=True, exist_ok=True)
     vertices = (
-        pl.scan_parquet(source.graph_dir / "nodes.parquet")
+        pl.scan_parquet(source.graph_dir / GRAPH_NODES_FILENAME)
         .select(pl.len())
         .collect()
         .item()
@@ -193,12 +203,17 @@ def generate_fresh(
 
 
 def prepare_backgrounds(inputs: Path, landmarks: int) -> None:
-    """Build both unrestricted directed backgrounds from the verified graph snapshot."""
-    graph_dir = inputs / "resources/graph"
+    """Measure links for displayed words and base forms across the whole dictionary.
+
+    Keep all sections and parts of speech in these measurements even when a
+    particular game permits fewer moves. Models learn from that wider context.
+    """
+    # Verify both source files before recording which graph the measurements describe.
+    graph_dir = inputs / GRAPH_DIRECTORY
     identity = GraphIdentity.read(graph_dir)
     identity.verify_nodes(graph_dir / "nodes.parquet")
-    identity.verify_edges(graph_dir / "edges.parquet")
-    directory = inputs / "data"
+    identity.verify_edges(graph_dir / GRAPH_EDGES_FILENAME)
+    directory = inputs / BACKGROUND_DIRECTORY
     directory.mkdir(parents=True, exist_ok=True)
 
     # Freeze graph provenance before reusing or constructing its reference tables.

@@ -1,10 +1,10 @@
 /**
- * Create game memberships and persist moves under the saved game rules.
+ * Start a race and save moves for the player who made them.
  *
- * Game setup resolves initial word forms and enabled POS tags before insertion.
- * A move checks its token's POS and dictionary-field availability before appending
- * a RaceStep to the selected history. PostgreSQL derives completion and counters
- * from those histories; see gamePlayerLink in schema.ts for the stored fields.
+ * The game stores the rules. Each player has a separate list of words
+ * visited from each end of the race. A move adds one word to one list.
+ * PostgreSQL uses the last word in each list to decide whether the player
+ * has finished. See `gamePlayerLink` for the move count and elapsed time.
  */
 import { db } from './client';
 import {
@@ -12,10 +12,12 @@ import {
     gameTable,
     gamePlayerLink,
     type RaceStep,
-    type Game,
-    type GameInsert,
-    type EnabledKeySet,
+    getGameSettings,
+    hasSelectedSection,
+    type DictionarySections,
+    type GameSettings,
 } from './schema';
+import { makeEnabledKeySet, type EnabledKeySet } from '@/lib/enabled-keys';
 import type { GameMode } from '@/lib/game-modes';
 import { eq, and, sql } from 'drizzle-orm';
 import { cache } from 'react';
@@ -34,184 +36,116 @@ const COLLIDE_FORBIDDEN_POS: ReadonlySet<WinkPosTag> = new Set([
     'SCONJ',
 ]);
 
-/**
- * Build the JSON-storable enabled-key object used by game.availablePos.
- *
- * @param tags - Recognized contextual Wink tags to enable.
- * @returns EnabledKeySet with each supplied tag mapped to true; unlisted tags are absent.
- */
-function createEnabledPosSet(tags: readonly WinkPosTag[]): EnabledKeySet<WinkPosTag> {
-    const result: EnabledKeySet<WinkPosTag> = {};
-    for (const tag of tags) {
-        result[tag] = true;
-    }
-    return result;
-}
-
+// Store the allowed tags with the game so the buttons and hints use the same rules.
 const AVAILABLE_POS_BY_MODE: Record<GameMode, EnabledKeySet<WinkPosTag>> = {
-    normal: createEnabledPosSet(WINK_POS_TAGS),
-    collide: createEnabledPosSet(WINK_POS_TAGS.filter((tag) => !COLLIDE_FORBIDDEN_POS.has(tag))),
+    normal: makeEnabledKeySet(WINK_POS_TAGS),
+    collide: makeEnabledKeySet(WINK_POS_TAGS.filter((tag) => !COLLIDE_FORBIDDEN_POS.has(tag))),
 };
 
 /**
- * Reject endpoints whose contextual POS is disabled by this game's mode.
- *
- * @param mode - Mode name included in a rejected-endpoint message.
- * @param availablePos - Enabled-key set chosen for that mode.
- * @param startToken - First token parsed from the submitted start-word text.
- * @param targetToken - First token parsed from the submitted target-word text.
- * @throws Error identifying a start/target token with an unavailable POS.
+ * Read the first word of the submitted start or target and check that
+ * the mode allows its part of speech. For example, Collide excludes pronouns.
  */
-function assertAllowedEndpointTokens(
-    mode: GameMode,
-    availablePos: EnabledKeySet<WinkPosTag>,
-    startToken: RichToken,
-    targetToken: RichToken
-): void {
-    for (const [label, token] of [
-        ['start', startToken],
-        ['target', targetToken],
-    ] as const) {
-        if (!availablePos[token.pos]) {
-            throw new Error(
-                `${label} word "${token.word}" has unavailable POS "${token.pos}" for ${mode} mode`
-            );
-        }
+function readEndpoint(text: string, label: 'start' | 'target', mode: GameMode): RichToken {
+    const token = tokenizeToRichText(text)[0];
+    if (typeof token !== 'object') {
+        throw new Error(`Enter a ${label} word without leading spaces or punctuation.`);
     }
+
+    // Apply the same restrictions to the starting words as to later clicks.
+    if (!AVAILABLE_POS_BY_MODE[mode][token.pos]) {
+        throw new Error(
+            `Choose a different ${label} word. This mode excludes words tagged ${token.pos}, including “${token.word}”.`
+        );
+    }
+    return token;
 }
 
 /**
- * Create a player row for the cookie identity assigned by `proxy.ts`.
- *
- * The caller supplies the UUID so the browser cookie and database row stay
- * aligned. Existing players are expected to be loaded before this is called.
- *
- * @param playerId - UUID stored in the browser's player cookie.
- * @returns The newly inserted player row.
+ * Choose the dictionary word for a starting word or a later click.
+ * For example, “eats” leads to “eat” when the game uses base forms.
  */
-export async function createPlayer(playerId: string) {
-    const [player] = await db
-        .insert(playerTable)
-        .values({
-            id: playerId,
-            createdAt: new Date(),
-        })
-        .returning();
-    return player;
+function wordForGame(token: RichToken, settings: GameSettings): string {
+    return settings.lemmatise ? token.lemma : token.word;
 }
 
 /**
- * Load one player's saved moves for a game.
- *
- * The row includes moves from both endpoints and whether their latest words match.
- * It does not include the game settings; page loaders request those separately.
- *
- * @param gameId - Game whose race state is requested.
- * @param playerId - Player whose race state is requested.
- * @returns The player's game row, or `undefined` if the player has not joined.
+ * Register the ID from the browser cookie on the first visit.
+ * Repeated or simultaneous requests leave the original creation time intact.
  */
-export async function getGamePlayerLink(gameId: string, playerId: string) {
+export async function ensurePlayerExists(playerId: string): Promise<void> {
+    await db.insert(playerTable).values({ id: playerId }).onConflictDoNothing();
+}
+
+/**
+ * Read one player's moves together with the rules for their game.
+ *
+ * The page and the hint request both need the player's latest words.
+ * Return undefined if this player has no record for the requested game.
+ */
+export async function getPlayerRace(gameId: string, playerId: string) {
     return db.query.gamePlayerLink.findFirst({
-        where: {
-            gameId,
-            playerId,
-        },
+        where: { gameId, playerId },
+        with: { game: true },
     });
 }
 
 /**
- * Validate and create a game, then join the creating player as admin.
+ * Create a game and register its creator as the first player and administrator.
+ * Both records are saved together. If either insert fails, neither is kept.
  *
- * Use the first token from each endpoint, optionally replacing it with its
- * dictionary base form (for example, "eats" becomes "eat"). Check that both
- * words have selected dictionary fields. Collide games also reject endpoint
- * words whose parts of speech are disabled.
+ * The game uses the first word of each input. When base forms are enabled,
+ * “eats” becomes “eat”. If the player chose “eat” and “eats”, the two sides
+ * would already match, so the server refuses to start that race.
+ *
+ * Both words must appear in the dictionary and have at least one of the
+ * selected sections. In Collide, both must also have an allowed part of speech.
  *
  * @param playerId - Player who creates and joins the game.
- * @param gameData - Game settings submitted by the start-game form.
- * @returns The persisted game after the creating player has joined it.
- * @throws Error when no dictionary section is selected, an endpoint is invalid,
- * both endpoints resolve to the same word, or a collide endpoint has a
- * restricted part of speech.
+ * @param gameData - The player's choices from the start form or an earlier game.
+ * @returns The new game, including its ID and creation time.
+ * @throws Error if either word fails these checks, the two words match,
+ * the player selects no section or the database cannot save the race.
  */
-export async function createGame(playerId: string, gameData: GameInsert) {
-    // At least one section is needed to display dictionary text and expose moves.
-    const selectedFieldCount =
-        Object.keys(gameData.sharedLexicalFields ?? {}).length +
-        Object.keys(gameData.exclusiveSenseLexicalFields ?? {}).length +
-        Object.keys(gameData.exclusiveEntryLexicalFields ?? {}).length;
-    if (selectedFieldCount === 0) {
-        throw new Error('At least one lexical field must be selected to create a game');
+export async function createGame(playerId: string, gameData: GameSettings) {
+    // A replay can include the full previous game. Keep only the player's choices.
+    const settings = getGameSettings(gameData);
+    if (!hasSelectedSection(settings)) {
+        throw new Error('Choose at least one dictionary section.');
     }
 
-    // Derive allowed token tags from the mode before resolving either endpoint.
-    const mode = gameData.mode ?? 'normal';
-    const availablePos = AVAILABLE_POS_BY_MODE[mode];
-    const startToken = tokenizeToRichText(gameData.startWord)[0];
-    if (typeof startToken !== 'object') throw new Error('Could not tokenize start word');
+    // Check for a match after choosing the word forms. “eat” and “eats”
+    // can otherwise start a race that has already finished.
+    const startToken = readEndpoint(settings.startWord, 'start', settings.mode);
+    const targetToken = readEndpoint(settings.targetWord, 'target', settings.mode);
+    const startWord = wordForGame(startToken, settings);
+    const targetWord = wordForGame(targetToken, settings);
+    if (startWord === targetWord) throw new Error('Start and target words cannot be the same');
 
-    // Resolve the second endpoint with the same tokenizer and first-token convention.
-    const targetToken = tokenizeToRichText(gameData.targetWord)[0];
-    if (typeof targetToken !== 'object') throw new Error('Could not tokenize target word');
+    // Both words must exist and have at least one of the selected sections.
+    await Promise.all([getWordRecordForGame(settings, startWord), getWordRecordForGame(settings, targetWord)]);
 
-    // Choose displayed or base form once, so stored roots match later move rules.
-    const insertStart = gameData.lemmatise ? startToken.lemma : startToken.word;
-    const insertTarget = gameData.lemmatise ? targetToken.lemma : targetToken.word;
+    // Keep dictionary reads outside the transaction. Only the two writes must
+    // succeed together so a failed registration cannot leave a game with no player.
+    return db.transaction(async (transaction) => {
+        const [game] = await transaction.insert(gameTable).values({
+            ...settings,
+            startWord,
+            targetWord,
+            availablePos: AVAILABLE_POS_BY_MODE[settings.mode],
+        }).returning();
 
-    // Prevent a race whose two chosen root forms already match.
-    if (insertStart === insertTarget) {
-        throw new Error('Start and target words cannot be the same');
-    }
-
-    // Both roots are persisted race steps and must satisfy the same click rule.
-    assertAllowedEndpointTokens(mode, availablePos, startToken, targetToken);
-
-    // Record loading validates word existence and selected-field availability before insertion.
-    await Promise.all([
-        getWordRecordForGame(gameData, insertStart),
-        getWordRecordForGame(gameData, insertTarget),
-    ]);
-
-    // Persist the resolved endpoint forms and server-derived POS mask with the setup.
-    const insert: GameInsert = {
-        ...gameData,
-        startWord: insertStart,
-        targetWord: insertTarget,
-        mode,
-        availablePos,
-    };
-
-    const [game] = await db
-        .insert(gameTable)
-        .values(insert)
-        .returning();
-
-    // Initialize both histories for the creating player after the game row exists.
-    await joinGame(playerId, game, true);
-
-    return game;
-}
-
-/**
- * Add a player to a game and set the initial word for each end of the race.
- *
- * Normal mode shows only the start side, but both move histories are initialized
- * so the same saved game shape supports collide mode and completion checks.
- *
- * @param playerId - Player who joins the game.
- * @param game - Persisted game whose endpoints initialize the lane histories.
- * @param admin - Whether the player can administer the game.
- */
-export async function joinGame(playerId: string, game: Game, admin: boolean = false) {
-    // Use one join timestamp for both initial steps so lane durations share an origin.
-    const time = Date.now();
-
-    await db.insert(gamePlayerLink).values({
-        gameId: game.id,
-        playerId: playerId,
-        admin: admin,
-        startLinks: [{ word: game.startWord, timestamp: time }],
-        targetLinks: [{ word: game.targetWord, timestamp: time }],
+        // Start both clocks together. In normal mode the target list keeps its
+        // initial word, so the same completion check works for both modes.
+        const timestamp = Date.now();
+        await transaction.insert(gamePlayerLink).values({
+            gameId: game.id,
+            playerId,
+            admin: true,
+            startLinks: [{ word: startWord, timestamp }],
+            targetLinks: [{ word: targetWord, timestamp }],
+        });
+        return game;
     });
 }
 
@@ -227,31 +161,25 @@ export async function joinGame(playerId: string, game: Game, admin: boolean = fa
  * @throws DictionaryRecordError if the word is missing or has no selected fields.
  */
 export const getWordRecordForGame = cache(
-    async (
-        game: Pick<GameInsert, 'sharedLexicalFields' | 'exclusiveSenseLexicalFields' | 'exclusiveEntryLexicalFields'>,
-        word: string
-    ) => {
-        return getWordRecord(
-            word,
-            game.sharedLexicalFields,
-            game.exclusiveSenseLexicalFields,
-            game.exclusiveEntryLexicalFields
-        );
-    }
+    (game: DictionarySections, word: string) => getWordRecord(word, game)
 );
 
 /**
  * Check a clicked word and append it to the player's history on one side.
  *
- * The clicked word is looked up as typed or as its dictionary base form,
+ * The server looks up the word as displayed or in its base form,
  * depending on the game setting. The lookup rejects missing words and words
- * without content in the selected dictionary sections before saving the move.
+ * without a selected dictionary section before saving the move. The browser
+ * supplies the token. This check does not establish that the token appeared
+ * in the previous entry.
  *
  * @param gameId - Game that supplies the rules for the move.
  * @param playerId - Player whose history is updated.
  * @param token - Clicked word with its displayed form, base form, and part of speech.
  * @param side - End of the race to extend. Defaults to the start side.
  * @returns The loaded dictionary record, appended step, and completion state.
+ * @throws Error if the game or membership is missing, the move tries to change
+ * a fixed target, the part of speech is disabled or the dictionary lookup fails.
  */
 export async function addRaceStep(
     gameId: string,
@@ -259,7 +187,7 @@ export async function addRaceStep(
     token: RichToken,
     side: 'start' | 'target' = 'start'
 ) {
-    // Read the persisted rules instead of accepting replacement settings from the click.
+    // A click comes from the browser. Only the saved game determines which rules apply.
     const game = await db.query.gameTable.findFirst({
         where: {
             id: gameId,
@@ -269,23 +197,34 @@ export async function addRaceStep(
         throw new Error('Game not found');
     }
 
-    // Apply the same contextual POS restriction enforced by the word-button renderer.
+    // Server actions receive values from the browser even when callers use TypeScript.
+    if (side !== 'start' && side !== 'target') {
+        throw new Error('Choose the start or target side of the race.');
+    }
+
+    // Normal games have a fixed target, even though both histories exist.
+    if (side === 'target' && game.mode !== 'collide') {
+        throw new Error('Only Collide games allow moves from the target word.');
+    }
+
+    // Apply the same part-of-speech restriction as the word buttons.
     if (!game.availablePos[token.pos]) {
         throw new Error(`POS "${token.pos}" is unavailable in this game`);
     }
 
-    const dictionaryWord = game.lemmatise ? token.lemma : token.word;
+    const dictionaryWord = wordForGame(token, game);
 
-    // Loading the record validates the clicked token before appending history.
+    // Check the destination before changing either history.
     const record = await getWordRecordForGame(game, dictionaryWord);
 
-    // Timestamp the validated destination before appending it to its selected lane.
+    // Save the time of this move alongside the word so the page can show each interval.
     const newStep: RaceStep = {
         word: dictionaryWord,
         timestamp: Date.now(),
     };
 
-    // Choose one JSON history column; the database derives completion and counters from it.
+    // Append in PostgreSQL so two writes cannot replace each other's history.
+    // The database recalculates the move count and completion status.
     const historyColumn = side === 'start' ? 'startLinks' : 'targetLinks';
 
     const [updatedPlayerGame] = await db
@@ -296,5 +235,6 @@ export async function addRaceStep(
         .where(and(eq(gamePlayerLink.gameId, gameId), eq(gamePlayerLink.playerId, playerId)))
         .returning();
 
+    if (!updatedPlayerGame) throw new Error('The player has not joined this game.');
     return { record, newStep, found: updatedPlayerGame.found };
 }

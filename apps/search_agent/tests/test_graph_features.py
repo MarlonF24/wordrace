@@ -214,7 +214,10 @@ def test_graph_features_cover_arbitrary_masks_and_match_graph_degrees(
     shutil.copyfile(graph_dir / "graph.json", tmp_path / "graph.json")
     manifest_path = tmp_path / "serving.json"
     manifest_path.write_text(manifest.model_dump_json())
-    predictor = LearnedCostPredictor.load(manifest_path, torch.device("cpu"))
+    saved_manifest = ServingManifest.model_validate_json(manifest_path.read_text())
+    predictor = LearnedCostPredictor.load(
+        saved_manifest, manifest_path.parent, torch.device("cpu")
+    )
 
     async def predict() -> None:
         """Exercise empty and unusual selections through the public word interface."""

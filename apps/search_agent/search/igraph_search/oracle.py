@@ -1,4 +1,9 @@
-"""Compute exact benchmark references from the same tagged arrays as a candidate."""
+"""Check a search algorithm against the shortest routes allowed by the same game.
+
+Build an igraph graph from the links that this game permits. A regular race
+has a fixed target. In Collide, try every possible meeting word and count
+the moves from both starting words together.
+"""
 
 import math
 from itertools import pairwise
@@ -20,7 +25,7 @@ from search_agent.search.generalised_search.link_lookup.array_lookup import Arra
 
 
 class ArrayGraphOracle:
-    """Calculate exact routes with igraph over the candidate array snapshot's edges."""
+    """Find and check routes using the same saved words and links as the search under test."""
 
     def __init__(self, snapshot: ArrayGraph, cache_size: int) -> None:
         """Retain one snapshot and bound memory used by cached rule-filtered graphs."""
@@ -35,14 +40,16 @@ class ArrayGraphOracle:
         """Node and edge content digests identifying the reference graph."""
 
     def _graph(self, rules: EdgeConstraints) -> ig.Graph:
-        """Filter joint relation tags before collapsing repeated endpoint pairs."""
-        import igraph as ig
+        """Keep a link if at least one occurrence of it satisfies all the rules."""
         import numpy as np
         from search_agent.search.graph.adjacency import allowed_tags
 
         cached = self.graphs.get(rules)
         if cached is not None:
             return cached
+
+        # Two mentions of the same word can differ in section or part of speech.
+        # Test each mention before combining repeated links into a single move.
         adjacency = self.snapshot.outgoing.adjacencies[0]
         permitted = allowed_tags(rules)[adjacency.tags]
         sources = np.repeat(
@@ -53,13 +60,15 @@ class ArrayGraphOracle:
             n=len(self.snapshot.outgoing.words), edges=edges, directed=True
         )
         graph.simplify(multiple=True, loops=True)
+
+        # Drop the oldest graph when another combination of rules needs the space.
         if len(self.graphs) >= self.cache_size:
             del self.graphs[next(iter(self.graphs))]
         self.graphs[rules] = graph
         return graph
 
     async def search(self, case: BenchmarkCase) -> SearchResult | None:
-        """Find a shortest regular route or minimum combined Collide meeting."""
+        """Return the shortest route, or None for unknown words or no legal route."""
         import numpy as np
 
         # Unknown words are outside this snapshot, independently of live DB coverage.
@@ -82,6 +91,8 @@ class ArrayGraphOracle:
             meeting = int(combined.argmin())
             if not math.isfinite(float(combined[meeting])):
                 return None
+
+            # Once the best meeting word is known, recover a path to it from each side.
             start_path = cast(
                 list[list[int]], graph.get_shortest_paths(source, to=meeting)
             )[0]
@@ -102,15 +113,21 @@ class ArrayGraphOracle:
         return RegularSearchResult(start_path=tuple(words[v] for v in path))
 
     async def reference(self, case: BenchmarkCase) -> BenchmarkReference:
-        """Distinguish unknown vocabulary from exact unreachability inside the snapshot."""
+        """Report whether a route exists and how many moves the best route needs."""
+        # A word missing from the saved graph leaves the answer unknown.
         words = self.snapshot.outgoing.word_ids
         if case.start not in words or case.target not in words:
             return BenchmarkReference(snapshot_id=self.snapshot_id)
+
+        # When both words are present, an exhaustive search can establish that
+        # the game rules leave no route between them.
         result = await self.search(case)
         if result is None:
             return BenchmarkReference(
                 status="unreachable", snapshot_id=self.snapshot_id
             )
+
+        # Each path includes its starting word, which costs no move.
         return BenchmarkReference(
             status="reachable",
             cost=sum(len(path) - 1 for path in result_paths(result)),

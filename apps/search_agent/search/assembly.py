@@ -1,8 +1,11 @@
-"""Compose game objectives, resource lifetimes, and neutral traversal results.
+"""Build the two search functions the API calls for a game.
 
-The generalized engine receives prepared readers and scorers. DB-backed operations prepare
-request-scoped readers and scorers here, while loaded models and graph arrays are
-reused. Result conversion belongs here because construction selects directions.
+In a regular game, search follows links toward a fixed target. Some algorithms
+also work backward from the target and reverse that part of the route.
+In Collide both sides follow outgoing links until they meet at the same word.
+
+The service can share a graph or a trained model across requests. Searches
+that query PostgreSQL open a separate session for each request.
 """
 
 from __future__ import annotations
@@ -10,13 +13,13 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
 
 from search_agent.search.contracts import (
     EdgeConstraints,
     MeetingResult,
     SearchAlgorithms,
     SearchFunction,
-    SearchPolicies,
 )
 from search_agent.search.generalised_search.algorithm import (
     GeneralisedShortestPathSearch,
@@ -27,9 +30,6 @@ from search_agent.search.generalised_search.scoring import (
     UniformCostScorer,
     make_policy_scorer,
 )
-from search_agent.search.generalised_search.scoring.heuristic.learned.contracts import (
-    CostPredictor,
-)
 from search_agent.search.generalised_search.scoring.heuristic.learned.heuristic import (
     PredictedCostHeuristic,
 )
@@ -38,7 +38,7 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.heuristic 
 def convert_search_result[TSource, TDestination](
     search: SearchFunction[TSource], convert: Callable[[TSource], TDestination]
 ) -> SearchFunction[TDestination]:
-    """Convert found neutral paths while preserving None and propagated exceptions."""
+    """Apply convert to a route when search finds one. Pass through None and errors."""
 
     async def converted(
         start: str, target: str, constraints: EdgeConstraints
@@ -53,14 +53,20 @@ def convert_search_result[TSource, TDestination](
 def build_array_search(
     array_graph: ArrayGraph, *, max_expansions: int, timeout_seconds: float
 ) -> SearchAlgorithms:
-    """Build model-free game searches over one shared, rule-independent snapshot."""
-    # Regular paths join forward successors to reverse predecessors.
+    """Use one saved graph for both modes. Each search gets its own limits.
+
+    max_expansions counts words whose links we read across both sides.
+    timeout_seconds limits exploration after the two sides are ready.
+    """
+    # A click from A to B also tells us A is a possible step before B.
     regular = GeneralisedShortestPathSearch.bidirectional_uniform_cost(
         array_graph.outgoing,
         array_graph.incoming,
         outgoing_work=array_graph.outgoing.estimate_work,
         incoming_work=array_graph.incoming.estimate_work,
     )
+
+    # In Collide both sides follow clicks. Give each side a turn to move.
     collide = GeneralisedShortestPathSearch.collide(
         UniformCostScorer(),
         link_lookup=array_graph.outgoing,
@@ -68,7 +74,7 @@ def build_array_search(
         max_cost=math.inf,
     )
 
-    # Bind one request allowance across the lanes of either game objective.
+    # Apply the same limits in both modes and return the paths each mode needs.
     return SearchAlgorithms(
         convert_search_result(
             partial(
@@ -130,30 +136,47 @@ def build_database_search(
 
 
 def build_learned_search(
-    predictor: CostPredictor,
-    policies: SearchPolicies,
+    manifest_path: Path,
     *,
     link_lookup: LinkLookup | None = None,
     max_expansions: int = 1000,
     timeout_seconds: float = math.inf,
 ) -> SearchAlgorithms:
-    """Use one selected predictor with objective-specific ordering and request resources.
+    """Load one model and the instructions for using it in both game modes.
 
-    link_lookup selects a saved outgoing reader when supplied; otherwise assembly
-    constructs a live DB reader. This chooses an edge backend, never another model.
-    The predictor retains shared model/assets; target caches live inside each bind.
+    The API and benchmarks use the same CPU setup. Supply link_lookup to
+    follow links from a saved graph. Otherwise search reads them from
+    PostgreSQL. Both setups can query the database for word vectors.
     """
+    # Keep the training libraries out of processes that use uniform-cost search.
+    import torch
+
+    from search_agent.search.generalised_search.scoring.heuristic.learned.serving.config import (
+        ServingManifest,
+    )
+    from search_agent.search.generalised_search.scoring.heuristic.learned.serving.predictor import (
+        LearnedCostPredictor,
+    )
+
+    # Read once so the model and its search settings come from the same file
+    # even if a deployment replaces the manifest while the model loads.
+    manifest = ServingManifest.model_validate_json(manifest_path.read_text())
+    predictor = LearnedCostPredictor.load(
+        manifest, manifest_path.parent, torch.device("cpu")
+    )
+    policies = manifest.search
 
     async def search_meeting(
         start: str, target: str, constraints: EdgeConstraints, *, is_collide: bool
     ) -> MeetingResult | None:
-        """Inject this request's session before preparing any heuristic target."""
+        """Keep the session open until the last prediction and link lookup finish."""
         from search_agent.db.connections import ASYNC_SESSION_MAKER
         from search_agent.search.generalised_search.link_lookup.database_lookup import (
             DatabaseLinkLookup,
         )
 
         async with ASYNC_SESSION_MAKER() as session:
+            # Both modes share the predictor but can rank its estimates differently.
             policy = policies.collide if is_collide else policies.regular
             heuristic = PredictedCostHeuristic(
                 predictor, session, unreachable_penalty=policy.unreachable_penalty
@@ -162,6 +185,9 @@ def build_learned_search(
             lookup = (
                 link_lookup if link_lookup is not None else DatabaseLinkLookup(session)
             )
+
+            # The database stores outgoing links. A regular search stops at the
+            # fixed target, while Collide can follow links from either end.
             if is_collide:
                 search = GeneralisedShortestPathSearch.collide(
                     scorer,

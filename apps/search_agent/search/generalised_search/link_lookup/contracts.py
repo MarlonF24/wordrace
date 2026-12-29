@@ -1,4 +1,4 @@
-"""Bind direction-configured neighbor providers to request-specific game rules."""
+"""Choose a direction once, then apply each game's rules when reading links."""
 
 from typing import Protocol, runtime_checkable
 
@@ -9,8 +9,8 @@ from ..frontier import BoundLinkLookup
 
 @runtime_checkable
 class LinkLookup(Protocol):
-    """Prepare rule-specific readers without changing a provider's traversal direction."""
+    """Create a reader for a search that follows links in this direction."""
 
     def bind_constraints(self, rules: EdgeConstraints) -> BoundLinkLookup:
-        """Return a reader carrying the exact immutable rules used by its calls."""
+        """Use these rules for every group of words read during the search."""
         ...

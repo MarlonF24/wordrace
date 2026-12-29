@@ -1,4 +1,8 @@
-"""Adapt frozen learned-evaluation queries to shared array-search measurement."""
+"""Repeat regular searches with the compact graph to compare them with model results.
+
+Use the same word pairs, game rules and known route costs as the saved report.
+Collide asks for a shared destination, which this comparison does not measure.
+"""
 
 import asyncio
 import time
@@ -26,6 +30,7 @@ from search_agent.search.generalised_search.link_lookup.array_lookup import (
     ArrayGraph,
     ArrayLinkLookup,
 )
+from search_agent.search.graph.artifacts import GRAPH_TAGGED_DIRECTORY
 
 
 class MeasuredLinkLookup:
@@ -174,8 +179,10 @@ def benchmark_compact(
     tables: Path,
     output: Path,
 ) -> None:
-    """Assess fixed regular queries using aligned graph assets and exact references."""
-    graph = ArrayGraph.load(nodes, tables / "tagged")
+    """Write one measurement for each distinct regular query to a Parquet file."""
+    graph = ArrayGraph.load(nodes, tables / GRAPH_TAGGED_DIRECTORY)
+
+    # A report has a row per model. The same query needs only one new measurement.
     population = (
         pl.read_parquet(queries)
         .filter(pl.col("mode") == "regular")

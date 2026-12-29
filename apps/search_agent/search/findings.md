@@ -2,9 +2,17 @@
 
 ## Evaluation scope
 
-The search migration was evaluated on 3 September 2026 with broad screening,
-four 100-case finalist suites, and a focused regular-search tuning pass. Every
-measured configuration completed without an exception.
+These results describe a run on 3 September 2026. A regular search tried to
+reach a fixed word. A Collide search tried to reach the same word from two
+starting points. In the main comparison, both modes required a route costing
+**less than 8**. A route of exactly eight moves was already too long. A later test varied
+this limit separately from the number of words search could explore.
+
+The first round screened algorithms on small groups of examples. The
+finalists ran on four groups of 100 cases each. A further round tuned
+regular search. Every configuration ran without an exception, even though
+some searches failed to find a route. The tables describe those rules and
+budgets only.
 
 | Setting | Screening | Final |
 | --- | ---: | ---: |
@@ -15,12 +23,16 @@ measured configuration completed without an exception.
 | Collide algorithms | 6 | 3 finalists |
 | Cost limit | Exclusive `max_cost=8` | Exclusive `max_cost=8` |
 
-Screening covers every combination of lemma/raw links, glosses/all lexical
-fields, and all/collide POS sets. Final evaluation uses game-oriented gloss
-edges with all POS for regular search and the restricted collide POS set for
-collide search, each in lemma and raw link modes. Screening combines 10 curated
-and 10 seeded generated cases; each final suite combines the same curated cases
-with 90 generated cases.
+The first round varied three choices independently. Search followed either
+displayed words or their base forms. It used either definitions alone or all
+dictionary sections. It allowed either all parts of speech or the smaller
+set used in Collide. Each combination had 10 hand-picked cases and 10
+generated using a fixed random seed.
+
+The final round used definitions alone. Regular search allowed all parts of
+speech and Collide used its restricted set. Each mode ran with both word
+forms. Each group kept the same 10 hand-picked cases and added 90 generated
+cases.
 
 A **reachable case** has a route in the corresponding exported igraph snapshot.
 A **successful case** returns paths with the requested endpoint relationship.

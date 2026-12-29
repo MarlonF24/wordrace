@@ -1,360 +1,202 @@
-# WordRace Search Agent
+# Find routes between dictionary words
 
-Search services for the WordRace dictionary graph. The API defaults to `SEARCH_ALGORITHM=uniform_cost`, which traverses saved graph arrays without database queries.
+The WordRace web app asks this service for a route from the player's
+current position. Each click costs one move. The default service reads
+a saved copy of the dictionary links and tries the cheapest paths first.
+It needs neither a trained model nor a live database connection.
 
-## Running the API
+## Start the API
 
-The server reads `API_HOST` and `API_PORT`; local defaults are `127.0.0.1:8000`.
+Install uv and [prepare the compact graph](search/graph/compact/README.md).
+The default location is `apps/search_agent/search/graph/compact`. If the
+files are elsewhere, set `SEARCH_GRAPH_DIR` to the absolute path of the
+directory containing `graph.json`, `nodes.parquet` and `tagged/`.
 
 ```bash
+# From the repository root, start the API with the default algorithm.
 uv run --directory apps --project search_agent python -m search_agent.main serve
 ```
 
-`GET /health` is reserved for process/container readiness checks.
+The commands in this guide start at the repository root. `--directory apps`
+makes `apps` the Python working directory. Settings come from the process
+environment and `apps/.env` if present. To read the repository's `.env`, add
+`--env-file ../.env` before `python`. Check host paths first. The example
+`SEARCH_GRAPH_DIR` is for a container.
 
-Run worker commands as modules with `python -m search_agent...` so Python resolves
-their package imports. Imports within the same component use relative paths of up
-to three levels. Imports across components, such as a learned scorer importing
-graph contracts, use the full package path to make the dependency clear.
+The defaults are `API_HOST=127.0.0.1` and `API_PORT=8000`. Open
+[the interactive API](http://127.0.0.1:8000/docs) to send a request.
+`GET /health` checks that the process can respond. Try an actual search
+to check the data.
 
-## Python formatting
+## Try both game modes
 
-Ruff is installed by the project's development dependencies. From the repository
-root, format the Python application, notebooks and deployment scripts together:
+These examples use the [three-word dictionary](../nextjs_app/README.md#try-a-three-word-dictionary).
+The definitions of dog and cat both contain pet. The definition of pet
+contains cat and dog. A different dictionary can give different routes.
 
 ```bash
-# Apply the project's Python formatting rules in one pass.
-apps/search_agent/.venv/bin/ruff format apps/search_agent scripts
+# Allow nouns in definitions. Follow the spelling shown in the text.
+request='{"start":"dog","target":"cat","constraints":{"lemmatized":false,"available_lexical_fields":["glosses"],"available_pos":["NOUN"]}}'
 
-# Check formatting without modifying files.
-apps/search_agent/.venv/bin/ruff format --check apps/search_agent scripts
+# In a normal race, follow clicks all the way to cat.
+curl --json "$request" http://127.0.0.1:8000/search
+
+# In Collide, follow clicks from both ends until the words match.
+curl --json "$request" http://127.0.0.1:8000/collide-search
 ```
 
-## Search with saved adjacency arrays
+The first response gives one path. Three words mean two moves.
 
-`ArrayGraph` supplies incoming and outgoing links from one memory-mapped snapshot.
-Each reader filters relation labels for the request's word form, field and POS.
+```json
+{"start_path":["dog","pet","cat"]}
+```
+
+The second gives two paths. Count one move from dog and one from cat.
+Both lists include pet because that is where the paths meet.
+
+```json
+{"start_path":["dog","pet"],"target_path":["cat","pet"]}
+```
+
+Change `NOUN` to `VERB`. Neither definition now supplies a legal move.
+Both endpoints return **HTTP 404** when the search ends without a route.
+On a larger dictionary, a time or work limit can produce the same answer
+even when a route exists. A server error has a different status.
+
+### What the rules mean
+
+- The API converts both endpoints to lowercase. `Ice Cream` becomes
+  `ice cream`. It preserves spaces and punctuation. Empty strings and
+  values of other types fail validation. Accepting a spelling as input
+  does not guarantee the graph contains it.
+- `lemmatized` defaults to true. A click on **eats** then leads to **eat**.
+  The setting applies to links. It leaves the supplied endpoints alone.
+- `available_lexical_fields` selects dictionary sections. `glosses` means
+  definitions. `available_pos` selects parts of speech in the source text.
+  Each omitted list allows all its choices. An empty list allows none.
+  The same occurrence must satisfy both selections.
+- The [graph export](search/graph/export.py) includes only nonempty words
+  without whitespace. The game also checks whether the destination has a
+  selected section. Search does not perform that last check. This can
+  explain a difference between a hint and a playable route.
+
+## Search limits and implementations
+
+`SEARCH_ALGORITHM=uniform_cost` is the production default. Both sides
+of a search share `SEARCH_MAX_EXPANSIONS` (500 by default). Reading the
+links for one word uses one expansion. `SEARCH_TIMEOUT_SECONDS` defaults
+to 2. Timing starts after preparing the readers and scorers. Work between
+time checks can run longer. When either limit is reached, the service
+returns the cheapest route it found, if any. It may still be possible to
+find a shorter route.
+
+- [assembly.py](search/assembly.py) chooses how to explore each side.
+  Regular search works forwards from the start and backwards from the
+  target. Collide follows outgoing links from both ends.
+- [How the algorithm works](search/generalised_search/README.md) follows
+  one turn, explains how we decide what to explore next and shows when we
+  can safely stop looking for a cheaper route.
+- `igraph` uses the raw graph in `search/graph/data` and finds exact routes
+  without the expansion and time limits. `learned` needs PostgreSQL and
+  the model files described in the [learning guide](search/generalised_search/scoring/heuristic/learned/README.md).
+  The release workflow packages the compact graph for uniform-cost search.
+
+### Call the default search from Python
+
+Run this from `apps` with the search project's Python environment.
+Use `await` directly if you already have an event loop.
 
 ```python
+import asyncio
 from pathlib import Path
 
-from search_agent.search.contracts import MeetingResult
-from search_agent.search.generalised_search.algorithm import (
-    GeneralisedShortestPathSearch,
-)
+from search_agent.search.assembly import build_array_search
+from search_agent.search.contracts import EdgeConstraints
 from search_agent.search.generalised_search.link_lookup.array_lookup import ArrayGraph
-from search_agent.search.assembly import convert_search_result
 
-# The deployment supplies both graph directions and knows how to join their paths.
-snapshot = Path("/path/to/serving-bundle")
-graph = ArrayGraph.load(snapshot / "nodes.parquet", snapshot / "tables/tagged")
-traversal = GeneralisedShortestPathSearch.bidirectional_uniform_cost(
-    graph.outgoing,
-    graph.incoming,
-    outgoing_work=graph.outgoing.estimate_work,
-    incoming_work=graph.incoming.estimate_work,
-)
-regular_search = convert_search_result(traversal.search, MeetingResult.regular_result)
+# Open the saved files once. Both game modes can reuse the same graph.
+snapshot = Path("search_agent/search/graph/compact")
+graph = ArrayGraph.load_compact(snapshot)
+search = build_array_search(graph, max_expansions=500, timeout_seconds=2)
+
+# With no explicit section or part-of-speech filters, allow all of them.
+rules = EdgeConstraints(lemmatized=False)
+print(asyncio.run(search.regular("dog", "cat", rules)))
+print(asyncio.run(search.collide("dog", "cat", rules)))
 ```
 
-Call `await regular_search(start, target, constraints)` for a regular API result.
-`traversal.search(...)` returns neutral `MeetingResult` paths and total cost.
-The algorithm does not decide how its readers' directions relate to the game.
-Assembly uses `regular_result()` when the target path follows predecessors, and
-`collide_result()` when both paths follow outgoing links. Igraph's methods already
-return API results and can be passed directly as search callables.
+A search returns `None` when it finds no answer. If you need both paths
+before conversion, call `GeneralisedShortestPathSearch.search` and inspect
+[MeetingResult](search/contracts.py).
 
-The `one_way()`, `directed()`, `collide()` and `bidirectional_uniform_cost()`
-constructors configure the same traversal. One-way search expands only the start
-queue and keeps the target as a discovered meeting node. Uniform-cost search orders
-paths by accumulated edge cost. Breadth-first scoring orders by move count instead.
-A complete-frontier batch (`batch_size=None`) is supported, as are bounded batches.
-No layer-specific setting is required.
+## Compare search implementations
 
-`max_expansions` is shared across both lanes. `timeout_seconds` is cooperative and
-starts after reader/scorer preparation. `max_solutions` limits the number of
-strictly improving solutions published by the search. None allows all improvements
-within the resource limits. A finite solution limit can return a longer route.
-Even uniform-cost bidirectional search can discover a long meeting first, so its
-cost bounds must exclude improvements before optimality is established. The
-algorithm can add the two pending path-cost bounds and the minimum edge cost
-when both readers permit exactly reversed steps. This is safe because every
-shared discovered word is checked for a meeting immediately. Collide uses the
-weaker minimum of the two path-cost bounds, since its paths may meet words
-already explored by the other lane.
+Run the same list of queries against each selected algorithm. The array
+and igraph benchmark options share a compact graph so differences in the
+dictionary cannot change the comparison.
 
-The scorer declares two separate guarantees. `is_upper_bounded_by_current_cost`
-means its priority is at most the cost already spent on that path.
-`is_lower_bound_on_total_cost` means its priority is at most the cost of completing
-that path to the opposite root, using its own reader's rules. The latter can prune
-meeting solutions when its reader permits every reversed step of the other reader.
-It also applies when the other root is stationary. For example, outgoing/incoming
-readers qualify on both sides; a bidirectional reader paired with an outgoing reader
-qualifies on the bidirectional side. Two outgoing Collide readers generally do not
-qualify: reaching a common descendant can be cheaper than reaching the opposite root.
-The algorithm derives these relationships from the bound readers' constraints.
-
-Queue-wide stopping also requires retaining every route prefix. A finite queue limit
-or a per-lane cost cap below the complete-route cap disables that stopping shortcut.
-Each eligible frontier supplies a separate bound on the whole solution; the algorithm
-uses the strongest applicable bound without adding complete-route estimates together.
-
-`FrontierSelection.LEAST_WORK` uses `start_work` and `target_work` to compare the work
-of reading the two queues. The defaults count queued words. Array readers can instead
-count the stored links those words would require reading. Both callbacks must use the
-same units. These estimates affect which side expands, independently of route costs
-and the scorer's ordering within each side.
-
-`search.adjacency.prepare_tagged_edges` creates the shared format from exported
-edges. Node and edge files must belong to one export. Vocabulary remains the
-snapshot's vocabulary, including its existing single-token restrictions. The API's
-configured algorithm selection is unchanged.
-
-## Runtime Artifacts
-
-### Generating language embeddings
-
-Run the optional Sentence Transformers seeder against an **offline database with
-an empty `ml.embeddings` table** and the dictionary vocabulary already loaded:
-
-```bash
-# Encode vocabulary in GPU batches and COPY vectors into PostgreSQL in bounded chunks.
-uv run --directory apps --project search_agent --extra embeddings \
-  python -m search_agent.db.ML.seed_embeddings --device cuda --batch-size 512
-```
-
-Normal `DB_HOST`, `DB_NAME`, and other database environment settings select the
-destination. Use `--device cpu` without a GPU. `--model-id`, `--revision`,
-`--max-sequence-length` and `--chunk-size` configure generation. The model must
-produce the 384 values required by the current database schema. Sentence Transformers
-handles tokenization, saved pooling rules and normalized float32 output.
-
-The script resolves the Hub revision to an exact commit, generates all nonempty
-dictionary vocabulary keys, including multiword terms, without definitions, uses PostgreSQL COPY, and rebuilds the vector
-index once. Database writes commit together, with generation metadata stored as a
-table comment. It also writes `embedding-generation.json` after commit. Publish this
-JSON alongside data-only dumps, which omit table comments. It records settings,
-package versions, model modules, timestamps and the number of generated vectors.
-The script refuses to mix new vectors into a populated table.
-
-The removed NPU exporter at `ec2a610^` used
-`sentence-transformers/all-MiniLM-L6-v2`, a six-token limit, and normalized vectors.
-The repository does not establish which revision and settings produced the later
-GPU-seeded database. The new script defaults to a 256-token limit. Regeneration
-creates a new embedding dataset that needs validation with any model using language
-features.
-
-The production image includes a pinned compact graph under `search/graph/compact`.
-It contains `nodes.parquet`, `graph.json`, `tagged/layout.json`, and six NumPy arrays for incoming
-and outgoing neighbours, offsets, and relation labels. Rules select allowed labels
-per request, so arbitrary field/POS combinations and both word-form settings share
-one snapshot. Containers build no filtered graphs and perform no traversal DB queries.
-
-Regular games use bidirectional uniform-cost search. Collide follows outgoing links
-from both endpoints to find a common word. Both use a shared limit of 500 expanded
-words and a cooperative 2-second traversal timeout, configured with
-`SEARCH_MAX_EXPANSIONS` and `SEARCH_TIMEOUT_SECONDS`. The cheapest discovered answer
-is returned when a budget expires. Automatic bounds can prove optimality earlier.
-`max_solutions=None` allows all strictly improving answers until these stopping rules.
-
-The current snapshot covers nonempty single-token dictionary keys. Re-export it when
-dictionary links change. `SEARCH_GRAPH_DIR` selects its directory. Alternative
-`igraph` and `learned` configurations require their own separately supplied graph
-or model artifacts. The production workflow packages the uniform-cost graph only.
-
-Database embeddings and the processed dictionary live in PostgreSQL rather than the image. Export their runtime tables from any reachable PostgreSQL instance using portable custom-format dumps:
-
-```bash
-WORDRACE_DATABASE_URL='postgresql://user:password@localhost:5432/wordrace'
-pg_dump \
-  --dbname="$WORDRACE_DATABASE_URL" \
-  --data-only \
-  --format=custom \
-  --table=dictionary.dictionary \
-  --table=dictionary.words \
-  --file=apps/nextjs_app/dictionary.dump
-
-pg_dump \
-  --dbname="$WORDRACE_DATABASE_URL" \
-  --data-only \
-  --format=custom \
-  --table=ml.embeddings \
-  --file=apps/search_agent/ml_embeddings.dump
-```
-
-Use the libpq `postgresql://` scheme rather than a SQLAlchemy driver scheme such as `postgresql+asyncpg://`. Percent-encode reserved characters in URI credentials.
-
-Upload the prepared compact directory to the Dataset repository:
-
-```bash
-# Upload the node map and both adjacency directions as one snapshot.
-uvx --from huggingface-hub hf upload OWNER/wordrace-data \
-  apps/search_agent/search/graph/compact graph/compact --repo-type dataset
-```
-
-Set GitHub production variables `SEARCH_GRAPH_REPOSITORY` and
-`SEARCH_GRAPH_REVISION` to this Dataset repository and its full commit ID.
-The workflow downloads explicit filenames and fails on missing files.
-`HF_TOKEN` needs read access to that dataset during the build. No model repository
-is required. Database dumps remain separate PostgreSQL bootstrap inputs.
-
-uv installs the locked Python environment inside the image with `uv sync`. `uv build` is not used because it produces Python distribution archives rather than deployable OCI images, and this service is not published as a Python library.
-
-## Search API
-
-`POST /search` and `POST /collide-search` accept the same typed request:
+Save a JSON list as `apps/cases.json`. Give each case a unique identifier.
+For example, try both modes with the same words and rules.
 
 ```json
-{
-    "start": "dog",
-    "target": "cat",
-    "constraints": {
-        "lemmatized": true,
-        "available_lexical_fields": ["glosses", "synonyms"],
-        "available_pos": ["NOUN", "VERB"]
-    }
-}
+[
+  {"identifier":"to-cat","start":"dog","target":"cat","mode":"regular","constraints":{"lemmatized":false}},
+  {"identifier":"meet","start":"dog","target":"cat","mode":"collide","constraints":{"lemmatized":false}}
+]
 ```
-
-Regular search returns one complete directed path:
-
-```json
-{
-    "start_path": ["dog", "animal", "cat"]
-}
-```
-
-Collide search returns two complete outgoing paths whose final word is the same:
-
-```json
-{
-    "start_path": ["dog", "animal"],
-    "target_path": ["cat", "animal"]
-}
-```
-
-A valid request with no legal path returns HTTP 404. Operational failures remain
-service errors. Link counts are derived from the returned paths rather than
-duplicated in the response.
-
-`LookupWord` in `search/contracts.py` defines word normalization for requests and
-public search methods. Pydantic converts nonempty strings to lowercase. For
-example, `"Ice Cream"` becomes `"ice cream"`. Spaces and punctuation remain
-unchanged. This conversion neither derives a base form nor checks dictionary
-membership. Empty or non-string endpoints are rejected before search begins.
-
-Validation settings belong to each boundary rather than a global switch. Word
-conversion applies specifically to `LookupWord` fields, so case-sensitive values
-such as the `"NOUN"` POS tag retain their spelling. Internal readers and scorers
-receive normalized keys and avoid repeated call validation during traversal.
-
-Both endpoints use `SEARCH_ALGORITHM`. The production default is `uniform_cost`
-with the saved graph and resource limits described above.
-
-## Search state and scoring
-
-A `SearchNode` records a word, accumulated cost, depth, and parent. `best_by_word`
-retains the cheapest admitted path for each word, including expanded and beam-trimmed
-paths. OPEN holds at most one stored priority per word. Admitting a cheaper path
-immediately removes its obsolete OPEN entry before deciding whether to enqueue it.
-
-Lookup factories have a fixed direction and bind request rules through
-`bind_constraints`. Bound lookups expose their `LinkLookupConstraints`. Scorer
-factories bind both live `FrontierView` objects. These read-only interfaces expose
-current properties; retaining a view remains valid when beam trimming replaces OPEN.
-Priorities stay fixed once enqueued, until a cheaper path is admitted and rescored.
-
-Uninformed and informed scorer bases describe their use of domain information.
-`PathMetricsScorer` supplies cost/depth-only formulas. `HeuristicScorer` prepares
-`h(candidate_word, opposite_root_word)` under the owning lookup's constraints.
-Uniform cost uses `g`; greedy uses `h`; A-star uses `g + weight * h`. Zero weight
-avoids heuristic work. Concrete embedding and learned heuristics live in their own
-implementation modules; the heuristic contract has no numerical or DB dependency.
-
-Assembly opens a DB session for each complete database-backed search and converts
-meeting paths into the requested game result. Expansion pops a
-batch, reads links, constructs children, and admits strict improvements. It returns
-the number of words expanded separately from admitted children. The algorithm
-checks meetings and publishes an improved result before awaiting scoring again.
-It then enqueues useful continuations and trims the optional beam.
-
-`max_cost` exclusively bounds combined solution cost in every constructor.
-`max_lane_cost` exclusively bounds either individual path. Given an incumbent,
-the algorithm computes the minimum of its cost and `max_cost`, then limits admitted
-nodes by that value and `max_lane_cost`. Continuations must additionally leave room
-for `MIN_EDGE_COST`. Boundary children can complete meetings without expansion.
-
-Bound scorers expose `f <= g` and fixed-target `f <= g + h*` guarantees. Both default
-to false. The second alone cannot bound a Collide meeting. Remaining cost at the
-goal is zero. Queue/cost limits and the graph-direction assumptions determine
-whether global stopping proofs apply. A finite beam retains the best eligible
-stored priorities and preserves discovered paths, but sacrifices completeness and
-optimality; trimmed words reenter only after a strict cost improvement.
-
-## Search Benchmark
-
-The shared runner accepts frozen `BenchmarkCase` records and named async operations.
-Model-free and learned evaluations share timing, failure recording, result validation,
-and reference handling. Candidate selection and prediction-quality reports remain
-in the learned package. Unmeasured telemetry is null rather than an invented zero.
 
 ```bash
-# Compare explicitly selected backends using frozen endpoint/rule cases.
+# Read cases.json and write both reports under results/.
 uv run --directory apps --project search_agent python -m search_agent.main benchmark \
   --cases cases.json --output results --algorithm array --algorithm igraph
 ```
 
-Each JSON case contains `identifier`, `start`, `target`, `mode` (`regular` or
-`collide`), and complete `constraints`. Optional `reference` metadata distinguishes
-reachable costs, unreachable pairs, and unavailable answers. Output files are
-`queries.parquet` and `summary.csv`. Failed queries stay in timing summaries; pooled
-percentiles and averages of per-rule percentiles have distinct names.
+Two cases and two algorithms produce four measurements in
+`apps/results/queries.parquet`. Open `apps/results/summary.csv` for a
+comparison. Failed queries count towards elapsed time. The report
+separates percentiles for all queries together from the mean of the
+percentiles calculated separately for each set of rules.
 
-Arrays and the exact oracle share a snapshot. Live DB traversal has broader token
-coverage, so snapshot costs are diagnostic for DB runs and optimality metrics remain
-unset. The runner uses each search's cooperative timeout; it adds no outer timeout
-that could discard an incumbent. Igraph is an unbounded exact backend.
+Optional `reference` data can supply an exact answer, identify an
+unreachable pair or mark the answer as unknown. The array and igraph
+benchmarks calculate exact answers again using the selected graph.
 
-## Graph Contract
+The benchmark can check each returned path and compare its cost to an
+independent shortest path. Live database searches can see words outside
+the graph, so their reports leave optimality unset. An empty measurement
+means the runner did not collect that value. A search that times out can
+still contribute the best route it found.
 
-`dictionary.all_links` is authoritative for relations, grouped as
-`word|lemma -> dictionary field -> contextual token POS -> token strings`. The live DB
-lookup lowercases targets and deduplicates them without adding vocabulary queries.
+## Train and evaluate an optional model
 
-`search.graph.export` exports its projection onto every nonempty `Words` key without
-whitespace, including isolated vertices. Nodes and edges come from one read-only,
-repeatable-read snapshot. Embedding coverage never selects graph vertices.
-
-Raw exports contain `nodes.parquet`, `edges.parquet`, and `graph.json`. Nodes contain
-`node_id` and `word`; edges contain `source_id`, `target_id`, `edge_type`, `lemmatized`,
-and `target_pos`. `GraphIdentity` records hashes, counts, and label ordering.
-Compact assets copy the exact node bytes and identity and add tagged incoming/outgoing
-arrays. Equal dimensions cannot substitute for matching identities.
-
-```bash
-# Export a new immutable graph directory; completed exports are never overwritten.
-uv run --directory apps --project search_agent python -m search_agent.search.graph.export --help
-```
-
-Arrays support outgoing, incoming, and their union. Existing raw/lemma background
-measurements retain their original directed meaning. Game destination-field-presence
-validation is a separate known difference and is not applied by this search graph.
-
-## Cost Approximation
-
-`DenseCostNetwork` predicts reachability and remaining graph cost under the
-same settings used by search. Each 1,570-column row contains current and target
-embeddings, pair interactions, the lemmatization flag, the lexical-field mask,
-and the 18-value Wink POS mask. Dataset generation and
-the word predictor used by `LearnedCostHeuristic` use the same numerical layout.
+A model estimates how many moves remain and whether a route exists.
+Search uses these estimates to choose which paths to explore. The
+[learning guide](search/generalised_search/scoring/heuristic/learned/README.md)
+explains the inputs, evaluation reports and deployment requirements.
+See [features/schema.py](search/generalised_search/scoring/heuristic/learned/features/schema.py)
+for the current input columns. Models can also use graph measurements.
 
 ### Generate, train, and evaluate
 
-`data.route_examples` is the production generator. It samples graph vocabulary,
-freezes held-out field/POS families, and expands both word forms and all traversal
-directions. Missing language vectors follow the feature provider's zero-vector rule.
-The training runner accepts existing datasets and supports train, validate, and
-evaluate; generation has its own entrypoint.
+First prepare the graph, word vectors and background measurements described
+in [the generator settings](search/generalised_search/scoring/heuristic/learned/data/route_examples.py).
+The generator reserves combinations of sections and parts of speech for
+later evaluation. It keeps both word forms and all directions for each
+reserved combination out of training.
+
+The generator works backwards from each target through allowed links.
+Each step costs one move, so the first visit to a word gives its minimum
+move count. A label of `-1` means the word cannot reach that target.
+
+To resume interrupted generation, keep the same files and settings. The
+generator compares the saved `inputs.json` with the current inputs,
+including the source of `route_examples.py` and `features/graph/lookup.py`.
+Even a documentation edit in those two files changes the recorded hash.
+For a new experiment use a new output directory.
+
+The first command lists options. It does not create data. The second trains
+on a dataset already generated under `apps/generated` and needs a new
+`apps/runs/baseline` directory.
 
 ```bash
 # Inspect generation inputs and run a baseline fit on a generated training dataset.
@@ -368,78 +210,126 @@ Dataset/model schemas include the direction feature after the POS mask. Current
 versions are dataset 3, neural artifact 5, tree artifact 4, and serving manifest 3.
 Earlier assets require their frozen source; the runtime rejects them explicitly.
 
-### Evaluation partitions and metrics
+### Decide what to hold out
 
-`--data.split-by target` is the default. It keeps identical target embeddings
-in one partition, including embedding collisions, because existing tensor files
-do not retain word identifiers. Sources may still appear across partitions.
-`source` holds out source embeddings instead of targets.
-`configuration` holds out complete lemma/lexical-field/POS combinations; `row`
-evaluates new pairs among potentially familiar endpoints and settings. The
-80/10/10 fractions apply to groups, so row fractions can differ. Set
-`--data.split-seed` independently of `--training.seed` to compare initialization
-seeds on identical partitions. At least
-one group is reserved for each partition, and validation must contain reachable
-rows. These splits answer different questions and should use separate runs.
+The default `--data.split-by target` tests how well predictions work for
+target words withheld from training. Sources may still recur. When the
+dataset supplies word IDs, they identify each word. Otherwise identical
+vectors stay together, even if they represent different words.
 
-TorchMetrics accumulates statistics over the entire validation/test partition.
-Distance MAE, residual population standard deviation, and R² include reachable
-rows only. `cost_group_mae` averages each observed distance bin's MAE with
-equal weight; bins are 0–15 and 16-or-more. This reveals errors hidden by common
-short distances. Precision, recall, and specificity include both classes at a zero
-logit cutoff. Regression is undefined when there are no reachable rows; R² is
-also undefined with fewer than two. Undefined values are `null` in JSON reports.
-The best checkpoint minimizes validation MAE. Test results are a final assessment
-and must not drive iterative feature selection.
+| Split | What stays together |
+| --- | --- |
+| `target` or `source` | All rows with the same word at the selected end. |
+| `configuration` | All rows with the same word form, sections, parts of speech and direction. |
+| `row` | Each row is assigned separately. Both endpoints and rules can recur. |
 
-### Training artifacts and resuming
+With IDs, the loader also checks for equivalent questions. For example,
+asking for the distance from A to B forwards is equivalent to asking
+from B to A backwards under the same rules. If both occur in different
+partitions, keep the test examples first, then validation, then training.
 
-Each run stores the validated configuration, dataset SHA-256, supplied provenance,
-feature count, split indices, CSV metrics, and complete Lightning checkpoints.
-`checkpoints/last.ckpt` includes optimizer, scheduler, loop, callback, and loader
-shuffle state for epoch-boundary resumption. Pass `--checkpoint` with the same
-dataset content, split, training batch size, and optimization recipe; mismatches
-are rejected. Evaluation can use another device or batch size, and dataset files
-can be relocated when their contents remain identical.
-Changing the epoch horizon changes the cosine schedule and requires a new run.
-A file hash verifies dataset identity but cannot recover an unknown encoder's
-model revision, pooling, precision, or generation method.
+The default 80/10/10 split divides groups. Row counts can differ. At least
+one group is reserved for each partition. Validation needs reachable
+examples. Set `--data.split-seed` separately from `--training.seed` to
+compare different initial models on the same split.
 
-After training, `validation_metrics.json` evaluates the best validation
-checkpoint. `candidate_model.pt` contains its architecture settings and CPU
-tensors; load it through `generalised_search.scoring.heuristic.learned.models.bundles.load_model` without Lightning.
-Keep `identity.json` with the bundle, including the structural schema when used.
-`SavedWordPredictor.load` reads these bundles. Pass the resulting object to
-`LearnedCostHeuristic`. Graph models require the
-lookup files described by `serving.config.ServingManifest`. The original serving
-checkpoint remains the default until another artifact is selected.
+### Read the scores
 
-Test evaluation is explicit: use `--mode evaluate --checkpoint PATH` with the
-matching model, objective, and data settings. For a single final run,
-`--test-after-fit` also writes `test_metrics.json`. Screening queues reject this
-flag so repeated experiments cannot silently evaluate the test partition.
+The model answers two questions. Each has a different group of examples.
 
-`generalised_search/scoring/heuristic/learned/notebooks/feature_ablation.ipynb` uses the validation partition and the shared
-feature-group boundaries. It reports mean absolute sensitivity and population
-standard deviation, with each row counted once. Zero ablation can produce
-unrealistic inputs; feature removal should be assessed through retraining and
-route-search evaluation as well.
+- **Can we get there?** Count every pair. A predicted probability of at
+  least 50% counts as reachable. Precision tells you how many predicted
+  routes actually exist. Recall tells you how many connected pairs the
+  model recognized. Specificity measures the fraction of unreachable
+  pairs it correctly rejected.
+- **How many moves will it take?** Count only pairs with a route. Mean
+  absolute error (MAE) measures how far predictions miss in either
+  direction. Predicting five moves for a three-move route contributes
+  two. `cost_group_mae` gives each observed distance group equal weight
+  so common short routes cannot hide large errors on rare long ones.
+  Distances 0 through 15 have individual groups. Longer routes share one.
 
-## Network Analysis
+The runner combines batches before reporting scores. Distance statistics,
+including the standard deviation of prediction errors, are undefined
+without reachable pairs. R² also needs at least two reachable pairs.
+Undefined numbers appear as `null` in JSON. Choose the checkpoint with
+the lowest validation MAE. Reserve test results for final assessment.
 
-Open `search/network_analysis.ipynb` using the development Python kernel. It
+### Resume a run or use its results
+
+Each run saves the settings, dataset hashes, input width, split indices,
+CSV metrics and Lightning checkpoints. Keep the details of how the word
+vectors were generated too. A file hash can confirm you have the same
+data but cannot tell you how to recreate it.
+
+To continue from an epoch boundary, pass `--checkpoint` with the path to
+`checkpoints/last.ckpt`. It restores the optimizer, learning rate schedule
+and shuffle order. Keep the same data, split, training batch size and
+training settings. Changing the number of epochs changes the learning
+rate schedule and requires a new run. Evaluation can use a different
+device or batch size.
+
+After training, the runner evaluates the best validation checkpoint
+and writes `validation_metrics.json`. With `--test-after-fit`, it writes
+`test_metrics.json` instead. Screening queues reject this flag. For a
+separate test run, pass `--mode evaluate --checkpoint PATH` with matching
+settings. Keep `candidate_model.pt` with `identity.json` so you can check
+the model's expected inputs.
+
+Training does not switch the API to the new model. For learned search,
+`SEARCH_MODEL_PATH` points to a JSON file that lists the model, its inputs
+and the search settings for each mode. [build_learned_search](search/assembly.py)
+reads that file once. `LearnedCostPredictor.load` checks the model and its
+files before `PredictedCostHeuristic` uses the resulting predictor to rank possible next words.
+
+The [feature ablation notebook](search/generalised_search/scoring/heuristic/learned/notebooks/feature_ablation.ipynb)
+sets groups of inputs to zero and measures how much predictions change
+on validation examples. An all-zero input can be unrealistic. Before
+removing a group, retrain without it and test actual searches in both
+game modes.
+
+### Generate language embeddings
+
+Run the optional Sentence Transformers seeder against an **offline database with
+an empty `ml.embeddings` table** and the dictionary vocabulary already loaded:
+
+```bash
+# Encode vocabulary in GPU batches and COPY vectors into PostgreSQL in bounded chunks.
+uv run --directory apps --project search_agent --extra embeddings \
+  python -m search_agent.db.ML.seed_embeddings --device cuda --batch-size 512
+```
+
+Set `DB_HOST`, `DB_NAME` and the other database variables in the shell first. Use `--device cpu` without a GPU. `--model-id`, `--revision`,
+`--max-sequence-length` and `--chunk-size` configure generation. The model must
+produce the 384 values required by the current database schema. Sentence Transformers
+handles tokenization, saved pooling rules and normalized float32 output.
+
+The script records the exact model revision. It encodes each nonempty vocabulary
+key, including multiword terms, without its definition. It loads the vectors
+into PostgreSQL with COPY and rebuilds the vector index once. Database writes commit together, with generation metadata stored as a
+table comment. It also writes `embedding-generation.json` after commit. Publish this
+JSON alongside data-only dumps, which omit table comments. It records settings,
+package versions, model modules, timestamps and the number of generated vectors.
+The script refuses to mix new vectors into a populated table.
+
+The removed NPU exporter at `ec2a610^` used
+`sentence-transformers/all-MiniLM-L6-v2`, a six-token limit, and normalized vectors.
+The repository does not establish which revision and settings produced the later
+GPU-seeded database. The new script defaults to a 256-token limit. Regeneration
+creates a new embedding dataset that needs validation with any model using language
+features.
+
+For database dumps and publishing the graph, see [deployment](../../docs/deployment.md).
+
+## Explore the dictionary network
+
+Open `search/network_analysis/network_analysis.ipynb` using the development Python kernel. It
 reads local Parquets without querying PostgreSQL and compares normal/collide,
 gloss/all-field, and raw/lemma profiles. The notebook covers directed degree
 distributions, isolates and sinks, weak/strong components, reciprocity, degree
 assortativity, sampled normal/collide distances, and high-degree words. Optional
 bounded-neighborhood experiments cover clustering, Leiden communities,
 count-matched and degree-preserving null models, and Laplacian spectra.
-
-Run the notebook from any project directory. The search implementation is named
-`igraph_search.py` so it cannot shadow the installed `igraph` package when the
-kernel starts in `search/`. Restart an existing kernel after updating from a
-version containing the conflicting module name. The first cell prints the
-interpreter and library paths to make environment problems visible immediately.
 
 Parallel lexical relations are collapsed after filtering, and self-links are
 removed. Every exported vertex remains in component denominators. The notebook
@@ -457,12 +347,39 @@ samples are explicitly labeled; neither describes global directed reachability.
 Expensive community, null-model, and spectral experiments are opt-in. The saved
 graph vocabulary and links can differ from live game displayability checks.
 
-## DB Interface Synchronization
+## Update Python types after a database change
 
-Run `./db_gen.sh` from this directory to regenerate SQLAlchemy models from the
-live schemas after Drizzle changes. This keeps the Python database interface in
-sync with the TypeScript schema.
+Apply the web migrations first. From the repository root run
+`bash apps/search_agent/scripts/generate_db_schemas.sh`. The script runs
+the root `.env` as shell code, so use a trusted file. It connects to the
+configured database and replaces the SQLAlchemy files for `DATA_SCHEMA`
+and `DICT_SCHEMA` in `apps/search_agent/db/generated`. Review the diff
+against the TypeScript schema. The ML schema requires pgvector on the
+database server.
 
-## PGVector
+## Check a change
 
-Dont forget to install pgvector on the database host, otherwise the code cant add the extension and create the vector column
+From the repository root, run the search and deployment tests together.
+
+```bash
+uv run --directory apps --project search_agent python -m pytest search_agent/tests ../scripts/tests
+apps/search_agent/.venv/bin/ruff check apps/search_agent scripts
+```
+
+Run Python commands as modules with `python -m search_agent...` from
+`apps` so package imports resolve. Use relative imports up to three
+levels within a component. Use the full package name when crossing
+components, such as a learned scorer importing graph types.
+
+### Python formatting
+
+Ruff is installed by the project's development dependencies. From the repository
+root, format the Python application, notebooks and deployment scripts together:
+
+```bash
+# Apply the project's Python formatting rules in one pass.
+apps/search_agent/.venv/bin/ruff format apps/search_agent scripts
+
+# Check formatting without modifying files.
+apps/search_agent/.venv/bin/ruff format --check apps/search_agent scripts
+```

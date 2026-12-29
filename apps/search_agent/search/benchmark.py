@@ -1,14 +1,13 @@
-"""Measure configured searches on frozen queries without changing their search limits.
+"""Compare searches on the same words, game modes and rules.
 
-A case fixes its endpoints, game objective and legal-link rules. Search callables
-own their expansion allowances and cooperative timeouts. This module records each
-outcome, validates returned paths, and compares costs only when the reference uses
-the same graph. A missing result never establishes that its endpoints are unreachable.
+For each query, time the search itself, then check the returned moves.
+A timeout can leave us without an answer even if the words are connected.
+Only compare route costs when both searches could use the same links.
 
-The generic measurement functions have no model or database dependency. The CLI
-assembly at the bottom imports only the selected backends. Configured runs use the
-saved array graph for exact references; live database searches retain their wider
-vocabulary and are reported as incomparable with those snapshot references.
+The array and igraph benchmarks share a saved graph. Database searches
+can reach additional words, so we record their results separately.
+Use run_configured_benchmark to load the selected implementations or
+measure_query to time an operation you have already prepared.
 """
 
 from __future__ import annotations
@@ -703,9 +702,7 @@ async def run_configured_benchmark(
             ArrayGraph,
         )
 
-        snapshot = ArrayGraph.load(
-            ENV.search_graph_dir / "nodes.parquet", ENV.search_graph_dir / "tagged"
-        )
+        snapshot = ArrayGraph.load_compact(ENV.search_graph_dir)
         oracle = ArrayGraphOracle(snapshot, ENV.max_filtered_graph_cache_size)
         cases = tuple(
             [
@@ -753,24 +750,8 @@ async def run_configured_benchmark(
                 )
             )
         else:
-            import torch
-
-            from search_agent.search.generalised_search.scoring.heuristic.learned.serving.config import (
-                ServingManifest,
-            )
-            from search_agent.search.generalised_search.scoring.heuristic.learned.serving.predictor import (
-                LearnedCostPredictor,
-            )
-
-            manifest = ServingManifest.model_validate_json(
-                ENV.search_model_path.read_text()
-            )
-            predictor = LearnedCostPredictor.load(
-                ENV.search_model_path, torch.device("cpu")
-            )
             searches = build_learned_search(
-                predictor,
-                manifest.search,
+                ENV.search_model_path,
                 max_expansions=max_expansions,
                 timeout_seconds=timeout_seconds,
             )

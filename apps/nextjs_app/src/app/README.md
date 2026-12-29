@@ -1,36 +1,65 @@
-# App Routes And UI
+# How a race works in the browser
 
-This directory contains the Next.js app router pages, server actions, and game UI components.
+[Run the web application](../../README.md) to try these steps. The browser
+shows the current position. PostgreSQL keeps each player's progress, so a
+page refresh loads the same race.
 
-## Entry Routes
+## Starting a game
 
-- `layout.tsx`: root layout. Loads the current player from the cookie-backed player service and provides it to the app.
-- `page.tsx`: start-game page.
-- `start-game-form.tsx`: client form for game setup, game mode, lexical-field selection, hints, and lemmatization.
-- `start-game-action.ts`: server action that creates a game and redirects to `/game/[gameId]`.
-- `api/search-difficulty/route.ts`: server-only bridge to `search_agent`; it verifies the cookie player/game link, derives filters from game state, and returns a compact route-hint category to the browser.
+1. [The proxy](../proxy.ts) assigns an anonymous `playerId` cookie on a page
+   visit. [The root layout](layout.tsx) makes sure that player exists.
+2. [The start form](start-game-form.tsx) collects two words, a mode, the
+   dictionary sections to show, and the settings for base forms and hints.
+   [The server action](start-game-action.ts) reads the cookie, calls
+   `createGame` and redirects to `/game/[gameId]` on success.
+3. [The game layout](game/%5BgameId%5D/layout.tsx) shares the game settings,
+   errors and pending move state among the buttons. [The page](game/%5BgameId%5D/page.tsx)
+   loads this player's progress. Opening the URL alone does not enroll
+   another player.
 
-## Game Route
+## From dictionary text to a move
 
-`game/[gameId]` renders an active game for the current player.
+A **lane** shows a list of visited words and the entry for the last word.
+[RaceLane](game/%5BgameId%5D/race-lane.tsx) renders one lane for Normal
+and the page puts two beside each other for Collide.
 
-- `layout.tsx`: loads the game once and provides game, pending, and error context to child components.
-- `page.tsx`: loads the player/game link, validates lane state, fetches current dictionary records, and chooses normal or collide lane layout.
-- `race-lane.tsx`: combines the history sidebar and current-word record display for one side of the race.
-- `recordDisplay.tsx`: tabbed display for definitions and selected entry-level lexical fields.
-- `senses.tsx`: recursive renderer for nested dictionary senses and their sense-level extra fields.
-- `rich-text-renderer.tsx`: renders allowed rich tokens as action buttons and disallowed Wink POS as plain text.
-- `route-hint-panel.tsx`: client badge that fetches the optional route-search result after page load and displays its distance category or an unavailable state.
-- `history.tsx`, `foundPopup.tsx`, `error-display.tsx`, `posBadge.tsx`, `lexicalFieldDisplay.tsx`: supporting display components.
+- [WordRecordDisplay](game/%5BgameId%5D/word-record-display.tsx) always offers
+  a Definitions tab. [SensesDisplay](game/%5BgameId%5D/senses.tsx) shows the
+  meanings grouped by part of speech. It keeps more specific definitions
+  beneath the meanings they extend. Other tabs appear when an entry has
+  a selected section such as synonyms.
+- [RichTextRenderer](game/%5BgameId%5D/rich-text-renderer.tsx) leaves spaces,
+  punctuation and disallowed words in the text. A button carries the word
+  as displayed, its base form and its part of speech in that sentence.
+  Normal allows every tag. Collide disables some common words such as
+  pronouns. The [game service](../lib/db/data/service.ts) defines the list.
+- [The move action](../lib/db/data/actions.ts) reads the player ID from the
+  cookie. Both lanes wait while a move is being saved. A word can be clickable
+  even if it has no dictionary entry of its own. If the lookup fails, the
+  page displays the reason and the history stays unchanged.
+- [RaceHistory](game/%5BgameId%5D/race-history.tsx) counts displayed words,
+  including the initial word, and shows the gap between consecutive moves.
+  [The completion dialog](game/%5BgameId%5D/game-completion-dialog.tsx)
+  reports moves and total race time. **Same Settings** starts a fresh game.
 
-## Rendering Rules
+## Interpreting a hint
 
-Normal games render one lane from start to target and allow every Wink POS.
-Collide games render two lanes and exclude `ADP`, `AUX`, `CCONJ`, `DET`,
-`PART`, `PRON`, and `SCONJ`. The same `availablePos` rule applies to prose and
-explicit lexical fields, and the server checks it again before updating a race.
-Dictionary records still show all Wiktionary entries for the current word.
+[RouteHintPanel](game/%5BgameId%5D/route-hint-panel.tsx) asks
+[the hint route](api/search-difficulty/route.ts) for a new estimate when the
+words change. The browser supplies the game ID. The server retrieves the
+player's latest words and sends them with the saved rules to the
+[search service](../../../search_agent/README.md#try-both-game-modes).
 
-Route hints are independent of mode. When enabled, the page shows
-`RouteHintPanel`, which calls the internal API route rather than the FastAPI
-service directly and forwards the persisted lexical-field and Wink POS sets.
+[The hint calculation](../lib/route-hint.ts) counts moves in the returned
+route. In Collide it adds the moves from both sides. A shorter route gets a
+warmer label. The search can stop before it finds the shortest route.
+
+| What the player sees | What happened |
+| --- | --- |
+| Hot, Warm, Cool or Cold | The search returned a route and the panel shows its length. |
+| No route | The search service returned 404. It may have run out of time or work before finding a route. |
+| Offline | The panel could not obtain a usable answer. This includes a web request with a missing cookie or an unknown game. |
+
+The web route returns HTTP 200 for a completed lookup, even for **No route**
+or **Offline**. A 404 from the web route itself means it could not find this
+player's game. It says nothing about whether a path exists.

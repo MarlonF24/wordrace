@@ -1,13 +1,17 @@
-"""Export one database snapshot to a vocabulary-independent tagged graph.
+"""Turn the links stored by the game into files the search service can read.
 
-Vertices are nonempty Words keys without whitespace, including isolated words.
-Edges are the projection of Dictionary.all_links onto that vocabulary. The live
-DB lookup can expose token targets outside this exported projection.
+Run the export command against PostgreSQL first. It assigns a number to
+every nonempty word without whitespace, even words with no links. It then
+saves links whose source and destination both have numbers in this export.
+
+The compact command reads those files offline. It groups links by source
+and by destination so search can quickly look up both directions.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory
 
 import igraph as ig
@@ -26,17 +30,23 @@ from search_agent.db.generated.dictionary import (
     Words,
 )
 
+from .adjacency import prepare_tagged_edges
 from .artifacts import (
     GRAPH_DATA_DIR,
     GRAPH_EDGES_FILENAME,
     GRAPH_NODES_FILENAME,
+    GRAPH_TAGGED_DIRECTORY,
     GRAPH_WORD_WHITESPACE_PATTERN,
     GraphIdentity,
 )
 
 
 def graph_node_query() -> Select[tuple[int, str]]:
-    """Define the single eligible vocabulary and its snapshot-local vertex IDs."""
+    """Number the words in spelling order, starting at zero for each export.
+
+    A new word can shift every ID after it. Use this same query to number
+    both ends of each link while the database snapshot is still open.
+    """
     return select(
         (func.row_number().over(order_by=Words.word) - 1)
         .cast(Integer)
@@ -46,7 +56,11 @@ def graph_node_query() -> Select[tuple[int, str]]:
 
 
 def graph_edge_query() -> str:
-    """Build the tagged edge query using the authoritative node selection."""
+    """Read links between exported words and keep the rules for each occurrence.
+
+    For example, target_pos describes how the destination word appeared
+    in the source text. The destination's own entry may list other uses.
+    """
     node_sql = str(graph_node_query().compile(compile_kwargs={"literal_binds": True}))
     dictionary_table = Dictionary.__table__
     if not isinstance(dictionary_table, Table):
@@ -105,6 +119,13 @@ def _verify_database_field_order(connection: Connection) -> None:
         )
 
 
+def _prepare_output_directory(output_dir: Path) -> None:
+    """Refuse to mix graph files, even if a previous build stopped halfway."""
+    if output_dir.exists() and any(output_dir.iterdir()):
+        raise ValueError(f"Graph export output must be new or empty: {output_dir}.")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+
 def export_graph(output_dir: Path) -> GraphIdentity:
     """Write nodes, edges, and their identity from one read-only database snapshot.
 
@@ -114,10 +135,8 @@ def export_graph(output_dir: Path) -> GraphIdentity:
     through a temporary CSV file in output_dir so the database driver never holds
     the complete edge set in Python memory. Reserve disk space for that file.
     """
-    # A complete immutable generation prevents readers from mixing replacement files.
-    if output_dir.exists() and any(output_dir.iterdir()):
-        raise ValueError(f"Graph export output must be new or empty: {output_dir}.")
-    output_dir.mkdir(parents=True, exist_ok=True)
+    # Keep the new word IDs separate from any previous export.
+    _prepare_output_directory(output_dir)
 
     # Both row-number mappings observe the same vocabulary and dictionary version.
     with (
@@ -205,6 +224,28 @@ def export_command(output_dir: Path = GRAPH_DATA_DIR) -> None:
     print(
         f"Exported {identity.vertex_count:,} vertices and {identity.relation_count:,} tagged relations to {output_dir}."
     )
+
+
+@cli.command("compact")
+def compact_command(data_dir: Path, output_dir: Path) -> None:
+    """Build the files for SEARCH_GRAPH_DIR from an existing export.
+
+    Give the export directory first and a new or empty directory second.
+    If the build stops early, leave the service on its previous graph.
+    """
+    # Keep the exact file bytes so the API can check the word IDs against graph.json.
+    identity = GraphIdentity.read(data_dir)
+    nodes = data_dir / GRAPH_NODES_FILENAME
+    identity.verify_nodes(nodes)
+    _prepare_output_directory(output_dir)
+    copyfile(nodes, output_dir / GRAPH_NODES_FILENAME)
+
+    # Publish graph.json only after verifying the links and writing both directions.
+    prepare_tagged_edges(
+        data_dir / GRAPH_EDGES_FILENAME, output_dir / GRAPH_TAGGED_DIRECTORY, identity
+    )
+    identity.write(output_dir)
+    print(f"Prepared {identity.vertex_count:,} words for search in {output_dir}.")
 
 
 @cli.command("preview")

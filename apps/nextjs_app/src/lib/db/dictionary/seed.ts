@@ -1,8 +1,21 @@
 /**
- * Import source dictionary entries and rebuild the records used by the game.
+ * WordRace gets its dictionary entries from files published by Kaikki.
+ * This module groups related meanings and marks the words in definitions
+ * and examples that the game can turn into buttons.
  *
- * Importing this module exposes transformation helpers without database writes.
- * Explicit maintenance commands at the bottom select the operation to run.
+ * Call `processRawEntry` to convert one entry or `processSenses` to group
+ * its meanings. You can import the module and call either function
+ * without writing to the database.
+ *
+ * To change the database, run `bun run db:dictionary <command>` from
+ * `apps/nextjs_app`. Choose the command for the data you need to update.
+ *
+ * - `import-raw` reads one JSON entry per line from `SEED_DATA_PATH`.
+ *   It replaces `dictionary_raw` if the row count is below `minRowsForAbort`.
+ * - `rebuild-processed` uses those rows to rebuild the dictionary the game
+ *   reads. It logs and skips words it cannot convert.
+ * - `sync-vocabulary` adds missing words to the separate `words` table.
+ *   Existing words and their stored vectors stay in place.
  */
 import pg from 'pg';
 import { from as copyFrom, to as copyTo } from 'pg-copy-streams';
@@ -21,8 +34,6 @@ import {
     SELECTABLE_SENSE_LEXICAL_KEYS,
     OBJECT_FIELDS_TO_PRINT,
     type RawEntry,
-    type ProcessedFlatObjectLexicalField,
-    type FlatObjectSelectableLexicalFields,
     type FlatObjectSelectableLexicalKey,
     type RichText,
     type SelectableLexicalFields,
@@ -42,9 +53,12 @@ const databaseConnectionOptions = {
     database: SETTINGS.dbName,
 };
 
+// A full reference import has this many rows. This guard checks size alone,
+// so replacing a file with a newer version does not force another import.
 const EXPECTED_DICTIONARY_ROW_COUNT = 1_454_988;
+const PROGRESS_INTERVAL_WORDS = 1_000;
 
-// include schema: schema.name
+// Include the schema so each command updates the configured dictionary tables.
 const qualifiedDictionaryTableName = getTableUniqueName(dictionary);
 const qualifiedRawDictionaryTableName = getTableUniqueName(dictionaryRaw);
 const qualifiedWordsTableName = getTableUniqueName(words);
@@ -54,53 +68,65 @@ const qualifiedWordsTableName = getTableUniqueName(words);
  *
  * @param jsonlPath - Source file containing one dictionary entry per line.
  * @param minRowsForAbort - Skip the import when the table already has at least
- * this many rows. Otherwise, erase the existing raw entries before importing.
+ * this many rows. Otherwise, replace them in one transaction. An empty file
+ * replaces them with zero rows. A failed import leaves the old rows intact.
  * @throws Error if no source path is configured or a file/database operation fails.
  */
 async function importRawDictionaryEntries(
     jsonlPath: string | undefined = SETTINGS.seedDataPath,
     minRowsForAbort: number = EXPECTED_DICTIONARY_ROW_COUNT
 ) {
-    // Require an input file before opening connections or clearing imported rows.
-    if (!jsonlPath) throw new Error(`Path ${jsonlPath} is not set.`);
+    // Reject a missing setting before opening a database connection.
+    if (!jsonlPath) {
+        throw new Error('Set SEED_DATA_PATH to the dictionary file containing one JSON entry per line.');
+    }
 
     const client = new pg.Client(databaseConnectionOptions);
     await client.connect();
+    try {
+        // Avoid replacing a full import on a repeated run. PostgreSQL returns COUNT as a string.
+        const { rows } = await client.query<{ count: string }>(
+            `SELECT COUNT(*) FROM ${qualifiedRawDictionaryTableName}`
+        );
+        const existingRows = Number(rows[0].count);
+        if (existingRows >= minRowsForAbort) {
+            console.log(`Skipping import. ${qualifiedRawDictionaryTableName} already contains ${existingRows} rows.`);
+            return;
+        }
 
+        // Keep the old rows if opening the file, reading a line or inserting a row fails.
+        await client.query('BEGIN');
+        await client.query(`TRUNCATE TABLE ${qualifiedRawDictionaryTableName} RESTART IDENTITY`);
 
-    const res = await client.query(`SELECT COUNT(*) FROM ${qualifiedRawDictionaryTableName}`);
-    const count = res.rows[0].count;
-    if (count >= minRowsForAbort) {
-        console.log(`Found ${count} which is greater than or equal to minRowsForAbort (${minRowsForAbort}) entries in ${qualifiedRawDictionaryTableName}. Not touching table.`);
+        // These control characters cannot appear literally in valid JSON strings.
+        // COPY can therefore read a whole line as one column without changing its quotes.
+        const copyStream = client.query(
+            copyFrom(
+                `COPY ${qualifiedRawDictionaryTableName} (${dictionaryRaw.raw_data.name})
+                 FROM STDIN WITH (FORMAT csv, QUOTE e'\\x01', DELIMITER e'\\x02')`
+            )
+        );
+        await pipeline(createReadStream(jsonlPath), copyStream);
+        await client.query('COMMIT');
+        console.log(`Loaded dictionary entries into ${qualifiedRawDictionaryTableName}.`);
+    } catch (error) {
+        // Report the original error after undoing the replacement.
+        await client.query('ROLLBACK');
+        throw error;
+    } finally {
         await client.end();
-        return;
     }
-
-    console.log(`Found ${count} < minRowsForAbort (${minRowsForAbort}): Truncating ${qualifiedRawDictionaryTableName}...`);
-    await client.query(`TRUNCATE TABLE ${qualifiedRawDictionaryTableName} RESTART IDENTITY`);
-
-
-    console.log('Streaming JSONL to Postgres...');
-    const copyStream = client.query(
-        copyFrom(
-            `COPY ${qualifiedRawDictionaryTableName} (${dictionaryRaw.raw_data.name}) FROM STDIN WITH (FORMAT csv, QUOTE e'\\x01', DELIMITER e'\\x02')`
-        )
-    );
-
-    await pipeline(createReadStream(jsonlPath), copyStream);
-
-    await client.end();
-    console.log('Raw data loaded.');
 }
 
 /**
- * Rebuild game dictionary records from raw entries grouped by lowercase word.
+ * Write one game record for each spelling after conversion to lowercase.
  *
- * Convert source text into clickable tokens and nested meanings, then stream
- * the records into PostgreSQL. Log and skip any word that fails conversion.
+ * A record keeps every entry for the word, including its different parts of
+ * speech. If conversion fails, the whole word is skipped. A database or stream
+ * failure rolls back the replacement. An empty source table stops the rebuild.
  *
- * Existing Words keys and embeddings are preserved. Run sync-vocabulary separately
- * after importing new raw words.
+ * The separate vocabulary and word vectors stay unchanged. Run `sync-vocabulary`
+ * after the rebuild to add any new words to the vocabulary.
  */
 async function rebuildProcessedDictionary() {
     const readerClient = new pg.Client(databaseConnectionOptions);
@@ -117,18 +143,18 @@ async function rebuildProcessedDictionary() {
             throw new Error('Cannot rebuild the processed dictionary: the raw-entry table is empty. Import raw entries first.');
         }
 
-        // Replace processed rows atomically; failed database operations restore the old rows.
+        // Keep the old dictionary if the database cannot finish the replacement.
         await writerClient.query('BEGIN');
         await writerClient.query(`TRUNCATE TABLE ${qualifiedDictionaryTableName}`);
 
-        console.log('Processing and hydrating...');
+        console.log('Grouping dictionary entries by word...');
 
         // Group source entries by word so different meanings and parts of speech
         // become one game record. Stream the rows to avoid loading the full dictionary.
         const exportStream = readerClient.query(
             copyTo(
                 `COPY (
-                    SELECT jsonb_agg(${dictionaryRaw.raw_data.name}) 
+                    SELECT jsonb_agg(${dictionaryRaw.raw_data.name})
                     FROM ${qualifiedRawDictionaryTableName}
                     GROUP BY LOWER(${dictionaryRaw.raw_data.name}->>'word')
                 ) TO STDOUT WITH (FORMAT csv, QUOTE e'\\x01', DELIMITER e'\\x02')`
@@ -140,37 +166,36 @@ async function rebuildProcessedDictionary() {
             )
         );
 
-    
         await pipeline(
             exportStream,
             split2(),
             async function* (source) {
-                let count = 0;
+                let convertedWords = 0;
+                let skippedWords = 0;
                 for await (const chunk of source) {
-                    const chunkStr = chunk.toString().trim();
-                    if (!chunkStr) continue;
+                    const line = chunk.toString().trim();
+                    if (!line) continue;
 
+                    // A conversion error affects this word alone. Keep reading the other groups.
+                    let word: string | undefined;
                     try {
-                        const raw = JSON.parse(chunkStr) as RawEntry[]; // all entries for some word
-                        
-                        const processedEntry = {
-                            word: raw[0].word.toLowerCase(),
-                            data: JSON.stringify(raw.map((entry) => processRawEntry(entry))),
-                        }
+                        const entries = JSON.parse(line) as RawEntry[];
+                        word = entries[0].word.toLowerCase();
+                        const data = JSON.stringify(entries.map(processRawEntry));
+                        yield { word, data };
+                        convertedWords++;
 
-                        yield processedEntry;
-
-                        count++;
-                        if (count % 1000 === 0) {
-                            process.stdout.write(`\rProcessed ${count} entries...\n`);
+                        // Large imports can take a long time. The transaction is still open here.
+                        if (convertedWords % PROGRESS_INTERVAL_WORDS === 0) {
+                            console.log(`Converted ${convertedWords} words so far.`);
                         }
-                    } catch (err) {
-                        console.error(
-                            `Error processing entry ${count + 1}: ${err instanceof Error ? err.message : String(err)}. Skipping.`
-                        );
+                    } catch (error) {
+                        skippedWords++;
+                        const group = word ?? `group ${convertedWords + skippedWords}`;
+                        console.error(`Skipping ${group} during dictionary conversion.`, error);
                     }
                 }
-                process.stdout.write(`\nFinished processing ${count} entries.\n`);
+                console.log(`Converted ${convertedWords} words and skipped ${skippedWords}.`);
             },
             stringify({
                 header: false,
@@ -188,16 +213,14 @@ async function rebuildProcessedDictionary() {
     }
 }
 
-
-
 /**
- * Convert one raw Kaikki entry into the processed entry shape stored by the app.
+ * Prepare one dictionary entry for display. Keep the part of speech that
+ * Wiktionary gives the entry and group its meanings under shared definitions.
+ * The game later chooses which sections to show for a particular race.
  *
- * Keep supported fields such as synonyms and examples. Split displayed strings
- * into word tokens and arrange the entry's meanings into parent-child nodes.
- *
- * @param rawEntry - One source entry for a word and part of speech.
- * @returns The entry shape used by the game and dictionary display.
+ * @param rawEntry - One spelling and part of speech from the Kaikki file.
+ * @returns The entry with display text split into words, spacing and punctuation.
+ * @throws Error if a meaning contains an empty list of definitions.
  */
 export function processRawEntry(rawEntry: RawEntry): LexicalEntry {
     // Tokenize only selectable entry-level object fields; meanings are processed separately.
@@ -219,82 +242,71 @@ export function processRawEntry(rawEntry: RawEntry): LexicalEntry {
  * For example, a synonym contains a word property and an example contains a text
  * property. Each field's display configuration selects which strings to tokenize.
  *
- * @param rawObj - Source fields from one entry or meaning.
+ * @param sourceFields - Source fields from one entry or meaning.
  * @param lexicalKeys - Fields to copy and convert.
- * @returns The selected fields in their processed display shape.
+ * @returns The requested sections that were present, with their text converted to RichText.
  */
 function processObjectLexicalFields<T extends FlatObjectSelectableLexicalKey>(
-    rawObj: Partial<Pick<RawLexicalFields, T>>,
+    sourceFields: Partial<Pick<RawLexicalFields, T>>,
     lexicalKeys: readonly T[]
 ) {
-    return lexicalKeys.reduce(
-        (acc, lexicalKey) => {
-            const lexVal = rawObj[lexicalKey];
-            if (lexVal) {
-                setFieldValue(acc, lexicalKey, processObjectLexicalField(lexVal, lexicalKey));
-            }
-            return acc;
-        },
-        {} as Partial<Pick<SelectableLexicalFields, T>>
-    );
+    // A section may be absent from this entry even when the game supports it.
+    const sections: Partial<Pick<SelectableLexicalFields, T>> = {};
+    for (const key of lexicalKeys) {
+        const items = sourceFields[key];
+        if (items) setFieldValue(sections, key, processObjectLexicalField(items, key));
+    }
+    return sections;
 }
 
 /**
- * Tokenize printable string properties in one source section's object values.
+ * Keep the text the game shows for each item in one dictionary section.
  *
- * @param lexVal - Source array for lexicalKey, such as related-word objects or examples.
- * @param lexicalKey - Section name used to select OBJECT_FIELDS_TO_PRINT properties.
- * @returns The array of processed objects with those strings replaced by RichText.
- * Unconfigured properties are omitted; each output item corresponds to one input item.
- * @throws Error when the section has no printable-property configuration.
+ * For example, an example sentence has text and a source reference.
+ * `OBJECT_FIELDS_TO_PRINT` selects only the text. Each input item produces
+ * one output item in the same order, even if a selected property is absent.
+ *
+ * @param items - Items from the section named by `section`.
+ * @param section - Determines which properties become `RichText`.
+ * @throws Error if the section has no display configuration or the value is not text.
  */
 function processObjectLexicalField<K extends FlatObjectSelectableLexicalKey>(
-    lexVal: RawLexicalFields[K],
-    lexicalKey: K
+    items: RawLexicalFields[K],
+    section: K
 ): SelectableLexicalFields[K] {
-    // Reject unsupported section shapes before attempting to tokenize their properties.
-    if (!(lexicalKey in OBJECT_FIELDS_TO_PRINT))
-        throw new Error(
-            `Lexical field "${lexicalKey}" has no display configuration. Add its object fields to OBJECT_FIELDS_TO_PRINT before processing it.`
-        );
+    // Every section must declare which text can contain playable words.
+    if (!(section in OBJECT_FIELDS_TO_PRINT)) {
+        throw new Error(`Specify the properties to display for "${section}" in OBJECT_FIELDS_TO_PRINT.`);
+    }
 
-    // Select configured printable properties; other source metadata is not copied into display values.
-    const fieldsToPrint = OBJECT_FIELDS_TO_PRINT[lexicalKey];
-    const result = lexVal.map((item) => {
-        const processedItem = Object.fromEntries(
-            fieldsToPrint.reduce(
-                (entries, printKey) => {
-                    if (printKey in item) {
-                        const fieldValue = (item as FlatObjectSelectableLexicalFields[K])[
-                            printKey
-                        ] as string;
-                        entries.push([printKey, tokenizeToRichText(fieldValue)]);
-                    }
-                    return entries;
-                },
-                [] as [keyof FlatObjectSelectableLexicalFields[K], RichText][]
-            )
-        ) as ProcessedFlatObjectLexicalField<K>;
-
-        return processedItem;
-    });
-
-    return result as SelectableLexicalFields[K];
+    // Only copy configured properties. Preserve punctuation and spacing within each one.
+    const properties = OBJECT_FIELDS_TO_PRINT[section];
+    return items.map((item) => {
+        const displayed: Record<string, RichText> = {};
+        for (const property of properties) {
+            if (property in item) {
+                const text: unknown = Reflect.get(item, property);
+                if (typeof text !== 'string') throw new Error(`Expected text in ${section}.${property}.`);
+                displayed[property] = tokenizeToRichText(text);
+            }
+        }
+        return displayed;
+    }) as SelectableLexicalFields[K];
 }
 
 /**
- * Build a gloss tree from the ordered raw Wiktionary sense list.
+ * Group more specific meanings under the broader meanings they extend.
  *
- * A gloss is the short definition text for one meaning. Each raw sense repeats
- * the full path of definition text from its parent meaning. This function
- * stores shared text once in a parent node and keeps only new text and fields
- * on each child node.
- * For example, paths ["animal"] and ["animal", "dog"] produce an "animal"
- * parent with a child containing only "dog".
+ * A gloss is the text of a definition. Wiktionary can repeat the broader
+ * definition before each more specific one. For example, ["a tool"] followed
+ * by ["a tool", "for cutting"] becomes a parent saying "a tool" and a child
+ * saying "for cutting". The game can then show the shared text just once.
  *
- * @param senses - Meanings in source order, each with its full definition path.
- * @returns Top-level meanings with child meanings attached and shared text stored once.
- * @throws Error if a meaning has an empty gloss array.
+ * @param senses - Meanings in source order. The most recent meaning with
+ * one fewer gloss is assumed to be the parent. The text is not compared.
+ * @returns Top-level meanings with their children. A missing parent or an
+ * omitted `glosses` field makes the meaning a top-level item.
+ * @throws Error if `glosses` is present but empty.
  */
 export function processSenses(senses: RawSense[]): GlossNode[] {
     // Keep the most recent node at each depth so each source meaning attaches
@@ -332,7 +344,7 @@ export function processSenses(senses: RawSense[]): GlossNode[] {
         );
 
         // Remove the parent's full definition prefix before tokenizing this node's new text.
-        const parentGlossLength = parentSense?.glosses ? parentSense.glosses.length : 0;
+        const parentGlossLength = parentSense?.glosses?.length ?? 0;
         glossNode.lexicalFields.glosses = sense.glosses
             ? tokenizeToRichText(sense.glosses.slice(parentGlossLength).join(' '))
             : undefined;
@@ -363,9 +375,9 @@ export function processSenses(senses: RawSense[]): GlossNode[] {
  * @returns Supported fields with inherited array items removed.
  */
 function getSenseFieldsWithoutParentValues(sense: RawSense, parentSense?: RawSense) {
-    const fieldsWithoutParentValues: Partial<
-        Pick<RawSenseLexicalFields, Extract<SelectableSenseLexicalKey, FlatObjectSelectableLexicalKey>>
-    > = {};
+    // Definitions form the tree. Other sections contain lists of objects.
+    type ExtraSection = Exclude<SelectableSenseLexicalKey, 'glosses'>;
+    const fieldsWithoutParentValues: Partial<Pick<RawSenseLexicalFields, ExtraSection>> = {};
 
     for (const senseLexicalKey of SELECTABLE_SENSE_LEXICAL_KEYS) {
         if (senseLexicalKey === 'glosses') continue;
@@ -373,7 +385,7 @@ function getSenseFieldsWithoutParentValues(sense: RawSense, parentSense?: RawSen
         const fieldValue = sense[senseLexicalKey];
         if (fieldValue === undefined) continue;
 
-        const parentFieldValue = parentSense ? parentSense[senseLexicalKey] : undefined;
+        const parentFieldValue = parentSense?.[senseLexicalKey];
 
         if (!parentFieldValue) {
             // Without a parent value, the whole field belongs to this meaning.
@@ -381,29 +393,19 @@ function getSenseFieldsWithoutParentValues(sense: RawSense, parentSense?: RawSen
             continue;
         }
 
-        const parentValueType = typeof parentFieldValue;
-        const fieldValueType = typeof fieldValue;
-
-        // A child and parent must describe the same section using compatible source shapes.
-        if (fieldValueType !== parentValueType) {
-            throw new Error(
-                `Type mismatch between parent and child sense for key ${senseLexicalKey} whilst diffing in processSenses. Parent type: ${parentValueType}, Child type: ${fieldValueType}. This should not happen as the data structure is consistent, but if it does, gotta handle it in the code.`
-            );
+        // The child's list starts with the parent's items. Preserve the order
+        // of the remaining items, including duplicates supplied by the source.
+        if (!Array.isArray(fieldValue) || !Array.isArray(parentFieldValue)) {
+            throw new Error(`Expected a list of ${senseLexicalKey} on both the meaning and its parent.`);
         }
-
-        if (Array.isArray(fieldValue) && Array.isArray(parentFieldValue)) {
-            // Source arrays repeat the parent's items before adding child-specific items.
-            const valuesWithoutParentPrefix = fieldValue.slice(parentFieldValue.length);
-
-            if (valuesWithoutParentPrefix.length > 0) setFieldValue(fieldsWithoutParentValues, senseLexicalKey, valuesWithoutParentPrefix);
-        } else if (JSON.stringify(parentFieldValue) !== JSON.stringify(fieldValue)) {
-            setFieldValue(fieldsWithoutParentValues, senseLexicalKey, fieldValue);
-        }
+        const ownValues = fieldValue.slice(parentFieldValue.length);
+        if (ownValues.length) setFieldValue(fieldsWithoutParentValues, senseLexicalKey, ownValues);
     }
 
     return fieldsWithoutParentValues;
 }
-// Require an explicit maintenance operation; processed rebuilds preserve dependent stores.
+
+// Tests and other modules can import the conversion functions without running a command.
 if (import.meta.main) {
     const command = process.argv[2];
     if (command === 'rebuild-processed') {
@@ -412,7 +414,7 @@ if (import.meta.main) {
         const client = new pg.Client(databaseConnectionOptions);
         await client.connect();
         try {
-            // Add new processed keys without deleting vocabulary or dependent embeddings.
+            // New words need IDs for graph export. Keep the existing words and their vectors.
             await client.query(`INSERT INTO ${qualifiedWordsTableName} (word) SELECT word FROM ${qualifiedDictionaryTableName} ON CONFLICT DO NOTHING`);
         } finally {
             await client.end();

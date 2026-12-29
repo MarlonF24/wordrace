@@ -1,25 +1,18 @@
+/**
+ * Look up a word for the game and hide dictionary sections the player did
+ * not select. Each query loads a fresh copy. Filtering that copy leaves
+ * the complete dictionary available to games with different rules.
+ */
+import type { DictionarySections } from '../data/schema';
+import type { EnabledKeySet } from '@/lib/enabled-keys';
 import { db } from './client';
 import { DictionaryRecordError } from './errors';
-
 import {
-    type SelectableExclusiveEntryLexicalKey,
-    type SelectableExclusiveSenseLexicalKey,
-    type SelectableSharedLexicalKey,
     type WordRecord,
     type GlossNode,
     type SelectableSenseLexicalKey,
-    type SelectableEntryLexicalKey,
-    SELECTABLE_ENTRY_LEXICAL_KEYS_SET,
+    SELECTABLE_ENTRY_LEXICAL_KEYS,
 } from './types';
-
-/**
- * Enabled dictionary-section keys serialized as an object, with true for selected
- * keys and no property for unselected keys. Like data/schema.ts EnabledKeySet, this is
- * a JSON representation of a set rather than a map of true/false choices.
- */
-type LexicalFieldKeySet<T extends string> = {
-    [K in T]?: true;
-};
 
 /**
  * Load a word record and keep only the dictionary sections selected for a game.
@@ -30,22 +23,18 @@ type LexicalFieldKeySet<T extends string> = {
  * The stored record is unchanged.
  *
  * @param word - Dictionary key to look up; matching ignores letter case.
- * @param sharedLexicalFields - Sections shown on both entries and meanings.
- * @param exclusiveSenseLexicalFields - Sections shown only on meanings.
- * @param exclusiveEntryLexicalFields - Sections shown only on entries.
+ * @param sections - The sections selected for the whole entry, each
+ * individual meaning, or both. A game supplies all three groups.
  * @returns The word record with unselected sections removed.
  * @throws DictionaryRecordError when the word is missing or none of the selected
  * fields are present. This checks field presence, not whether its value is empty.
  */
 export async function getWordRecord(
     word: string,
-    sharedLexicalFields: LexicalFieldKeySet<SelectableSharedLexicalKey> = {},
-    exclusiveSenseLexicalFields: LexicalFieldKeySet<SelectableExclusiveSenseLexicalKey> = {},
-    exclusiveEntryLexicalFields: LexicalFieldKeySet<SelectableExclusiveEntryLexicalKey> = {}
+    sections: DictionarySections
 ): Promise<WordRecord> {
-    // The dictionary only contains lowercase words
+    // The importer groups all spellings that have the same lowercase form.
     const queryWord = word.toLowerCase();
-
     const result = await db.query.dictionary.findFirst({
         columns: {
             word: true,
@@ -65,83 +54,59 @@ export async function getWordRecord(
 
     // Shared fields, such as synonyms, can appear on an entry or a single meaning.
     // Include them at both levels alongside the fields specific to each level.
+    const { sharedLexicalFields, exclusiveEntryLexicalFields, exclusiveSenseLexicalFields } = sections;
     const selectedEntryLexicalFields = { ...sharedLexicalFields, ...exclusiveEntryLexicalFields };
     const selectedSenseLexicalFields = { ...sharedLexicalFields, ...exclusiveSenseLexicalFields };
 
-    // Track selected-field presence across both source levels before accepting the record.
-    let noEntryLexicalFieldsFound = true;
-    let noSenseLexicalFieldsFound = true;
+    // Keep an entry even when its only selected content is on a nested meaning.
+    // Once we find a matching field, later entries cannot undo that match.
+    let hasSelectedField = false;
+    for (const entry of result.lexicalEntries) {
+        // Only remove optional sections. The part of speech and meanings stay visible.
+        for (const field of SELECTABLE_ENTRY_LEXICAL_KEYS) {
+            if (!(field in entry)) continue;
+            if (selectedEntryLexicalFields[field]) hasSelectedField = true;
+            else delete entry[field];
+        }
 
-    // Keep metadata such as part of speech even when its entry has no selected fields.
-    const filteredEntries = result.lexicalEntries.map((entry) => {
-        const { senses, ...entryFields } = entry;
-
-        const filteredEntryFields = Object.fromEntries(
-            Object.entries(entryFields).filter(([key]) => {
-                if (!(SELECTABLE_ENTRY_LEXICAL_KEYS_SET.has(key as SelectableEntryLexicalKey))) {
-                    return true;
-                } else if (key in selectedEntryLexicalFields) {
-                    noEntryLexicalFieldsFound = false;
-                    return true;
-                }
-                return false;
-            })
-        ) as typeof entryFields;
-
-        const { rootNodes, foundSenseLexicalFields } = filterGlossNodeLexicalFields(senses, selectedSenseLexicalFields);
-
-        noSenseLexicalFieldsFound = noSenseLexicalFieldsFound && foundSenseLexicalFields.size === 0;
-
-        return {
-            senses: rootNodes,
-            ...filteredEntryFields,
-        };
-    });
-
+        // Every entry still needs filtering after the first match.
+        if (filterMeanings(entry.senses, selectedSenseLexicalFields)) hasSelectedField = true;
+    }
 
     // Reject a record if no selected field was found anywhere in its entries or meanings.
-    if (noEntryLexicalFieldsFound && noSenseLexicalFieldsFound) {
+    if (!hasSelectedField) {
         throw new DictionaryRecordError(
             `Word "${queryWord}" has no content for the selected dictionary fields. Choose another word.`
         );
     }
 
-    return { word: result.word, lexicalEntries: filteredEntries };
+    return result;
 }
+
 /**
- * Remove unselected fields from nested dictionary meanings.
+ * Remove unselected fields from the loaded meanings in place.
  *
- * Keep the parent-child structure even if a meaning loses all of its fields.
- * A child can still contain a selected field, such as an example sentence.
+ * Keep a meaning even if all its fields are removed. A more specific meaning
+ * below it may have a selected field, such as an example sentence.
  *
- * @param rootNodes - Top-level meanings from the freshly loaded record. Their
- * fields and their children's fields are modified in place.
- * @param senseLexicalFields - Fields to keep on each meaning.
- * @returns The same root nodes and the selected field names found anywhere below them.
+ * @returns Whether any meaning contained a selected field, even an empty list.
  */
-function filterGlossNodeLexicalFields(
-    rootNodes: GlossNode[],
-    senseLexicalFields: LexicalFieldKeySet<SelectableSenseLexicalKey>
-): { rootNodes: GlossNode[]; foundSenseLexicalFields: Set<SelectableSenseLexicalKey> } {
-    const nodesToProcess = [...rootNodes];
-    const foundSenseLexicalFields = new Set<SelectableSenseLexicalKey>();
+function filterMeanings(
+    roots: GlossNode[],
+    selectedFields: EnabledKeySet<SelectableSenseLexicalKey>
+): boolean {
+    // Use a separate stack so visiting a meaning never removes it from the entry.
+    const pending = [...roots];
+    let hasSelectedField = false;
+    while (pending.length) {
+        const node = pending.pop()!;
 
-    // Visit every nested meaning; a selected field can occur at any depth.
-    while (nodesToProcess.length > 0) {
-        const node = nodesToProcess.pop()!;
-
-        const cleanedLexicalFields = Object.fromEntries(
-            Object.entries(node.lexicalFields).filter(([key]) => {
-                const found = senseLexicalFields[key as SelectableSenseLexicalKey];
-                if (found) foundSenseLexicalFields.add(key as SelectableSenseLexicalKey);
-                return found;
-            })
-        );
-
-        node.lexicalFields = cleanedLexicalFields;
-
-        nodesToProcess.push(...node.children);
+        // Only the fields on this meaning are filtered. Its children remain connected.
+        for (const field of Object.keys(node.lexicalFields) as SelectableSenseLexicalKey[]) {
+            if (selectedFields[field]) hasSelectedField = true;
+            else delete node.lexicalFields[field];
+        }
+        pending.push(...node.children);
     }
-
-    return { rootNodes, foundSenseLexicalFields };
+    return hasSelectedField;
 }

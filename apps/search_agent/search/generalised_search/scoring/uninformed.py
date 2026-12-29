@@ -1,4 +1,8 @@
-"""Implement path-metric priorities without domain-state or target-node arguments."""
+"""Rank paths without estimating the remaining distance to a word.
+
+For example, uniform cost prefers the cheapest path so far. Breadth
+first prefers the fewest moves. These agree when every move costs one.
+"""
 
 import random
 from abc import abstractmethod
@@ -14,7 +18,7 @@ from .contracts import UninformedScorer
 
 
 class PathMetricsScorer(UninformedScorer, BoundScorer):
-    """Adapt a cost/depth formula to stateless batch scoring and frontier binding."""
+    """Score each candidate using just its cost and number of moves so far."""
 
     @abstractmethod
     def score_metrics(self, candidate_cost: float, candidate_depth: int) -> float:

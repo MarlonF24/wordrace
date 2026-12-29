@@ -20,7 +20,7 @@ cli = typer.Typer(no_args_is_help=True)
 
 @cli.command()
 def serve() -> None:
-    """Load the configured backend when the API's lifespan begins."""
+    """Start the WordRace search API on the host and port set by API_HOST and API_PORT."""
     uvicorn.run("search_agent.api:app", host=ENV.api_host, port=ENV.api_port)
 
 
@@ -32,7 +32,7 @@ def benchmark(
     max_expansions: Annotated[int | None, typer.Option(min=0)] = None,
     timeout_seconds: Annotated[float | None, typer.Option(min=0)] = None,
 ) -> None:
-    """Measure frozen queries and write queries.parquet and summary.csv.
+    """Run the searches listed in --cases and write queries.parquet and summary.csv to --output.
 
     Repeating --algorithm compares selected backends. Omitted algorithms and
     limits use production configuration. Models load only when learned is selected.

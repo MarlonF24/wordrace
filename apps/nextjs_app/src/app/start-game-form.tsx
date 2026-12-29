@@ -7,7 +7,8 @@ import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Label } from '@/components/ui/label';
 import { startGameAction } from './start-game-action';
 import { GAME_MODES, type GameMode } from '@/lib/game-modes';
-import type { GameInsert } from '@/lib/db/data/schema';
+import { makeEnabledKeySet, type EnabledKeySet } from '@/lib/enabled-keys';
+import type { GameSettings } from '@/lib/db/data/schema';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Checkbox } from '@/components/ui/checkbox';
 
@@ -20,147 +21,88 @@ import {
 } from '@/lib/db/dictionary/types';
 
 /**
- * Labels and explanations for the selectable dictionary sections.
- * label is the short checkbox title; desc explains the section's content. These
- * strings describe options to players, not the source import field names.
+ * Explain each dictionary section beside its checkbox. Use examples
+ * when the player may be unfamiliar with the name of the section.
  */
 const LEXICAL_KEY_DISPLAYS: Record<SelectableLexicalKey, { label: string; desc: string }> = {
-    glosses: { label: 'Glosses', desc: 'Include the glosses of the senses of the word' },
+    glosses: { label: 'Definitions', desc: 'Explanations of what the word means' },
     antonyms: { label: 'Antonyms', desc: 'Words with opposite meanings' },
     synonyms: { label: 'Synonyms', desc: 'Words with similar meanings' },
     hypernyms: { label: 'Hypernyms', desc: 'Words with more general meanings' },
     hyponyms: { label: 'Hyponyms', desc: 'Words with more specific meanings' },
-    holonyms: { label: 'Holonyms', desc: 'Words that denote a whole whose part is the base word' },
-    meronyms: { label: 'Meronyms', desc: 'Words that denote a part of the base word' },
+    holonyms: { label: 'Holonyms', desc: 'Larger things that include this part, such as a car for a wheel' },
+    meronyms: { label: 'Meronyms', desc: 'Parts of this thing, such as a wheel for a car' },
     derived: { label: 'Derived Words', desc: 'Words that are derived from the base word' },
-    related: { label: 'Related Words', desc: 'Words that are etymologically related to the base word' },
+    related: { label: 'Related Words', desc: 'Words listed as related in the dictionary' },
     categories: { label: 'Categories', desc: 'Categories or domains the word belongs to' },
     examples: { label: 'Examples', desc: 'Example sentences using the word' },
-    coordinate_terms: { label: 'Coordinate Terms', desc: 'Words that share a common hypernym with the base word' },
+    coordinate_terms: { label: 'Coordinate Terms', desc: 'Other members of the same group, such as pears and apples' },
 } as const;
 
 /**
- * Group selectable dictionary sections by where they occur in source records.
- * Each group's keys drive its checkboxes; name is the repeated hidden-input name
- * that selectedFieldRecord converts into the matching GameInsert field.
+ * Copy the selected sections that belong in this group. For example,
+ * a definition describes one meaning and a category applies to the whole entry.
+ * Each selected key has the value true. Leave unselected keys out.
  */
-const LEXICAL_SECTIONS = [
-    {
-        keys: SELECTABLE_SHARED_LEXICAL_KEYS,
-        name: 'sharedLexicalFields',
-    },
-    {
-        keys: SELECTABLE_EXCLUSIVE_SENSE_LEXICAL_KEYS,
-        name: 'exclusiveSenseLexicalFields',
-    },
-    {
-        keys: SELECTABLE_EXCLUSIVE_ENTRY_LEXICAL_KEYS,
-        name: 'exclusiveEntryLexicalFields',
-    },
-] as const satisfies readonly {
-    keys: readonly SelectableLexicalKey[];
-    name: string;
-}[];
-
-const INITIAL_SELECTED_LEXICAL_FIELDS: ReadonlySet<SelectableLexicalKey> = new Set([
-    'glosses',
-]);
-
-/**
- * Keep only recognized selections from one submitted dictionary-field group.
- *
- * @param formData - Browser form submission, including repeated hidden inputs.
- * @param name - Shared input name for this group, such as sharedLexicalFields.
- * @param keys - Allowed keys for that group; unknown submitted values are ignored.
- * @returns An EnabledKeySet object with true for selected keys and omitted unselected
- * keys. Multiple copies of a submitted key still produce one selected property.
- */
-function selectedFieldRecord<T extends SelectableLexicalKey>(
-    formData: FormData,
-    name: string,
-    keys: readonly T[]
-): Partial<Record<T, true>> {
-    // Treat repeated submitted values as a set, then retain only this group's allowed keys.
-    const submittedValues = new Set(formData.getAll(name));
-    const selectedFields: Partial<Record<T, true>> = {};
-
-    for (const key of keys) {
-        if (submittedValues.has(key)) {
-            selectedFields[key] = true;
-        }
-    }
-
-    return selectedFields;
+function selectedSections<T extends SelectableLexicalKey>(
+    selected: ReadonlySet<SelectableLexicalKey>,
+    choices: readonly T[]
+): EnabledKeySet<T> {
+    return makeEnabledKeySet(choices.filter((section) => selected.has(section)));
 }
 
 /**
  * Check that a submitted form value names a configured game mode.
  *
  * @param value - FormData field that may be text, a file, or absent.
- * @returns True only for string keys present in GAME_MODES; narrows value to GameMode.
+ * @returns True if the form supplied the name of a mode the game supports.
  */
 function isGameMode(value: FormDataEntryValue | null): value is GameMode {
     return typeof value === 'string' && Object.hasOwn(GAME_MODES, value);
 }
 
 /**
- * Collect endpoints and rules, then submit a new-game request to the server.
- *
- * Local state controls field selection, displayed/base-form matching, and hints.
- * Hidden inputs serialize those choices into GameInsert values. The client checks
- * form value types; createGame performs dictionary and endpoint validation.
- * Errors returned by startGameAction are displayed without leaving the form.
- * This component takes no props.
+ * Start a race with the words, mode and options the player chose.
+ * The options live in React state so closing the popover keeps the choices.
+ * If the server rejects a word, show its message here.
  */
 export default function StartGameForm() {
-    // Keep visible controls in client state; hidden inputs below serialize their values.
+    // Start with just the definitions selected.
     const [selectedLexicalFields, setSelectedLexicalFields] = useState<ReadonlySet<SelectableLexicalKey>>(
-        () => new Set(INITIAL_SELECTED_LEXICAL_FIELDS)
+        () => new Set<SelectableLexicalKey>(['glosses'])
     );
     const [lemmatise, setLemmatise] = useState(true);
     const [aiHintsEnabled, setAiHintsEnabled] = useState(true);
 
     const [error, setError] = useState<string | null>(null);
 
-    // Let React manage submission pending state while server validation errors remain visible.
+    // While the server checks the words, disable the button to prevent a second race.
     const [, formAction, isPending] = useActionState(async (_prevState: unknown, formData: FormData) => {
-        // Read endpoint text and mode before constructing a typed database insert request.
+        // Read both words and the mode before collecting the dictionary sections.
         const startWord = formData.get('startWord');
         const targetWord = formData.get('targetWord');
         const mode = formData.get('mode');
 
-        // Reject malformed form values locally; dictionary rules are still checked on the server.
+        // Check the form here. The server looks up both words in the dictionary.
         if (typeof startWord !== 'string' || typeof targetWord !== 'string' || !isGameMode(mode)) {
             const invalidFormError = 'The submitted game settings are invalid.';
             setError(invalidFormError);
             return { error: invalidFormError };
         }
 
-        // Build the three section-selection sets independently so their source levels stay clear.
-        const gameData: GameInsert = {
+        // Use the current checkbox values even when the options popover is closed.
+        const gameData: GameSettings = {
             startWord,
             targetWord,
             mode,
-            lemmatise: formData.get('lemmatise') === 'true',
-            aiHintsEnabled: formData.get('aiHintsEnabled') === 'true',
-            exclusiveEntryLexicalFields: selectedFieldRecord(
-                formData,
-                'exclusiveEntryLexicalFields',
-                SELECTABLE_EXCLUSIVE_ENTRY_LEXICAL_KEYS
-            ),
-            exclusiveSenseLexicalFields: selectedFieldRecord(
-                formData,
-                'exclusiveSenseLexicalFields',
-                SELECTABLE_EXCLUSIVE_SENSE_LEXICAL_KEYS
-            ),
-            sharedLexicalFields: selectedFieldRecord(
-                formData,
-                'sharedLexicalFields',
-                SELECTABLE_SHARED_LEXICAL_KEYS
-            ),
+            lemmatise,
+            aiHintsEnabled,
+            exclusiveEntryLexicalFields: selectedSections(selectedLexicalFields, SELECTABLE_EXCLUSIVE_ENTRY_LEXICAL_KEYS),
+            exclusiveSenseLexicalFields: selectedSections(selectedLexicalFields, SELECTABLE_EXCLUSIVE_SENSE_LEXICAL_KEYS),
+            sharedLexicalFields: selectedSections(selectedLexicalFields, SELECTABLE_SHARED_LEXICAL_KEYS),
         };
 
-        // Successful creation redirects; a returned error keeps the user on this form.
+        // On success the server opens the race. Otherwise show its message here.
         const result = await startGameAction(gameData);
         if (result?.error) {
             setError(result.error);
@@ -168,43 +110,41 @@ export default function StartGameForm() {
         return result;
     }, null);
 
-    // Render checkboxes from canonical field lists rather than reconstructing field names.
+    // Each section appears once, including sections shared by entries and meanings.
     const lexicalFieldsControl = (
         <div className="grid gap-4" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
-            {LEXICAL_SECTIONS.map(({ keys }) =>
-                keys.map((field) => {
-                    const { label, desc } = LEXICAL_KEY_DISPLAYS[field];
+            {SELECTABLE_LEXICAL_KEYS.map((field) => {
+                const { label, desc } = LEXICAL_KEY_DISPLAYS[field];
 
-                    return (
-                        <label
-                            key={field}
-                            htmlFor={field}
-                            className="flex flex-row items-start space-x-3 cursor-pointer hover:bg-muted/50 p-2 -m-2 rounded-lg transition-colors"
-                        >
-                            <Checkbox
-                                id={field}
-                                className="mt-1"
-                                checked={selectedLexicalFields.has(field)}
-                                onCheckedChange={(checked) => {
-                                    setSelectedLexicalFields((currentFields) => {
-                                        const nextFields = new Set(currentFields);
-                                        if (checked) {
-                                            nextFields.add(field);
-                                        } else {
-                                            nextFields.delete(field);
-                                        }
-                                        return nextFields;
-                                    });
-                                }}
-                            />
-                            <div className="space-y-1 leading-none">
-                                <span className="font-semibold text-sm">{label}</span>
-                                <p className="text-xs text-muted-foreground max-w-[160px]">{desc}</p>
-                            </div>
-                        </label>
-                    );
-                })
-            )}
+                return (
+                    <label
+                        key={field}
+                        htmlFor={field}
+                        className="flex flex-row items-start space-x-3 cursor-pointer hover:bg-muted/50 p-2 -m-2 rounded-lg transition-colors"
+                    >
+                        <Checkbox
+                            id={field}
+                            className="mt-1"
+                            checked={selectedLexicalFields.has(field)}
+                            onCheckedChange={(checked) => {
+                                setSelectedLexicalFields((currentFields) => {
+                                    const nextFields = new Set(currentFields);
+                                    if (checked) {
+                                        nextFields.add(field);
+                                    } else {
+                                        nextFields.delete(field);
+                                    }
+                                    return nextFields;
+                                });
+                            }}
+                        />
+                        <div className="space-y-1 leading-none">
+                            <span className="font-semibold text-sm">{label}</span>
+                            <p className="text-xs text-muted-foreground max-w-[160px]">{desc}</p>
+                        </div>
+                    </label>
+                );
+            })}
         </div>
     );
 
@@ -222,7 +162,7 @@ export default function StartGameForm() {
             }}
         >
             {selectedLexicalFields.size === SELECTABLE_LEXICAL_KEYS.length
-                ? 'Deselect All Extra'
+                ? 'Deselect All'
                 : 'Select All'}
         </Button>
     );
@@ -293,15 +233,6 @@ export default function StartGameForm() {
                         </div>
                     ))}
                 </RadioGroup>
-
-                {/* Serialize the client-side selection into the server action's form payload. */}
-                {LEXICAL_SECTIONS.flatMap(({ keys, name }) =>
-                    keys
-                        .filter((field) => selectedLexicalFields.has(field))
-                        .map((field) => <input key={field} type="hidden" name={name} value={field} />)
-                )}
-                <input type="hidden" name="lemmatise" value={String(lemmatise)} />
-                <input type="hidden" name="aiHintsEnabled" value={String(aiHintsEnabled)} />
 
                 <Popover>
                     <PopoverTrigger asChild>

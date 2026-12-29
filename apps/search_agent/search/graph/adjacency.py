@@ -1,8 +1,9 @@
-"""Read compact, jointly labelled dictionary adjacency shared by all consumers.
+"""Find the words reachable in one move under a game's rules.
 
-A relation tag keeps word form, dictionary field, and contextual POS together.
-Incoming and outgoing arrays retain original edge labels; reversing traversal does
-not reinterpret a token's POS or dictionary field.
+We store each link twice. Search can ask both “Where can I go from dog?”
+and “Which words lead to dog?” Each copy records the same dictionary
+section, word form and part of speech from the original text. That way,
+looking backwards still tests whether the forward move is allowed.
 """
 
 from __future__ import annotations
@@ -25,19 +26,31 @@ TAGGED_LAYOUT_FILENAME = "layout.json"
 
 # Tag axes follow NumPy row order. False is displayed form, True is base form.
 RELATION_TAG_SHAPE = (2, len(SelectableLexicalKey), len(WinkPosTag))
-"""Number of dictionary fields and POS tags represented by joint relation tags."""
+"""Number of choices for word form, dictionary section and part of speech, in that order."""
 
 
 def allowed_tags(rules: EdgeConstraints) -> npt.NDArray[np.bool_]:
-    """Select joint labels without combining conditions from different relations."""
+    """Return a table that answers whether a link with a given code is allowed.
+
+    Each code in TaggedNeighbours.tags identifies a word form, a dictionary
+    section and a part of speech. The table is True at that index when one
+    occurrence meets all three conditions.
+
+    Suppose a word appears as a noun in a definition and as a verb in a list
+    of synonyms. A game that allows only verbs in definitions accepts neither
+    occurrence.
+    """
+    # Each selected section allows the same set of parts of speech.
     fields = np.array(
         [field in rules.available_lexical_fields for field in SelectableLexicalKey]
     )
-    positions = np.array([pos in rules.available_pos for pos in WinkPosTag])
+    allowed_parts_of_speech = np.array(
+        [pos in rules.available_pos for pos in WinkPosTag]
+    )
 
     # Keep word form as the outer dimension, matching prepare_tagged_edges.
     mask = np.zeros(RELATION_TAG_SHAPE, dtype=bool)
-    mask[int(rules.lemmatized)] = fields[:, None] & positions[None, :]
+    mask[int(rules.lemmatized)] = fields[:, None] & allowed_parts_of_speech[None, :]
     return mask.ravel()
 
 
@@ -62,7 +75,12 @@ class TaggedAdjacencyLayout(BaseModel):
 
 
 class TaggedNeighbours(NamedTuple):
-    """Store one traversal direction grouped by source vertex."""
+    """Look up links by word ID in one direction.
+
+    A vertex is the ID of a word in nodes.parquet. If offsets starts with
+    [0, 3, 3], the first three links belong to word 0 and word 1 has none.
+    Each position in neighbours has a matching rule code in tags.
+    """
 
     offsets: npt.NDArray[np.int64]
     """int64 boundaries, length vertex_count + 1; vertex v occupies
@@ -73,19 +91,34 @@ class TaggedNeighbours(NamedTuple):
     """uint16 joint relation codes aligned with neighbours. Several labels
     can describe one neighbor; degree() counts that neighbor once."""
 
+    def allowed_neighbours(
+        self, vertex: int, allowed: npt.NDArray[np.bool_]
+    ) -> npt.NDArray[np.int32]:
+        """Return each permitted neighbour ID once for a known word ID.
+
+        Pass the table from allowed_tags. Several occurrences of the same
+        word can match the rules, but they all lead to the same next word.
+        """
+        # Filter individual occurrences before combining links to the same word.
+        section = slice(self.offsets[vertex], self.offsets[vertex + 1])
+        permitted = allowed[self.tags[section]]
+        return np.unique(self.neighbours[section][permitted])
+
     def degree(
         self, vertices: npt.NDArray[np.int64], allowed: npt.NDArray[np.bool_]
     ) -> npt.NDArray[np.float32]:
-        """Count distinct allowed neighbors; negative IDs represent missing words."""
+        """Count distinct allowed neighbours for each input word, in input order.
+
+        Missing words have negative IDs and count as zero. A repeated word
+        gets the same count at each position in the returned feature array.
+        """
         # Compute each distinct vertex once, then restore repeated request positions.
         unique, inverse = np.unique(vertices, return_inverse=True)
         counts = np.zeros(len(unique), dtype=np.float32)
         for position, vertex in enumerate(unique):
             if vertex < 0:
                 continue
-            section = slice(self.offsets[vertex], self.offsets[vertex + 1])
-            selected = self.neighbours[section][allowed[self.tags[section]]]
-            counts[position] = len(np.unique(selected))
+            counts[position] = len(self.allowed_neighbours(int(vertex), allowed))
         return counts[inverse]
 
     @classmethod
@@ -140,9 +173,10 @@ def prepare_tagged_edges(
     if output.exists() and any(output.iterdir()):
         raise ValueError(f"Tagged adjacency output must be new or empty: {output}.")
     output.mkdir(parents=True, exist_ok=True)
-    positions = {pos.value: index for index, pos in enumerate(WinkPosTag)}
+    part_of_speech_ids = {pos.value: index for index, pos in enumerate(WinkPosTag)}
 
-    # Preserve the joint field/POS label before collapsing repeated relations.
+    # Number each combination in the same order as allowed_tags().ravel().
+    # Vary part of speech fastest, then section, then displayed or base form.
     relations = (
         pl.scan_parquet(edges_path)
         .filter(pl.col("source_id") != pl.col("target_id"))
@@ -152,7 +186,9 @@ def prepare_tagged_edges(
             (
                 (pl.col("lemmatized") * len(SelectableLexicalKey) + pl.col("edge_type"))
                 * len(WinkPosTag)
-                + pl.col("target_pos").replace_strict(positions, return_dtype=pl.Int32)
+                + pl.col("target_pos").replace_strict(
+                    part_of_speech_ids, return_dtype=pl.Int32
+                )
             )
             .cast(pl.UInt16)
             .alias("tag"),
@@ -174,11 +210,13 @@ def prepare_tagged_edges(
                     "Edge endpoints fall outside the exported vertex mapping."
                 )
 
-    # Reverse grouping retains the original relation labels for predecessor traversal.
+    # For reverse lookups, group by destination but keep each original code.
     for direction, source, target in (
         ("out", "source_id", "target_id"),
         ("in", "target_id", "source_id"),
     ):
+        # Sorting puts all links for a word together. The cumulative counts
+        # tell the reader where each group ends, even for words with no links.
         ordered = relations.sort(source, target, "tag")
         sources = ordered[source].to_numpy()
         offsets = np.concatenate(

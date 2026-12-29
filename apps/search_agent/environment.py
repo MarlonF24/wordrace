@@ -34,9 +34,10 @@ class SearchServiceSettings(BaseSettings):
     api_port: int = 8000
     """HTTP port used when main.serve starts the service."""
     search_algorithm: Literal["uniform_cost", "igraph", "learned"] = "uniform_cost"
-    """"uniform_cost" traverses saved graph arrays in both
-    directions for regular games and follows outgoing links from both
-    players in Collide. "igraph" and "learned" require their own artifacts."""
+    """Choose how the API looks for routes. The default, uniform_cost, uses
+    the saved graph. It works backwards from the target in regular games and
+    follows clicks from both ends in Collide. The igraph option needs a raw
+    graph export. Learned search needs a model and access to PostgreSQL."""
     search_graph_dir: Path = Path(__file__).parent / "search" / "graph" / "compact"
     """Directory containing nodes.parquet and tagged/ adjacency
     arrays. These files describe one dictionary snapshot for all rule masks."""
@@ -58,11 +59,9 @@ class SearchServiceSettings(BaseSettings):
         / "serving"
         / "serving.json"
     )
-    """Weight file or JSON serving manifest selected by learned
-    search. A manifest also supplies the model's graph lookup tables."""
-    max_filtered_graph_cache_size: int = Field(
-        default=4, ge=1
-    )  # Maximum number of filtered graphs to cache in memory for igraph searches.
+    """Path to the JSON file that selects a trained model, its input files
+    and how each game mode uses its predictions. Used for learned search."""
+    max_filtered_graph_cache_size: int = Field(default=4, ge=1)
     """Maximum number of rule-filtered graph copies
     retained across IgraphSearch instances. Base raw/lemma graphs are separate.
     Increasing this saves rebuilds but consumes more memory."""

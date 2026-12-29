@@ -1,84 +1,111 @@
-# Dictionary Module
+# From a dictionary file to a playable word
 
-This module owns the processed lexical database used by the game UI and by graph/search consumers.
+WordRace uses English Wiktionary entries distributed by Kaikki. Each line in
+the source file is a JSON object for one spelling and part of speech. The
+database keeps the original entries separately from the text the game shows.
 
-## Files
+| Table | What one row represents | What writes it |
+| --- | --- | --- |
+| `dictionary_raw` | One entry as it appeared in the file | `import-raw` |
+| `dictionary` | All entries for one lowercase spelling | `rebuild-processed` |
+| `words` | One spelling in the vocabulary used for search exports and word vectors | `sync-vocabulary` adds missing spellings |
 
-- `schema.ts`: Drizzle schema for raw dictionary rows, processed dictionary rows, and the generated `allLinks` column.
-- `types.ts`: raw Kaikki entry shapes, selectable lexical-field unions, processed `WordRecord` shapes, and `RichText`/`RichToken`.
-- `seed.ts`: bulk loader and processor from JSONL into processed dictionary JSONB.
-- `service.ts`: query-time filtering of processed records by selected lexical fields.
-- `migrations/*_expand_token_keys/migration.sql` at the app root: current SQL for
-  `dictionary.flatten_lexical_blob_mapped`, which extracts token links from processed JSONB.
-  Earlier migrations retain the format required by their place in migration history.
+## How text becomes a link
 
-## Data Shape
+[processRawEntry](seed.ts) keeps the part of speech supplied by Wiktionary.
+An entry can have several meanings, called **senses**. A **gloss** is the
+text of a definition. If the file contains `["a tool"]` followed by
+`["a tool", "for cutting"]`, `processSenses` stores “for cutting” under
+“a tool”. The page can display both without repeating the shared text.
 
-Raw Kaikki entries are grouped by lowercased word, then converted into `WordRecord`:
+The importer relies on the order of the file. It looks for the most recent
+meaning with one fewer definition and assumes the child repeats its parent's
+values first. It removes that many items without comparing them. A missing
+`glosses` field is allowed. An empty list causes the word to be skipped.
 
-- `WordRecord.word`: lowercased dictionary key.
-- `WordRecord.lexicalEntries`: entries grouped under the same word, each with a part of speech, nested senses, and optional selected entry-level lexical fields.
-- `GlossNode`: a tree representation of Wiktionary gloss paths. Child nodes store only the lexical data that differs from their parent.
-- `RichText`: strings plus clickable `RichToken` objects.
-- `LexicalEntry.pos`: the lowercase Wiktionary POS supplied by the dictionary source.
-- `RichToken`: `{ word, lemma, pos }`, where `word` is the surface word, `lemma` is its base form, and `pos` is an uppercase Wink NLP tag used by games and search.
+[The tokenizer](../../rich-text-tokenization.ts) converts selected text into
+`RichText`. In “She eats fruit.” the word “eats” can produce this object.
 
-## Processing Flow
+```json
+{"word": "eats", "lemma": "eat", "pos": "VERB"}
+```
 
-1. `importRawDictionaryEntries` streams the JSONL source into `dictionary_raw`.
-2. `rebuildProcessedDictionary` groups raw rows by lowercased word.
-3. `processRawEntry` extracts entry-level fields and delegates senses to `processSenses`.
-4. `processSenses` builds a gloss tree and avoids repeating parent gloss text on every child.
-5. `processObjectLexicalField` tokenizes printable object fields, such as synonym words or example text, into `RichText`.
+`word` preserves the spelling on the button. `lemma` is its base form. Wink
+assigns `pos` according to the surrounding sentence. For example, an entry
+about a noun can contain a verb in its definition. A game that allows verbs
+can still make that verb clickable.
 
-## Query Flow
+PostgreSQL builds `all_links` from these objects. For the word above, a lookup
+in `all_links.lemma.glosses.VERB` finds “eat” and a lookup in
+`all_links.word.glosses.VERB` finds “eats”, assuming the sentence is a
+definition. A verb in an example sentence belongs under `examples` instead.
+The [extraction function](../../../../migrations/20261228121821_expand_token_keys/migration.sql)
+does not check whether the destination has a dictionary record.
 
-`getWordRecord` fetches a processed record by lowercased word and filters it to
-the selected lexical fields for a game. It keeps every matching Wiktionary
-entry and throws when the word does not exist or the requested fields contain
-nothing displayable for that word.
+## What happens on a click
 
-Filtering happens on already-processed JSONB. It does not mutate the stored dictionary rows.
+[getWordRecord](service.ts) looks up a spelling in lowercase, filters a fresh
+copy of its entries and keeps the tree of meanings intact. A child may still
+have an example after the parent loses its definition. A word with no matching
+row or no selected field anywhere in the record raises `DictionaryRecordError`.
+A selected field counts as present even when it contains an empty list.
 
-## Search Contract
+## Update the dictionary
 
-The generated `allLinks` field is for graph/search consumers. Its shape is
-`word|lemma -> lexical key -> POS -> words`. Consumers select the raw-word or lemma
-branch once, then traverse only the admitted lexical fields and target POS
-buckets.
+**Back up the database before replacing data.** Check the database selected
+by your environment. Use the commands below independently from `apps/nextjs_app`
+with the root `.env` configured as in [local setup](../../../../README.md).
+A database restored from a processed dump may have no raw entries.
 
-`search_agent` traverses the strings in the `word` or `lemma` branch. The uppercase Wink POS attached
-to each target is a game/search filter dimension, not a replacement for link
-words or the source entry's Wiktionary POS.
+1. **Load a file.** Set `SEED_DATA_PATH` to the JSON Lines file. If the table
+   already has at least `EXPECTED_DICTIONARY_ROW_COUNT` rows, the command
+   skips the import. Otherwise it replaces every raw row in one transaction.
+   A failed read or invalid JSON rolls back the replacement. **An empty file
+   is a successful import of zero rows.**
 
-## Operational Note
+   ```bash
+   bun --env-file=../../.env run db:dictionary import-raw
+   ```
 
-`drizzle push` can sometimes make dictionary performance worse by reinserting rows or changing JSON handling. If performance drops after a push, reseed the dictionary data, especially when Drizzle creates a temporary `__new_dictionary` table and renames it back to `dictionary`.
+2. **Rebuild the dictionary used by the game.** Schedule downtime because
+   the table stays locked during replacement. An empty raw table stops the
+   command before it changes the dictionary. Database and stream failures
+   roll back the transaction. A word that cannot be converted is logged
+   and skipped. Check the skipped count even if the command succeeded.
 
-Changes to token values, POS parsing, or link extraction require rebuilding processed dictionary rows and regenerating `apps/search_agent/search/graph/data/*.parquet`. The `expand_token_keys` migration preserves token values and links while expanding the stored property names. It runs once through the migration ledger and needs no NLP processing, graph regeneration, embedding generation, or model training.
+   ```bash
+   bun --env-file=../../.env run db:dictionary rebuild-processed
+   ```
 
-The conversion rewrites every processed dictionary row and regenerates `all_links` in one transaction. Take a database backup and allow space for the rewritten table and PostgreSQL write-ahead log. Deployment stops the web app during migrations so readers and writers use the same token format. Existing games, vocabulary, and embeddings are preserved.
+   The production image also supplies `bun /app/dist/dictionary.mjs rebuild-processed`.
+   Ordinary deployments run migrations without starting a rebuild.
 
-On a fresh database, all migrations run before dictionary seeding or dump restore.
-The token-key conversion therefore updates zero rows. The seed code writes the
-full property names directly; use a bootstrap dump exported in that same format.
+3. **Register new words.** This command inserts missing spellings. Existing
+   vocabulary rows and word vectors remain intact, including words no longer
+   present in the rebuilt dictionary.
 
-## Explicit maintenance commands
+   ```bash
+   bun --env-file=../../.env run db:dictionary sync-vocabulary
+   ```
 
-`bun run db:dictionary rebuild-processed` rebuilds processed rows from existing raw
-entries while preserving `Words` and embeddings. The production image bundles the
-same command as `bun /app/dist/dictionary.mjs rebuild-processed`. It rejects an empty
-raw-entry table before changing processed rows. Ordinary deployments never run this
-command.
+4. **Update search if the links or vocabulary changed.** Export the graph again,
+   [build the compact files](../../../../../search_agent/search/graph/compact/README.md)
+   and [publish the matching release](../../../../../../docs/deployment.md).
+   Stored word vectors are separate from these files.
 
-Whitespace tokens are stored as literal strings by the tokenizer and are excluded
-from clickable word tokens. Fresh imports and processed dictionary rebuilds produce
-this representation directly.
+## Changing the stored format
 
-`sync-vocabulary` adds processed keys that are absent from `Words`; it never truncates
-vocabulary or dependent stores. `import-raw` explicitly invokes the raw import using
-the configured source path. Re-export and rebuild graph assets after processing
-changes. Regenerating existing semantic vectors is optional.
+[types.ts](types.ts) defines which sections a game can select.
+`OBJECT_FIELDS_TO_PRINT` chooses which properties are displayed, for example
+`text` for examples and `word` for synonyms. Check both the renderer and the
+SQL extraction function when changing these properties.
 
-The processed rebuild holds a database transaction and table lock until COPY completes.
-Run it as a maintenance operation; failures roll back the database replacement.
+The `expand_token_keys` migration rewrites the processed rows in one transaction.
+Allow room for the rewritten table and PostgreSQL's write-ahead log. The migration
+keeps the original values and links, so it leaves the existing graph and model
+inputs valid. On a fresh database the migration runs before any data is loaded.
+Restore a dump in the current format.
+
+If performance drops after `drizzle push`, check whether it recreated the
+dictionary through a temporary `__new_dictionary` table. Verify the raw data
+and backups before considering a rebuild.

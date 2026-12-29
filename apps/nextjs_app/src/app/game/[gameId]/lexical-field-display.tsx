@@ -1,46 +1,45 @@
 import { Badge } from "@/components/ui/badge";
-import { cn } from "@/lib/utils";
-import { 
-    type SelectableEntryLexicalKey, 
-    OBJECT_FIELDS_TO_PRINT, 
+import {
+    type FlatObjectSelectableLexicalKey,
+    type RichText,
+    type SelectableEntryLexicalKey,
     type WordRecord,
-    type RichText
+    OBJECT_FIELDS_TO_PRINT,
 } from "@/lib/db/dictionary/types";
 
 import { PosBadge } from "./pos-badge";
 import { RichTextRenderer } from "./rich-text-renderer";
 
-
 /**
- * Wrap one dictionary field's printable text in a badge.
- *
- * @param props - Text value and lane behavior for the badge.
- * @param props.tokens - RichText from a configured property such as synonym.word.
- * @param props.side - RaceHistory receiving clicks on enabled word tokens.
- * @param props.className - Optional additional classes merged with badge styling.
- * @returns A styled badge containing RichTextRenderer; the badge itself adds no move.
+ * Show the same parts of an item whether it belongs to a whole entry
+ * or a single meaning. For example, a synonym uses `word` in both places.
+ * Skip a missing property so an incomplete item cannot break the page.
  */
-export function LexicalFieldBadge({
-    tokens, 
+export function SectionItems({
+    section,
+    items,
     side,
-    className 
-}: { 
-    tokens: RichText; 
+}: {
+    section: FlatObjectSelectableLexicalKey;
+    items: readonly Partial<Record<string, RichText>>[];
     side: "start" | "target";
-    className?: string;
 }) {
-    
-    return (
-        <Badge 
-            variant="secondary" 
-            className={cn(
-                "text-base font-semibold py-1.5 px-3 border-2 border-border bg-primary text-secondary-foreground transition-all shadow-sm flex flex-wrap gap-x-0 h-auto whitespace-normal max-w-full rounded-none",
-                className
-            )}
-        >
-            <RichTextRenderer tokens={tokens} side={side} />
-        </Badge>
-    );
+    // Preserve the dictionary's item order and the configured order of properties.
+    const properties = OBJECT_FIELDS_TO_PRINT[section];
+    return items.map((item, index) => properties.map((property) => {
+        const tokens = item[property];
+        if (!tokens) return null;
+
+        return (
+            <Badge
+                key={`${index}-${property}`}
+                variant="secondary"
+                className="text-base font-semibold py-1.5 px-3 border-2 border-border bg-primary text-secondary-foreground transition-all shadow-sm flex flex-wrap gap-x-0 h-auto whitespace-normal max-w-full rounded-none"
+            >
+                <RichTextRenderer tokens={tokens} side={side} />
+            </Badge>
+        );
+    }));
 }
 
 /**
@@ -56,41 +55,29 @@ export function LexicalFieldBadge({
  * @returns Values grouped under the source entries' part-of-speech labels.
  */
 export function LexicalFieldDisplay({
-    lexicalKey, 
+    lexicalKey,
     record,
     side
-}: { 
-    lexicalKey: SelectableEntryLexicalKey; 
-    record: WordRecord; 
+}: {
+    lexicalKey: SelectableEntryLexicalKey;
+    record: WordRecord;
     side: "start" | "target";
 }) {
-    
 
-    const printKeys = (OBJECT_FIELDS_TO_PRINT)[lexicalKey] || [];
-    
+    // Only entries with this section should contribute a part-of-speech heading.
     return (
         <div className="flex flex-col space-y-8">
             {record.lexicalEntries.map((entry, entryIdx) => {
-                const val = entry[lexicalKey];
-                if (!val) return null;
+                const items = entry[lexicalKey];
+                if (!items) return null;
 
-                const items = Array.isArray(val) ? val : [val];
-                
                 return (
                     <div key={entryIdx} className="flex flex-col gap-3">
                         <div className="flex items-center">
                             <PosBadge pos={entry.pos} />
                         </div>
                         <div className="flex flex-wrap gap-2">
-                            {items.map((item, idx) => {
-                                return (printKeys as (keyof typeof item)[]).map((pk) => (
-                                    <LexicalFieldBadge 
-                                        key={`${idx}-${pk}`}
-                                        tokens={item[pk]}
-                                        side={side}
-                                    />
-                                ));
-                            })}
+                            <SectionItems section={lexicalKey} items={items} side={side} />
                         </div>
                     </div>
                 );

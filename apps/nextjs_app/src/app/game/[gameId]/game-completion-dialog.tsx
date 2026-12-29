@@ -1,31 +1,29 @@
 "use client";
 
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { redirect } from "next/navigation";
-import { type InferSelectModel } from "drizzle-orm";
-import { type gameTable } from "@/lib/db/data/schema";
+import type { Game } from "@/lib/db/data/schema";
 import { startGameAction } from "@/app/start-game-action";
 
 /**
- * Show completion statistics and actions for starting another race.
+ * Show the result once both sides of the race end at the same word.
  *
- * The parent decides when the player's race is complete. This component always
- * opens its dialog and disables its close button.
+ * The game page checks for a win before it renders this dialog. “Same Settings”
+ * starts a fresh race with the original words and rules and no moves.
  *
- * @param props - Game setup and the completed player's derived statistics.
- * @param props.game - Original endpoints, mode, and rule selections. Same Settings
- * passes these values to startGameAction while omitting the previous game ID.
- * @param props.gamePlayerLink - PostgreSQL-derived result fields for this player.
- * @param props.gamePlayerLink.durationMs - Elapsed race duration in milliseconds;
- * the dialog displays the whole-second portion.
- * @param props.gamePlayerLink.linkCount - Moves across both histories, excluding roots.
- * @returns The completion dialog; it does not calculate whether the race is won.
+ * @param props - The race and this player’s result.
+ * @param props.game - The original race, including which word each side started from.
+ * @param props.gamePlayerLink - Time in milliseconds and total moves across both sides.
+ * The initial words do not count as moves.
  */
-export function GameCompletionDialog({ game, gamePlayerLink }: { game: InferSelectModel<typeof gameTable>; gamePlayerLink: { durationMs: number; linkCount: number } }) {
-
-    // Convert the database's millisecond duration to whole seconds for display.
+export function GameCompletionDialog({ game, gamePlayerLink }: {
+    game: Game;
+    gamePlayerLink: { durationMs: number; linkCount: number };
+}) {
+    // Drop the fraction of a second only for display. The saved time keeps it.
     const seconds = Math.floor(gamePlayerLink.durationMs / 1000);
+    const moves = gamePlayerLink.linkCount;
 
     return (
         <Dialog open={true}>
@@ -35,29 +33,19 @@ export function GameCompletionDialog({ game, gamePlayerLink }: { game: InferSele
                 </DialogHeader>
 
                 <div className="found-popup">
-                    {game.mode === "collide" ? (
-                        <p>
-                            Congratulations! You found a common word from <b>{game.targetWord.toUpperCase()}</b> and <b>{game.startWord.toUpperCase()}</b> in <b>{seconds}</b> seconds using <b>{gamePlayerLink.linkCount}</b> links!
-                        </p>
-                    ) : (
-                        <p>
-                            Congratulations! You found <b>{game.targetWord.toUpperCase()}</b> from <b>{game.startWord.toUpperCase()}</b> in <b>{seconds}</b> seconds using <b>{gamePlayerLink.linkCount}</b> links!
-                        </p>
-                    )}
+                    <DialogDescription className="text-base text-foreground">
+                        Congratulations! You found {game.mode === "collide" ? (
+                            <>a common word from <b>{game.startWord.toUpperCase()}</b> and <b>{game.targetWord.toUpperCase()}</b></>
+                        ) : (
+                            <><b>{game.targetWord.toUpperCase()}</b> from <b>{game.startWord.toUpperCase()}</b></>
+                        )} in <b>{seconds}</b> {seconds === 1 ? "second" : "seconds"} using{" "}
+                        <b>{moves}</b> {moves === 1 ? "link" : "links"}!
+                    </DialogDescription>
 
-                    <br/>
-                    
-                    <div className="flex flex-row  gap-5">
-                        <Button onClick={() => {
-                            // Omit the id for the new game to get a new one
-                            const { id, ...settings } = game;
-                            startGameAction(settings);
-                            }
-                        }>Same Settings</Button>
-                        <Button onClick={() => redirect("/")} >Welcome Page</Button>
+                    <div className="mt-5 flex flex-row gap-5">
+                        <Button onClick={() => startGameAction(game)}>Same Settings</Button>
+                        <Button onClick={() => redirect("/")}>Welcome Page</Button>
                     </div>
-
-
                 </div>
             </DialogContent>
         </Dialog>

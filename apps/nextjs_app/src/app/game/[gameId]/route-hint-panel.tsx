@@ -5,27 +5,9 @@ import { Badge } from "@/components/ui/badge";
 import { type RaceStep } from "@/lib/db/data";
 import { type GameMode } from "@/lib/game-modes";
 
-/**
- * Display status returned by /api/search-difficulty: a distance category,
- * No route for a completed failed search, or Offline for an unavailable result.
- */
-type RouteHintCategory = "Hot" | "Warm" | "Cool" | "Cold" | "No route" | "Offline";
+import type { RouteHint } from "@/lib/route-hint";
 
-/** Browser shape returned by the internal route-hint API. */
-type RouteHintResponse = {
-    /**
-     * Label rendered in the colored hint badge; thresholds are owned by the API's
-     * categoryForSteps function.
-     */
-    category: RouteHintCategory;
-    /**
-     * Returned route's move count, or null for No route and Offline. A bounded
-     * search result may be longer than the actual shortest route.
-     */
-    steps: number | null;
-};
-
-const CATEGORY_STYLES: Record<RouteHintCategory, string> = {
+const CATEGORY_STYLES: Record<RouteHint["category"], string> = {
     Hot: "bg-red-500 text-white",
     Warm: "bg-orange-400 text-white",
     Cool: "bg-sky-300 text-sky-950",
@@ -35,13 +17,13 @@ const CATEGORY_STYLES: Record<RouteHintCategory, string> = {
 };
 
 /**
- * Fetch one UI-ready route hint from the internal Next.js route.
+ * Ask the web server to look up a hint from the player’s saved position.
  *
  * @param gameId - Active game ID used by the server route to load player state.
  * @param signal - Abort signal owned by the calling effect.
  * @returns A route hint, mapping non-OK responses to `Offline`.
  */
-async function fetchRouteHint(gameId: string, signal: AbortSignal): Promise<RouteHintResponse> {
+async function fetchRouteHint(gameId: string, signal: AbortSignal): Promise<RouteHint> {
     const response = await fetch(`/api/search-difficulty?gameId=${gameId}`, {
         cache: "no-store",
         signal,
@@ -51,7 +33,7 @@ async function fetchRouteHint(gameId: string, signal: AbortSignal): Promise<Rout
         return { category: "Offline", steps: null };
     }
 
-    return response.json() as Promise<RouteHintResponse>;
+    return response.json() as Promise<RouteHint>;
 }
 
 /**
@@ -74,7 +56,7 @@ export function RouteHintPanel({
     mode: GameMode;
 }) {
     // Keep display loading state separate from a valid No route or Offline response.
-    const [hint, setHint] = useState<RouteHintResponse | null>(null);
+    const [hint, setHint] = useState<RouteHint | null>(null);
     const [loading, setLoading] = useState(true);
 
     useEffect(() => {

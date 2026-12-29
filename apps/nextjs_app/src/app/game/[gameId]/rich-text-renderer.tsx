@@ -1,15 +1,15 @@
 "use client";
 
 import { addRaceStepAction } from "@/lib/db/data/actions";
-import { useGame, usePlayer, useError, usePending } from "@/components/context";
+import { useGame, useError, usePending } from "@/components/context";
 import { type RichText, type RichToken } from "@/lib/db/dictionary/types";
 
 /**
  * Render dictionary text and enable clicks only for allowed token parts of speech.
  *
- * Literal strings preserve spacing and punctuation. RichToken objects supply the
- * spelling, base form, and contextual POS; dictionary existence is checked after
- * a click by addRaceStepAction, not by this renderer.
+ * The player always sees the original spelling, such as “eats”. The button
+ * sends both “eats” and its base form “eat”. After the click the server uses
+ * the saved game rule to choose which word to look up in the dictionary.
  *
  * @param props - Text and the history that should receive its word clicks.
  * @param props.tokens - RichText items in source order; see {@link RichToken} for token fields.
@@ -63,7 +63,7 @@ export function RichTextRenderer({
  * @param props.token - RichToken carrying both possible word forms and its POS.
  * @param props.children - Visible button content, normally token.word.
  * @param props.side - Player history to extend: start or target.
- * @returns A word button using game/player identities from their context providers.
+ * @returns A button that sends the word to the server for the player identified by the cookie.
  */
 export function WordButton({
     token,
@@ -74,9 +74,8 @@ export function WordButton({
     children: React.ReactNode;
     side: "start" | "target";
 }) {
-    // Read shared identities and action state so both race lanes coordinate clicks.
+    // Both sides share the pending state so only one move is submitted at a time.
     const game = useGame();
-    const player = usePlayer();
     const { isPending, startTransition } = usePending();
     const { setError } = useError();
 
@@ -89,7 +88,7 @@ export function WordButton({
                 startTransition(async () => {
                     try {
                         // Wait for server validation and history update before treating the click as successful.
-                        const result = await addRaceStepAction(game.id, player.id, token, side);
+                        const result = await addRaceStepAction(game.id, token, side);
                         // Expected dictionary failures are returned as public data rather than thrown errors.
                         if (!result.success) {
                             setError(result.error);

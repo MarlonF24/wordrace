@@ -1,9 +1,10 @@
 /**
- * Define persisted players, game rules, and each player's move histories.
+ * Record who is playing each race, which rules apply and which words each
+ * player has visited.
  *
  * A game stores the two initial words and the rules shared by its players. A row
- * in gamePlayerLink stores one player's progress in that game. The two histories
- * always start with their initial words; a move is an additional history entry.
+ * in gamePlayerLink stores one player's progress in that game. Each list starts
+ * with the word on that side. A move adds another word to the chosen list.
  * PostgreSQL calculates completion, move count, and elapsed time from those lists.
  */
 import * as pgCore from "drizzle-orm/pg-core";
@@ -14,22 +15,22 @@ import {
   type SelectableSharedLexicalKey,
   type SelectableLexicalKey,
 } from "../dictionary/types";
+import { makeEnabledKeySet, type EnabledKeySet } from '@/lib/enabled-keys';
 import { GAME_MODE_VALUES } from '@/lib/game-modes';
 import { type WinkPosTag, WINK_POS_TAGS } from "@/lib/part-of-speech";
 import { SETTINGS } from '@/settings';
 
-// Live game data can live in `public` or in a configured schema for isolated environments.
+// Use a separate schema when this installation shares the database with another one.
 const schemaName = SETTINGS.dataSchema;
 
 export const schema = schemaName === 'public' ? undefined : pgCore.snakeCase.schema(schemaName);
 
-const defineTable = schema
-    ? pgCore.snakeCase.schema(schemaName).table
-    : (pgCore.snakeCase.table as pgCore.PgTableFn<string | undefined>);
+const defineTable = (schema ? schema.table : pgCore.snakeCase.table) as pgCore.PgTableFn<string | undefined>;
 
 /**
  * Players identified by the UUID stored in the browser's playerId cookie.
- * This identity is shared across games; it is not a game membership by itself.
+ * The same player can join several games. Each game they join gets a
+ * separate row in gamePlayerLink.
  */
 export const playerTable = defineTable("players", {
   /** Player UUID used by the cookie and gamePlayerLink.playerId. */
@@ -40,111 +41,126 @@ export const playerTable = defineTable("players", {
 
 export const gameMode = pgCore.pgEnum("game_mode", GAME_MODE_VALUES);
 
-// Store a selected value as an object key with value true; omit unselected keys.
-/**
- * A JSON-storable set: a selected string is an object key with value true;
- * unselected strings are absent. For example, {glosses: true} selects definitions.
- * Do not store false values: getEnabledKeys reads keys rather than filtering values.
- */
-export type EnabledKeySet<T extends string> = Partial<Record<T, true>>;
-
-/**
- * Return the enabled keys of a EnabledKeySet object as an array for API requests.
- *
- * @param selection - Object whose present keys all have value true; see {@link EnabledKeySet}.
- * @returns The present string keys. No sorting or value-based filtering is applied.
- */
-export function getEnabledKeys<T extends string>(selection: EnabledKeySet<T>): T[] {
-  return Object.keys(selection) as T[];
-}
-
-// Games store immutable setup plus generated lexical-field unions for querying records.
-/**
- * Game setup shared by every participating player.
- *
- * The supplied lexical-field sets define which dictionary text is shown and which
- * links the search service can follow. Generated unions are calculated by
- * PostgreSQL; callers insert the three source sets rather than those derived fields.
- */
-export const gameTable = defineTable("games", {
-  /** UUID used in the /game/[gameId] URL and membership rows. */
-  id: pgCore.uuid().primaryKey().defaultRandom().notNull(),
-  /** Initial word for the start history, after createGame applies its endpoint rules. */
-  startWord: pgCore.text().notNull(),
-  /**
-   * Destination in normal mode, or initial word of the second history in collide mode.
-   * The database rejects a value equal to startWord.
-   */
-  targetWord: pgCore.text().notNull(),
-  /**
-   * normal extends the start history toward the fixed target; collide allows
-   * both histories to extend along outgoing links until their latest words match.
-   */
-  mode: gameMode().default("normal").notNull(),
-  /**
-   * Use RichToken.lemma (base form, such as eat) for endpoints and moves when true;
-   * use RichToken.word (displayed form, such as eats) otherwise.
-   */
-  lemmatise: pgCore.boolean().default(true).notNull(), // whether to use each word's lemma for dictionary lookups and route search
-  /**
-   * Show route-distance hints after moves. This controls the UI display; the
-   * hint API builds its search rules from the other persisted game fields.
-   */
-  aiHintsEnabled: pgCore.boolean().default(false).notNull(), // whether to show route-distance hints after moves
-  /** Database timestamp at game creation, independent of each player's join time. */
-  createdAt: pgCore.timestamp({withTimezone: true}).defaultNow().notNull(),
-
-  /**
-   * Enabled Wink tags of clicked words in surrounding text. createGame derives
-   * this set from the mode; it is not the part of speech of the destination entry.
-   */
-  availablePos: pgCore.jsonb().$type<EnabledKeySet<WinkPosTag>>().default(Object.fromEntries(WINK_POS_TAGS.map((v) => [v, true]))).notNull(),
-
+// These choices determine which parts of an entry can appear during a race.
+const dictionarySectionColumns = {
   /** Selected fields that appear only on entries, currently categories. */
   exclusiveEntryLexicalFields: pgCore.jsonb().$type<EnabledKeySet<SelectableExclusiveEntryLexicalKey>>().default({}).notNull(),
   /** Selected fields that appear only on meanings, such as glosses and examples. */
   exclusiveSenseLexicalFields: pgCore.jsonb().$type<EnabledKeySet<SelectableExclusiveSenseLexicalKey>>().default({}).notNull(),
   /** Selected fields that may appear on either entries or meanings, such as synonyms. */
   sharedLexicalFields: pgCore.jsonb().$type<EnabledKeySet<SelectableSharedLexicalKey>>().default({}).notNull(),
+};
+
+/**
+ * Declare each choice a player can make here. The table, the start form's
+ * TypeScript type and the settings copied by “Same Settings” use these columns.
+ * Keep values assigned by the server or database on gameTable itself.
+ */
+const gameSettingColumns = {
+  /** First word on the start side. With base forms enabled, “eats” is stored as “eat”. */
+  startWord: pgCore.text().notNull(),
+  /**
+   * The word to reach in Normal or the word on the right at the start of Collide.
+   * The database rejects a value equal to startWord.
+   */
+  targetWord: pgCore.text().notNull(),
+  /**
+   * In Normal, follow clicks from the start to a fixed target.
+   * In Collide, move from either end until the two words match.
+   */
+  mode: gameMode().default("normal").notNull(),
+  /**
+   * When enabled, clicking “eats” opens the entry for “eat” (RichToken.lemma).
+   * Otherwise the game looks up “eats” (RichToken.word). The same rule applies
+   * to the two words entered on the start form.
+   */
+  lemmatise: pgCore.boolean().default(true).notNull(),
+  /**
+   * Show a hint after each move. Turning hints off hides the panel and
+   * leaves the rules about which words can be clicked unchanged.
+   */
+  aiHintsEnabled: pgCore.boolean().default(false).notNull(),
+  ...dictionarySectionColumns,
+};
+
+/**
+ * Game setup shared by every participating player.
+ *
+ * Each game chooses which dictionary sections players can see. Definitions
+ * belong to a meaning, categories belong to the whole entry, and synonyms
+ * can occur on either. PostgreSQL combines these selections in lexicalFields
+ * so route hints use the same sections that the player sees.
+ */
+export const gameTable = defineTable("games", {
+  /** PostgreSQL assigns the ID used in the game URL when the insert leaves it out. */
+  id: pgCore.uuid().primaryKey().defaultRandom().notNull(),
+  ...gameSettingColumns,
+  /** Database timestamp at game creation, independent of each player's join time. */
+  createdAt: pgCore.timestamp({withTimezone: true}).defaultNow().notNull(),
 
   /**
-   * Database-generated union of all three selected field sets. It contains the
-   * same keys as lexicalFields; its stored expression also includes sense-only keys.
+   * The mode determines which words are clickable. Wink assigns a part of
+   * speech to each occurrence of a word in the text. For example, “run”
+   * can be a noun in “a run” and a verb in “I run”.
+   */
+  availablePos: pgCore.jsonb().$type<EnabledKeySet<WinkPosTag>>().default(makeEnabledKeySet(WINK_POS_TAGS)).notNull(),
+
+  /**
+   * Despite the name, PostgreSQL also includes sections found only on
+   * individual meanings. This column contains the same keys as lexicalFields.
    */
   entryLexicalFields: pgCore.jsonb().generatedAlwaysAs(sql`(exclusive_entry_lexical_fields || exclusive_sense_lexical_fields || shared_lexical_fields)`).$type<EnabledKeySet<SelectableLexicalKey>>().notNull(),
   /**
-   * Database-generated union of sense-only and shared selections, omitting
-   * entry-only sections such as categories.
+   * PostgreSQL combines the sections that can appear on a single meaning.
+   * For example, this can include definitions and synonyms but never categories.
    */
   senseLexicalFields: pgCore.jsonb().generatedAlwaysAs(sql`(exclusive_sense_lexical_fields || shared_lexical_fields)`).$type<EnabledKeySet<SelectableLexicalKey>>().notNull(),
-  
+
   /**
-   * Database-generated union of every selected field, sent to route search.
-   * At least one field must be selected according to the database check.
+   * PostgreSQL combines all selected sections here. Route search uses this
+   * list to decide which links it can follow. The database rejects an empty list.
    */
   lexicalFields: pgCore.jsonb().generatedAlwaysAs(sql`(exclusive_entry_lexical_fields || exclusive_sense_lexical_fields || shared_lexical_fields)`).$type<EnabledKeySet<SelectableLexicalKey>>().notNull(),
 
 }, (table) => [
   pgCore.check(
-    "unique_start_target", 
+    "unique_start_target",
     sql`${table.startWord} <> ${table.targetWord}`
   ),
   pgCore.check(
-    "at_least_one_lexical_field", 
+    "at_least_one_lexical_field",
     sql`${table.lexicalFields} <> '{}'::jsonb`
   ),
 ]);
 
 /**
- * Selected database row for gameTable, including PostgreSQL-generated unions.
- * Use GameInsert when supplying setup values for a new game.
+ * One saved race, including its ID, creation time, player choices and rules.
  */
 export type Game = typeof gameTable.$inferSelect;
+
+/** Words and rules supplied by the player when starting or replaying a race. */
+export type GameSettings = Pick<Game, keyof typeof gameSettingColumns>;
+
+/** The player's selections for whole entries, individual meanings and sections shared by both. */
+export type DictionarySections = Pick<Game, keyof typeof dictionarySectionColumns>;
+
+/** A race needs at least one section to supply clickable text. */
+export function hasSelectedSection(settings: DictionarySections): boolean {
+  const groups = Object.keys(dictionarySectionColumns) as (keyof DictionarySections)[];
+  return groups.some((group) => Object.keys(settings[group]).length > 0);
+}
+
 /**
- * Values accepted when creating a game. Database defaults may be omitted;
- * generated columns are derived from the source rule sets rather than supplied.
+ * Copy the player's choices from a form submission or a previous game.
+ *
+ * A saved game also has an ID, a creation time and calculated rules. TypeScript
+ * allows that larger object wherever GameSettings is expected, so filter the
+ * actual values before inserting a new game.
  */
-export type GameInsert = typeof gameTable.$inferInsert;
+export function getGameSettings(input: GameSettings): GameSettings {
+  const choices = Object.entries(input).filter(([name]) => Object.hasOwn(gameSettingColumns, name));
+  return Object.fromEntries(choices) as GameSettings;
+}
 
 /** A word saved in one side's move history, including its initial word. */
 export interface RaceStep {
@@ -157,9 +173,6 @@ export interface RaceStep {
   timestamp: number;
 }
 
-// Each player has two ordered move histories. Their first words are the game
-// endpoints; matching latest words completes the race. Initial words do not
-// count as moves when PostgreSQL calculates linkCount.
 /**
  * One player's progress in one game, uniquely identified by gameId and playerId.
  * Both histories are initialized at join time, even when normal mode shows one lane.

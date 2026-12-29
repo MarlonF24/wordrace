@@ -1,9 +1,10 @@
 /**
- * Define raw dictionary rows, processed game records, and the token-link index.
+ * Store dictionary entries in three stages.
  *
- * RawEntry and WordRecord in types.ts define the source and processed JSON shapes.
- * The configured dictionary schema is separate from live game data. The allLinks
- * column is generated only from token JSON; it does not verify destination records.
+ * The importer saves each line of the source file in `dictionaryRaw`.
+ * The rebuild groups entries by spelling in `dictionary`. PostgreSQL
+ * extracts the links that search can follow from the text in each row.
+ * Finally, `words` lists the spellings used for graph export and word vectors.
  */
 import * as pgCore from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
@@ -16,15 +17,16 @@ import {
 import { WIKTIONARY_POS_TAGS, WINK_POS_TAGS } from '@/lib/part-of-speech';
 import { SETTINGS } from '@/settings';
 
-// Dictionary tables are schema-qualified so seed data can be isolated from game data.
+// Keep dictionary tables separate from games unless both use the public schema.
 const schemaName = SETTINGS.dictSchema;
 
 export const schema = schemaName !== 'public' ? pgCore.snakeCase.schema(schemaName) : undefined;
 const defineTable = (schema ? schema.table : pgCore.snakeCase.table) as pgCore.PgTableFn<string | undefined>;
 
-export const selectableLexicalKeysEnum = schema // Define the enum in the configured PostgreSQL schema.
-? schema.enum('selectable_lexical_key', SELECTABLE_LEXICAL_KEYS)
-: pgCore.pgEnum('selectable_lexical_key', SELECTABLE_LEXICAL_KEYS);
+// The Python exporter uses the order of these choices to number dictionary sections.
+export const selectableLexicalKeysEnum = schema
+    ? schema.enum('selectable_lexical_key', SELECTABLE_LEXICAL_KEYS)
+    : pgCore.pgEnum('selectable_lexical_key', SELECTABLE_LEXICAL_KEYS);
 
 export const wiktionaryPosTagsEnum = schema
     ? schema.enum('wiktionary_pos_tag', WIKTIONARY_POS_TAGS)
@@ -34,10 +36,10 @@ export const winkPosTagsEnum = schema
     ? schema.enum('wink_pos_tag', WINK_POS_TAGS)
     : pgCore.pgEnum('wink_pos_tag', WINK_POS_TAGS);
 
-// Dummy table makes Drizzle include the selectable lexical-key enum in generated migrations.
 /**
- * Keep the three PostgreSQL enum types reachable by Drizzle migration generation.
- * These columns describe enum values, not playable dictionary entries.
+ * The dictionary stores these labels inside JSON. Drizzle needs columns
+ * that use the three enum types to include them in generated migrations.
+ * The game does not need rows in this table.
  */
 export const dummyTable = defineTable(
     'dummy_table',
@@ -70,10 +72,19 @@ export const dictionaryRaw = defineTable('dictionary_raw', {
 
 const dictionaryTableName = 'dictionary';
 
-// Processed records are keyed by lowercased word; entries inside the JSON keep their own POS.
+// Drizzle compares this expression with the migration snapshot as text.
+// Reindenting the SQL alone can make it propose rebuilding all_links.
+const linksFromEntryText = sql`${sql.identifier(schemaName)}.flatten_lexical_blob_mapped(
+            lexical_entries,
+            ARRAY[${sql.join(
+                SELECTABLE_LEXICAL_KEYS.map((key) => sql.raw(`'${key}'`)),
+                sql`, `
+            )}]::text[]
+        )`;
+
 /**
- * Processed WordRecord data keyed by a lowercase spelling.
- * Different source parts of speech remain separate entries within lexicalEntries.
+ * The game looks up one record per lowercase spelling. For example, the
+ * record for “run” can include separate entries for the noun and verb.
  */
 export const dictionary = defineTable(
     dictionaryTableName,
@@ -81,41 +92,32 @@ export const dictionary = defineTable(
         /** Lowercase lookup key. The database enforces lowercase spelling. */
         word: pgCore.text().primaryKey().notNull(),
         /**
-         * Processed entries containing contextual RichToken values and GlossNode trees.
-         * The shape is WordRecord.lexicalEntries; game lookups filter a loaded copy.
+         * Each entry groups its meanings into a tree. The game filters a copy
+         * of these entries before showing the sections selected for a race.
          */
         lexicalEntries: pgCore.jsonb().notNull().$type<WordRecord['lexicalEntries']>(),
         /**
-         * Generated tokens grouped by form, dictionary field, then contextual POS.
-         * For example, allLinks.lemma.glosses.VERB contains distinct base forms from definition
-         * text. word keeps displayed forms; lemma keeps base forms. Extraction does not require each
-         * target to have its own dictionary row or embedding. The expand_token_keys migration defines the extraction function.
+         * PostgreSQL lists the words someone could click in each section.
+         * For “She eats fruit.” in a definition, `allLinks.word.glosses.VERB`
+         * includes “eats” and `allLinks.lemma.glosses.VERB` includes “eat”.
+         * The function in the `expand_token_keys` migration builds both lists
+         * without checking for a destination entry.
          */
-        allLinks: pgCore.jsonb().generatedAlwaysAs(
-        sql`${sql.identifier(schemaName)}.flatten_lexical_blob_mapped(
-            lexical_entries,
-            ARRAY[${sql.join(
-                SELECTABLE_LEXICAL_KEYS.map((k) => sql.raw(`'${k}'`)),
-                sql`, `
-            )}]::text[]
-        )`
-    ),
+        allLinks: pgCore.jsonb().generatedAlwaysAs(linksFromEntryText),
     },
     (table) => [pgCore.index('idx_word').on(table.word), pgCore.check('lowercase_word', sql`word = lower(word)`)]
 );
 
 /**
- * Standalone lowercase vocabulary keys referenced by dependent stores such as
- * ml.embeddings. Rebuilding this table can clear dependent data through CASCADE.
+ * The graph exporter and `ml.embeddings` both use this list of spellings.
+ * `sync-vocabulary` adds missing words after a rebuild. Clearing this table
+ * with CASCADE can also delete the stored vectors.
  */
 export const words = defineTable(
     'words',
     {
-        /**
-         * Lowercase vocabulary key; its existence alone does not provide a processed
-         * record's selected dictionary content.
-         */
-        word: pgCore.text().primaryKey().notNull(), // lowercase
+        /** A spelling can remain here after its dictionary entry is removed. */
+        word: pgCore.text().primaryKey().notNull(),
     },
     (table) => [
         pgCore.check('lowercase_word', sql`${table.word} = lower(${table.word})`),

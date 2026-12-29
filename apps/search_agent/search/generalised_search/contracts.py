@@ -1,4 +1,8 @@
-"""Immutable search-path records and the authoritative transition-cost minimum."""
+"""Describe one possible step and the path used to reach a word.
+
+A SearchLink gives the destination and cost of a single step. A SearchNode
+remembers the previous node so the search can reconstruct an entire route.
+"""
 
 from __future__ import annotations
 

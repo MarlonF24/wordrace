@@ -1,7 +1,9 @@
-"""Fit a configured model or evaluate an existing checkpoint.
+"""Train a model, check it on validation examples or run the final test.
 
-This module coordinates validated settings, loaders and the Lightning task.
-It also provides the command-line entry point for one experiment."""
+In train mode, save checkpoints as training progresses. Reload the one
+with the lowest validation error to export candidate_model.pt. Validate
+and evaluate modes read an existing checkpoint without updating weights.
+"""
 
 from __future__ import annotations
 

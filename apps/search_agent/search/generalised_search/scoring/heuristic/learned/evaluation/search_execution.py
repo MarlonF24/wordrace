@@ -1,4 +1,10 @@
-"""Evaluate general models on new targets, unseen masks and actual two-lane searches."""
+"""Run one route search and measure how much work it takes.
+
+Use a graph already filtered for this case. Count how many words the
+search reads and scores. Record when it first finds a route as well as
+how long it takes to return its final answer. search_evaluation compares
+these measurements across models and sets of game rules.
+"""
 
 from __future__ import annotations
 
@@ -269,14 +275,16 @@ async def search_case(
     is_consistent: bool = False,
     reference: BenchmarkReference | None = None,
 ) -> dict[str, object]:
-    """Measure the production engine through the shared benchmark runner.
+    """Time one regular or Collide search and check the returned moves.
 
-    The supplied graph is already projected into the requested traversal direction.
-    Numerical heuristic and expansion observers remain local to this query; model
-    selection and teacher collection share exactly the production frontier logic.
-    The guarantee arguments declare the final heuristic's BoundHeuristic
-    contracts. Defaults make no claim. Empirical accuracy does not prove either
-    contract; knowingly false declarations are useful only as diagnostics.
+    Supply a graph whose outgoing edges already follow the chosen rules
+    and direction. Both sides share budget expansions and seconds of search
+    time. An optional observer receives candidate IDs before we score them.
+    This lets training collect examples the search actually encountered.
+
+    Leave is_admissible and is_consistent false unless the final estimates
+    satisfy the corresponding guarantees in BoundHeuristic. A few accurate
+    predictions cannot establish either guarantee for all possible words.
     """
     from search_agent.search.benchmark import (
         BenchmarkCase,
@@ -312,7 +320,7 @@ async def search_case(
             observer(sources)
         return heuristic(sources, goal)
 
-    # Bind ordinary providers; the generalized engine has no database dependency.
+    # Read links from the test graph so that timing excludes database queries.
     lookup = InMemoryLinkLookup(graph, words, word_ids, constraints, record_expansion)
     scorer = make_policy_scorer(
         ArrayHeuristic(
@@ -323,6 +331,8 @@ async def search_case(
         ),
         policy,
     )
+
+    # A regular run keeps the target fixed. Collide can expand both ends.
     if mode == "regular":
         search = GeneralisedShortestPathSearch.one_way(
             scorer,
@@ -344,7 +354,7 @@ async def search_case(
         raise ValueError(f"Unknown search mode: {mode}.")
 
     async def operation(case: BenchmarkCase) -> MeetingResult | None:
-        """Use the common benchmark's conversion of neutral meeting paths."""
+        """Return both paths so the benchmark can interpret them for this game mode."""
         return await search.search(
             case.start, case.target, constraints, budget, timeout_seconds=seconds
         )

@@ -1,33 +1,22 @@
 'use server';
 
+import { getPlayerIdFromCookie } from '@/lib/server/player-cookie';
 import * as service from './service';
 import { isDictionaryRecordError, type RichToken } from '../dictionary';
 
 /**
- * Serializable result returned to WordButton after a move attempt.
- *
- * success=true means the move was saved. success=false carries a public dictionary
- * lookup message in error; unexpected server failures remain thrown exceptions.
+ * Tell the word button whether the move was saved. A failed dictionary
+ * lookup includes a message that the page can show to the player.
  */
 export type AddRaceStepActionResult =
     | { success: true }
     | { success: false; error: string };
 
 /**
- * Create the database row for an anonymous cookie identity.
- *
- * @param playerId - UUID already assigned to the browser's playerId cookie.
- * @returns The inserted player row. Existing identities should be loaded first.
- */
-export const createPlayerAction = async (playerId: string) => {
-    return service.createPlayer(playerId);
-};
-
-/**
- * Save a clicked word and return lookup failures as messages for the game UI.
+ * Save a move for the player identified by this request's cookie.
+ * The button supplies the clicked word and which side to extend.
  *
  * @param gameId - Game whose rules apply to the move.
- * @param playerId - Player whose history is extended.
  * @param token - Clicked word with its displayed form, base form, and part of speech.
  * @param side - End of the race to extend.
  * @returns Success after saving the move, or a message if the dictionary lookup fails.
@@ -35,16 +24,16 @@ export const createPlayerAction = async (playerId: string) => {
  */
 export async function addRaceStepAction(
     gameId: string,
-    playerId: string,
     token: RichToken,
     side: 'start' | 'target' = 'start'
 ): Promise<AddRaceStepActionResult> {
+    const playerId = await getPlayerIdFromCookie();
     try {
         await service.addRaceStep(gameId, playerId, token, side);
         return { success: true };
     } catch (error) {
-        // Expected lookup failures cross the Server Action boundary as data so
-        // Next.js does not replace their messages in production.
+        // Next.js hides thrown errors in production. Return the message when
+        // a player can recover by choosing a different word.
         if (isDictionaryRecordError(error)) {
             return { success: false, error: error.message };
         }

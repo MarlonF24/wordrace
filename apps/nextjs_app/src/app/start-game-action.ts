@@ -5,22 +5,20 @@ import { DATA_DB } from "@/lib/db";
 import { getPlayerIdFromCookie } from "@/lib/server/player-cookie";
 
 /**
- * Create a game from the submitted form state and redirect into the game route.
+ * Start a new race with the submitted words and rules. The player ID
+ * comes from this request's cookie, including when replaying a game.
  *
- * `redirect` throws internally in Next.js, so game creation is isolated from the
- * redirect call. Creation errors are returned to the client form as plain state.
- *
- * @param gameData - Validated game options submitted by the client form.
- * @returns An error message when creation fails; successful creation redirects
- * to the new game page.
+ * Return a message when creation fails. On success, redirect the browser
+ * straight to the new game.
  */
 export const startGameAction = async (
-    gameData: DATA_DB.GameInsert,
+    gameData: DATA_DB.GameSettings,
 ) => {
+    // Ignore any player details supplied alongside the form.
     const playerId = await getPlayerIdFromCookie();
-    
+
     let gameId: string;
-    
+
     try {
         const game = await DATA_DB.createGame(playerId, gameData);
         gameId = game.id;
@@ -33,5 +31,6 @@ export const startGameAction = async (
         };
     }
 
+    // Next.js implements a redirect by throwing. Keep it outside the catch above.
     redirect(`/game/${gameId}`);
-} 
+}

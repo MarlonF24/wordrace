@@ -25,65 +25,64 @@ class RuntimeConfigurationTests(unittest.TestCase):
 
     def test_scalars_and_literal_text_are_preserved(self) -> None:
         """Configuration values cannot become shell commands or Compose references."""
-        with tempfile.TemporaryDirectory() as directory:
-            with patch.object(
-                runtime_config, "RUNTIME_CONFIG_DIRECTORY", Path(directory)
-            ):
-                output = runtime_config.render_runtime_config(
-                    "search_agent_app",
-                    json.dumps(
-                        {
-                            "SEARCH_ALGORITHM": "learned",
-                            "NEW_SETTING": 17,
-                            "ENABLED": False,
-                            "TEXT": (
-                                "${HOME} $VALUE $(touch injected) "
-                                "`id` 'quotes'\nnext line"
-                            ),
-                        }
-                    ),
-                )
-                values = json.loads(output.read_text())["services"]["search_agent_app"][
-                    "environment"
-                ]
-                self.assertEqual(values["NEW_SETTING"], "17")
-                self.assertEqual(values["ENABLED"], "false")
-                self.assertEqual(
-                    values["TEXT"],
-                    "$${HOME} $$VALUE $$(touch injected) `id` 'quotes'\nnext line",
-                )
-                self.assertFalse(Path("injected").exists())
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(runtime_config, "RUNTIME_CONFIG_DIRECTORY", Path(directory)),
+        ):
+            output = runtime_config.render_runtime_config(
+                "search_agent_app",
+                json.dumps(
+                    {
+                        "SEARCH_ALGORITHM": "learned",
+                        "NEW_SETTING": 17,
+                        "ENABLED": False,
+                        "TEXT": (
+                            "${HOME} $VALUE $(touch injected) `id` 'quotes'\nnext line"
+                        ),
+                    }
+                ),
+            )
+            values = json.loads(output.read_text())["services"]["search_agent_app"][
+                "environment"
+            ]
+            self.assertEqual(values["NEW_SETTING"], "17")
+            self.assertEqual(values["ENABLED"], "false")
+            self.assertEqual(
+                values["TEXT"],
+                "$${HOME} $$VALUE $$(touch injected) `id` 'quotes'\nnext line",
+            )
+            self.assertFalse(Path("injected").exists())
 
-                # Replacing a complete map removes keys that were deleted in GitHub.
-                runtime_config.render_runtime_config("search_agent_app", "")
-                self.assertEqual(
-                    json.loads(output.read_text())["services"]["search_agent_app"][
-                        "environment"
-                    ],
-                    {},
-                )
+            # Replacing a complete map removes keys that were deleted in GitHub.
+            runtime_config.render_runtime_config("search_agent_app", "")
+            self.assertEqual(
+                json.loads(output.read_text())["services"]["search_agent_app"][
+                    "environment"
+                ],
+                {},
+            )
 
     def test_invalid_input_is_rejected_without_overwriting_a_valid_file(self) -> None:
         """Reject invalid keys/values before replacing a valid configuration."""
-        with tempfile.TemporaryDirectory() as directory:
-            with patch.object(
-                runtime_config, "RUNTIME_CONFIG_DIRECTORY", Path(directory)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(runtime_config, "RUNTIME_CONFIG_DIRECTORY", Path(directory)),
+        ):
+            output = runtime_config.render_runtime_config(
+                "nextjs_app", '{"KEEP": "value"}'
+            )
+            original = output.read_text()
+            for invalid in (
+                "[]",
+                '{"BAD-KEY": "x"}',
+                '{"X": null}',
+                '{"X": []}',
+                '{"X": {}}',
+                '{"X": NaN}',
             ):
-                output = runtime_config.render_runtime_config(
-                    "nextjs_app", '{"KEEP": "value"}'
-                )
-                original = output.read_text()
-                for invalid in (
-                    "[]",
-                    '{"BAD-KEY": "x"}',
-                    '{"X": null}',
-                    '{"X": []}',
-                    '{"X": {}}',
-                    '{"X": NaN}',
-                ):
-                    with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                        runtime_config.render_runtime_config("nextjs_app", invalid)
-                    self.assertEqual(output.read_text(), original)
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    runtime_config.render_runtime_config("nextjs_app", invalid)
+                self.assertEqual(output.read_text(), original)
 
     def test_deployment_loads_persisted_overrides_for_both_services(self) -> None:
         """Verify Compose arguments using a recording Docker executable."""

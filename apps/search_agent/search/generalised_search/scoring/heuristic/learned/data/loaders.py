@@ -1,7 +1,9 @@
-"""Validate saved examples, keep related words together, and build training loaders.
+"""Choose which examples the model can learn from and which will test it.
 
-Partition membership is fixed before graph columns are appended. Comparison rows
-remain inside training, and saved generator state permits reproducible resume."""
+Split the saved examples before adding graph measurements. Keep pairs
+that compare possible next moves inside the training set. When resuming
+a run, restore the shuffle state so the next epoch sees the expected order.
+"""
 
 from __future__ import annotations
 
@@ -30,7 +32,7 @@ from .storage import (
 
 
 def equivalent_query_groups(features: Tensor, endpoint_ids: Tensor) -> np.ndarray:
-    """Group inverse-equivalent directed queries and symmetric union queries.
+    """Identify rows that ask the same distance question under the same rules.
 
     Keys include word form and exact field/POS masks. Outgoing (a, b) equals
     incoming (b, a); union traversal identifies either ordering of its endpoints.
@@ -85,8 +87,9 @@ def split_indices(
     Returns:
         Three one-dimensional CPU tensors of original row indices, ordered as
         training, validation, and test. Each partition preserves original row order.
-        No target group crosses partitions. Inverse-equivalent rows are excluded
-        from lower-priority partitions, preferring test, validation, then training.
+        Each group chosen by settings.split_by stays in one partition. With
+        endpoint IDs, equivalent queries that appear in more than one partition
+        are kept only in the first of test, validation and training that has them.
 
     Raises:
         ValueError: Fewer than three groups exist, or the requested fractions leave
@@ -141,9 +144,9 @@ def split_indices(
     row_partitions = partition[groups]
     retained = np.ones(len(features), dtype=bool)
 
-    # Remove equivalent tasks across partitions without moving the chosen endpoint groups.
+    # If test asks for A to B forwards, remove B to A backwards from training
+    # and validation. Without word IDs we cannot reliably identify the same pair.
     if endpoint_ids is not None:
-        # Preserve target assignments while excluding equivalent queries from less held-out sets.
         equivalent = equivalent_query_groups(features, endpoint_ids)
         priority = np.zeros(int(equivalent.max()) + 1, dtype=np.int8)
         np.maximum.at(priority, equivalent, row_partitions)
