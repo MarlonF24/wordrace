@@ -203,10 +203,22 @@ def generate_fresh(
 
 
 def prepare_backgrounds(inputs: Path, landmarks: int) -> None:
-    """Measure links for displayed words and base forms across the whole dictionary.
+    """Save measurements for two graphs of the whole dictionary.
 
-    Keep all sections and parts of speech in these measurements even when a
-    particular game permits fewer moves. Models learn from that wider context.
+    In one graph a link on "eats" leads to "eats". In the other it leads
+    to its lemma, "eat". Both include every section and part of speech.
+    The model uses these measurements even when a game allows fewer moves.
+
+    Args:
+        inputs: Directory containing the exported graph. The function saves
+            both sets of measurements under this directory and checks any
+            existing files before reusing them.
+        landmarks: Number of reference words used to measure distances.
+
+    Raises:
+        ValueError: The saved measurements describe a different export,
+            have the wrong number of rows or cannot supply the requested
+            number of reference words.
     """
     # Verify both source files before recording which graph the measurements describe.
     graph_dir = inputs / GRAPH_DIRECTORY
@@ -216,7 +228,8 @@ def prepare_backgrounds(inputs: Path, landmarks: int) -> None:
     directory = inputs / BACKGROUND_DIRECTORY
     directory.mkdir(parents=True, exist_ok=True)
 
-    # Freeze graph provenance before reusing or constructing its reference tables.
+    # Record which graph supplied the word IDs. Reusing the same row numbers
+    # with a different export could assign measurements to the wrong words.
     freeze_json(
         directory / "cached-index-provenance.json", identity.model_dump_json(indent=2)
     )
@@ -231,7 +244,8 @@ def prepare_backgrounds(inputs: Path, landmarks: int) -> None:
                 )
             continue
 
-        # Background scope remains the original directed graph for every query direction.
+        # Measure links in their original direction even if a later search
+        # works backwards from the target.
         graph = load_network(EdgeConstraints(lemmatized=form), graph_dir)
         index = GraphFeatureIndex.build(graph, landmarks, 42)
         path.parent.mkdir(parents=True, exist_ok=True)

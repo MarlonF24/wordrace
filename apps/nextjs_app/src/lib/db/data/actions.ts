@@ -17,7 +17,7 @@ export type AddRaceStepActionResult =
  * The button supplies the clicked word and which side to extend.
  *
  * @param gameId - Game whose rules apply to the move.
- * @param token - Clicked word with its displayed form, base form, and part of speech.
+ * @param token - Clicked word with its displayed spelling, lemma, and part of speech.
  * @param side - End of the race to extend.
  * @returns Success after saving the move, or a message if the dictionary lookup fails.
  * Other failures are thrown so they reach the caller's error handler.

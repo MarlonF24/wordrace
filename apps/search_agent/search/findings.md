@@ -24,10 +24,10 @@ budgets only.
 | Cost limit | Exclusive `max_cost=8` | Exclusive `max_cost=8` |
 
 The first round varied three choices independently. Search followed either
-displayed words or their base forms. It used either definitions alone or all
-dictionary sections. It allowed either all parts of speech or the smaller
-set used in Collide. Each combination had 10 hand-picked cases and 10
-generated using a fixed random seed.
+the spelling shown in the text or its lemma (for example, *eats* or *eat*).
+It used either definitions alone or all dictionary sections. It allowed
+either all parts of speech or the smaller set used in Collide. Each
+combination had 10 hand-picked cases and 10 generated using a fixed random seed.
 
 The final round used definitions alone. Regular search allowed all parts of
 speech and Collide used its restricted set. Each mode ran with both word

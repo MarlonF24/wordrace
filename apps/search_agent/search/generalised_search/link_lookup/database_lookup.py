@@ -25,10 +25,11 @@ from ..frontier import BoundLinkLookup, LinkBatch
 from .contracts import LinkLookup
 
 type StoredLinks = dict[str, dict[str, dict[str, list[str]]]]
-"""Look up spellings by form, section and part of speech.
+"""Destinations stored for one word, grouped by form, section and part of speech.
 
-For example, links["lemma"]["glosses"]["VERB"] contains the base forms
-of verbs found in definitions. A missing key contributes no moves.
+If a definition contains "She eats fruit", links["word"]["glosses"]["VERB"]
+includes "eats" and links["lemma"]["glosses"]["VERB"] includes "eat".
+A missing key contributes no moves.
 """
 _STORED_LINKS: TypeAdapter[StoredLinks] = TypeAdapter(StoredLinks)
 

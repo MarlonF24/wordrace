@@ -28,8 +28,9 @@ to “cat”, or another path that eventually reaches “cat”.
 ## What happens when you click a word
 
 Suppose a definition says “She eats fruit.” The button shows **eats**.
-If the game uses base forms, the server looks up **eat** when you click it.
-Otherwise it looks up **eats**. The base form of a word is called its *lemma*.
+If the game uses lemmas, the server looks up **eat** when you click it.
+Otherwise it looks up **eats**. A *lemma* is a word's dictionary form,
+sometimes called its base form, such as **eat** for **eats**.
 
 1. The dictionary importer turns text into a list of words and literal strings.
    A word can look like `{ word: "eats", lemma: "eat", pos: "VERB" }`.

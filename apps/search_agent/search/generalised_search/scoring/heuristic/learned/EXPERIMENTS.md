@@ -62,13 +62,13 @@ python -m search_agent.search.generalised_search.scoring.heuristic.learned.train
 A **rule family** specifies which dictionary sections and parts of speech a
 game allows. For example, a family might allow nouns in definitions. The
 experiment keeps that family together whether players follow the displayed
-word or its base form, and whether search follows links forward, backward or
+word or its lemma, and whether search follows links forward, backward or
 in both directions. This keeps a rule reserved for testing out of training,
 even when the direction changes. The models must still accept any valid
 combination of game rules. See [how the model represents a game](README.md#concepts-and-inputs).
 
 1. **Measure the graph.** Prepare one set of measurements for displayed
-   words and one for base forms. Both use the full dictionary. If a game
+   words and one for lemmas. Both use the full dictionary. If a game
    allows only definitions, search must obey that restriction while the
    model still uses the measurements it learned from.
 2. **Train a small model to guide data collection.** This model, called

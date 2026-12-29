@@ -57,10 +57,10 @@ const dictionarySectionColumns = {
  * Keep values assigned by the server or database on gameTable itself.
  */
 const gameSettingColumns = {
-  /** First word on the start side. With base forms enabled, “eats” is stored as “eat”. */
+  /** Word where the race begins. With “Use lemmas” enabled, “eats” is stored as “eat”. */
   startWord: pgCore.text().notNull(),
   /**
-   * The word to reach in Normal or the word on the right at the start of Collide.
+   * The word to reach in Normal or the starting word for the second side in Collide.
    * The database rejects a value equal to startWord.
    */
   targetWord: pgCore.text().notNull(),
@@ -165,7 +165,8 @@ export function getGameSettings(input: GameSettings): GameSettings {
 /** A word saved in one side's move history, including its initial word. */
 export interface RaceStep {
   /**
-   * Word reached in this history, using the game's chosen displayed/base form.
+   * Word the game opened. For example, clicking “eats” saves “eat” when
+   * the game uses lemmas and “eats” otherwise.
    * The first step is the initial word and does not count as a move.
    */
   word: string;

@@ -11,8 +11,9 @@ contains the original words, mode and settings. A row in `game_player_link`
 connects one player to one game. The pair of IDs is unique.
 
 [createGame](data/service.ts) checks that the player selected a section and that
-both starting words are usable. The game uses the first token of each input.
-When base forms are enabled, those tokens supply their base forms. The server
+both starting words are usable. The game uses the first word of each input.
+With **Use lemmas** enabled, it saves the dictionary form of each word.
+For example, entering “eats” starts the race at “eat”. The server
 inserts the game and its creator's two histories in one transaction. If either
 write fails, PostgreSQL keeps neither row.
 

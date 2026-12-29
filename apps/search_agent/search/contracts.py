@@ -4,11 +4,11 @@ A graph link represents a word that can be clicked in a dictionary field.
 Regular search follows links from the start to the target. Collide search
 follows links outward from both endpoints until the two paths reach one word.
 
-LookupWord describes a nonempty string converted to lowercase by Pydantic at
-request and public search boundaries. For example, "Ice Cream" becomes
-"ice cream". Spaces and punctuation are preserved. Conversion does not derive
-a base form or check whether the word has a dictionary entry. Internal lookups
-receive these normalized keys without repeating validation for each visited word.
+When the API or a public search function validates a LookupWord, it requires
+a nonempty string and converts it to lowercase. For example, "Ice Cream"
+becomes "ice cream". Spaces and punctuation stay in place. Validation does
+not check whether a word exists in the dictionary or convert it to its
+dictionary form (lemma). Internal lookups reuse the validated spellings.
 """
 
 from __future__ import annotations
@@ -46,15 +46,16 @@ class EdgeConstraints(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     lemmatized: bool = True
-    """Use each clicked word's base form, such as "eat" for "eats",
-    instead of its displayed form. This does not convert the endpoints."""
+    """Choose where a click leads. When True, a link on "eats" leads to
+    its lemma "eat". When False, it leads to "eats". The caller still
+    supplies the exact start and target words to look up."""
     available_lexical_fields: frozenset[SelectableLexicalKey] = frozenset(
         SelectableLexicalKey
     )
     """Dictionary fields from which links may be followed, such as synonyms."""
     available_pos: frozenset[WinkPosTag] = frozenset(WinkPosTag)
-    """Allowed parts of speech of the clicked word in its source
-    text. These are Wink NLP tags, not the destination entry's POS."""
+    """Parts of speech a clickable word may have in its sentence. For example,
+    a verb in a noun's definition needs the VERB tag to be allowed."""
 
     @property
     def link_field(self) -> str:
@@ -64,7 +65,7 @@ class EdgeConstraints(BaseModel):
 
 # Reuse the immutable default when callers leave legal-link rules unspecified.
 DEFAULT_EDGE_CONSTRAINTS = EdgeConstraints()
-"""Default immutable rules allowing every field/POS combination and base-form links."""
+"""By default, follow links to lemmas in every section and allow all parts of speech."""
 
 
 class EdgeDirection(StrEnum):

@@ -30,7 +30,8 @@ values first. It removes that many items without comparing them. A missing
 {"word": "eats", "lemma": "eat", "pos": "VERB"}
 ```
 
-`word` preserves the spelling on the button. `lemma` is its base form. Wink
+`word` preserves the spelling on the button. `lemma` is its dictionary form,
+sometimes called its base form. Wink
 assigns `pos` according to the surrounding sentence. For example, an entry
 about a noun can contain a verb in its definition. A game that allows verbs
 can still make that verb clickable.

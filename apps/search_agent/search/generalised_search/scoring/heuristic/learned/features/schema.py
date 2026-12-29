@@ -41,7 +41,8 @@ class FeatureGroup(StrEnum):
     DOT_PRODUCT = "dot_product"
     """Sum of the elementwise products of the language vectors."""
     LEMMATIZED = "lemmatized"
-    """Flag indicating that clicked words lead to their base forms."""
+    """1 when a click leads to the word's lemma ("eat" for "eats").
+    0 when it leads to the displayed spelling ("eats")."""
     LEXICAL_FIELD_MASK = "lexical_field_mask"
     """Enabled dictionary fields in SelectableLexicalKey order."""
     POS_MASK = "pos_mask"

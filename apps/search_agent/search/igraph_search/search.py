@@ -82,15 +82,20 @@ class IgraphSearch:
     small integer edge_type values written by search.graph.export.export_graph."""
 
     def _load_graph(self, lemmatized: bool) -> None:
-        """Load and cache one displayed-word or base-form graph from disk.
+        """Load the links for one word form and keep them for later searches.
+
+        If the nodes or edges file is missing, log a warning and return without
+        loading the graph. Keep the dictionary section and part of speech on
+        each link so later searches can apply different rules.
 
         Args:
-            lemmatized: True selects edges pointing to clicked words' base forms;
-                False selects their displayed forms. Node IDs are shared by both modes.
+            lemmatized: When True, a link on "eats" leads to its lemma "eat".
+                When False, the same link leads to "eats". Both graphs use
+                the same IDs for the same words.
 
-        Missing files are logged and leave the graph unavailable. Missing columns or
-        invalid token POS values raise ValueError rather than constructing a partial
-        index. Edges retain field/POS attributes for later rule filtering.
+        Raises:
+            ValueError: A required column is missing or a link has a missing
+                or unknown part of speech.
         """
         # Locate both parts of the snapshot before attempting to reuse a partial graph.
         nodes_path = GRAPH_DATA_DIR / GRAPH_NODES_FILENAME

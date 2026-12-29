@@ -1,9 +1,10 @@
 /**
  * Prepare dictionary text for the buttons in a race.
  *
- * In “She eats fruit.” the player sees “eats”. Store its base form “eat”
- * and its use as a verb alongside it. Each game can then choose where a
- * click goes without analyzing the sentence again.
+ * In “She eats fruit.” the player sees “eats”. Wink identifies it as a
+ * verb and gives its dictionary form (lemma), “eat”. Store all three
+ * values so each game can choose which word to open without analyzing
+ * the sentence again.
  */
 import winkNLP from 'wink-nlp';
 import model from 'wink-eng-lite-web-model';
@@ -58,7 +59,7 @@ SPACE	Space: New line (\n), tab (\t), return (\r) or any combination of these ch
 
 /**
  * Read the text in order and keep punctuation and spacing as plain strings.
- * For other tokens, keep the spelling, base form and part of speech that
+ * For other tokens, keep the spelling, lemma and part of speech that
  * Wink assigns in this sentence. The game checks the destination later.
  *
  * @throws Error if Wink reports a tag outside the list in `part-of-speech.ts`.
@@ -83,7 +84,8 @@ export function tokenizeToRichText(text: string): RichText {
             throw new Error(`Unknown wink-nlp POS tag: ${pos}`);
         }
 
-        // Plain strings stay visible even when the game allows every word to be clicked.
+        // The page can turn a word into a button. It always shows plain
+        // strings as text, so punctuation and spaces cannot become moves.
         if (pos === 'PUNCT' || pos === 'SPACE') {
             result.push(token.out(its.value));
         } else {

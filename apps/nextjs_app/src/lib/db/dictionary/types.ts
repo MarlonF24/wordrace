@@ -177,7 +177,7 @@ export type SelectableLexicalKey = (typeof SELECTABLE_LEXICAL_KEYS)[number];
 
 /** A word in display text, with the information used to resolve a click. */
 export type RichToken = {
-    /** Base form assigned by the language model, such as "eat" for "eats". */
+    /** Dictionary form that Wink assigns in this sentence, such as "eat" for "eats". */
     lemma: string;
     /** Part of speech assigned in the surrounding text, such as NOUN or VERB. */
     pos: WinkPosTag;

@@ -80,18 +80,20 @@ class HealthResponse(BaseModel):
 
 
 class SearchRequest(BaseModel):
-    """Request a route using persisted game endpoints and legal-link rules."""
+    """Ask for a route from the player's current position.
+
+    The API lowercases both words. The caller supplies the spellings to look up.
+    For example, if clicking "eats" opened "eat", send "eat" for that side.
+    """
 
     start: LookupWord
-    """Initial word for the first lane. LookupWord converts it to lowercase.
-    The game resolves its base form before requesting when needed."""
+    """Latest word the player reached from the start, or the start word before any moves."""
     target: LookupWord
-    """Destination in regular mode, or initial word of the second lane in
-    collide mode. LookupWord converts it to lowercase. It is not necessarily
-    the meeting word in collide mode."""
+    """Fixed destination in a regular race. In Collide, supply the current word
+    on the second side. The search looks for a word both sides can reach."""
     constraints: EdgeConstraints
-    """Which displayed/base-form links, dictionary sections, and token
-    parts of speech may be followed. See `EdgeConstraints` for their meaning."""
+    """Choose which links the search can follow. The word form setting applies
+    to those links and leaves the supplied start and target words unchanged."""
 
 
 @app.get("/health", include_in_schema=False)

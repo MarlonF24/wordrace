@@ -24,9 +24,12 @@ from .artifacts import GraphIdentity
 TAGGED_LAYOUT_FILENAME = "layout.json"
 """Completion record identifying the graph used to build both adjacency directions."""
 
-# Tag axes follow NumPy row order. False is displayed form, True is base form.
 RELATION_TAG_SHAPE = (2, len(SelectableLexicalKey), len(WinkPosTag))
-"""Number of choices for word form, dictionary section and part of speech, in that order."""
+"""Dimensions of the table that assigns a code to each kind of link.
+
+The first index selects the displayed spelling (0) or its lemma (1).
+The next two select the dictionary section and the part of speech.
+"""
 
 
 def allowed_tags(rules: EdgeConstraints) -> npt.NDArray[np.bool_]:
@@ -175,8 +178,9 @@ def prepare_tagged_edges(
     output.mkdir(parents=True, exist_ok=True)
     part_of_speech_ids = {pos.value: index for index, pos in enumerate(WinkPosTag)}
 
-    # Number each combination in the same order as allowed_tags().ravel().
-    # Vary part of speech fastest, then section, then displayed or base form.
+    # Each saved code is an index into the flat array returned by allowed_tags.
+    # NumPy lists all parts of speech for one section before moving to the
+    # next section. It completes all sections for one word form before the next.
     relations = (
         pl.scan_parquet(edges_path)
         .filter(pl.col("source_id") != pl.col("target_id"))

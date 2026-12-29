@@ -63,7 +63,7 @@ function readEndpoint(text: string, label: 'start' | 'target', mode: GameMode): 
 
 /**
  * Choose the dictionary word for a starting word or a later click.
- * For example, “eats” leads to “eat” when the game uses base forms.
+ * For example, “eats” leads to “eat” when the game uses lemmas.
  */
 function wordForGame(token: RichToken, settings: GameSettings): string {
     return settings.lemmatise ? token.lemma : token.word;
@@ -94,7 +94,7 @@ export async function getPlayerRace(gameId: string, playerId: string) {
  * Create a game and register its creator as the first player and administrator.
  * Both records are saved together. If either insert fails, neither is kept.
  *
- * The game uses the first word of each input. When base forms are enabled,
+ * The game uses the first word of each input. With “Use lemmas” enabled,
  * “eats” becomes “eat”. If the player chose “eat” and “eats”, the two sides
  * would already match, so the server refuses to start that race.
  *
@@ -156,7 +156,7 @@ export async function createGame(playerId: string, gameData: GameSettings) {
  * server request. This avoids repeat reads when both sides show the same word.
  *
  * @param game - Dictionary fields selected for this game.
- * @param word - Word to look up, already reduced to its base form if required.
+ * @param word - Spelling to look up. If the game uses lemmas, pass “eat” for “eats”.
  * @returns The word record with unselected fields removed.
  * @throws DictionaryRecordError if the word is missing or has no selected fields.
  */
@@ -167,15 +167,15 @@ export const getWordRecordForGame = cache(
 /**
  * Check a clicked word and append it to the player's history on one side.
  *
- * The server looks up the word as displayed or in its base form,
- * depending on the game setting. The lookup rejects missing words and words
- * without a selected dictionary section before saving the move. The browser
- * supplies the token. This check does not establish that the token appeared
- * in the previous entry.
+ * The server chooses between the displayed spelling and the word's dictionary
+ * form (lemma) using the saved game rules. Before saving the move, it checks
+ * that the destination exists and has at least one selected section.
+ * The browser supplies the token. The server does not check whether that
+ * token appeared in the previous entry.
  *
  * @param gameId - Game that supplies the rules for the move.
  * @param playerId - Player whose history is updated.
- * @param token - Clicked word with its displayed form, base form, and part of speech.
+ * @param token - Clicked word with its displayed spelling, lemma, and part of speech.
  * @param side - End of the race to extend. Defaults to the start side.
  * @returns The loaded dictionary record, appended step, and completion state.
  * @throws Error if the game or membership is missing, the move tries to change

@@ -71,9 +71,10 @@ from one word to another through a dictionary entry. `EdgeConstraints` specifies
 which dictionary fields, parts of speech and displayed-word/base-form links are
 allowed. A **rule mask** is the selection of enabled fields or parts of speech.
 
-A **background graph** includes every field and part of speech for one word-form
-setting. There are two background graphs: displayed words and base forms, such as
-`eats` and `eat`. Their vertex IDs refer to the same words.
+A **background graph** includes links from every dictionary section and part
+of speech. The two graphs use the same IDs for the same words. What changes
+is where a link leads. In one graph, clicking `eats` leads to `eats`. In the
+other, it leads to the dictionary form (lemma) `eat`.
 
 A **reference word**, called a landmark in the settings, is a fixed vertex.
 Distances to and from reference words describe where each endpoint lies in the
