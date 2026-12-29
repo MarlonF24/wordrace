@@ -15,13 +15,22 @@ Start with a [processed dictionary](../../../../nextjs_app/src/lib/db/dictionary
 Run `sync-vocabulary` after rebuilding it. Otherwise a new word can be missing
 from the export even when you can open it in the game.
 
-Install uv and configure PostgreSQL access in the repository's `.env`. The
-Python database connection registers the `vector` type, so the database must
-have the pgvector extension enabled. The export can run without any stored
-word vectors. Allow disk space for a temporary CSV copy of the links.
+Install uv and configure PostgreSQL access in the repository's `.env`.
+The export uses a database connection that expects the PostgreSQL `vector`
+type, even when there are no word vectors. If you have only run the web
+app's migrations, run the search service's migrations from the repository
+root before exporting. They enable pgvector and create the embeddings table.
+The server must have pgvector installed and your database account must
+be able to enable it.
+
+```bash
+uv run --directory apps --project search_agent --env-file ../.env \
+  alembic -c search_agent/alembic.ini upgrade head
+```
 
 Run these commands in the same shell from the repository root. Each run
-uses a new directory so you can keep serving the previous graph.
+uses a new directory so you can keep serving the previous graph. Allow
+disk space for a temporary CSV copy of the links.
 
 ```bash
 # Use host connection settings and keep the new files together.
@@ -45,7 +54,12 @@ If you already have a raw export, use its directory in place of
 # Build the two directions and record which export supplied the word IDs.
 uv run --directory apps --project search_agent \
   python -m search_agent.search.graph.export compact "$build_dir/raw" "$build_dir/compact"
+```
 
+To start both apps, return to [Run the game with route hints](../../../../../README.md#run-the-game-with-route-hints).
+To test the search service on its own, run the following command.
+
+```bash
 # Load the completed graph in the API. Leave this terminal running while you try a search.
 SEARCH_GRAPH_DIR="$build_dir/compact" SEARCH_ALGORITHM=uniform_cost \
   uv run --directory apps --project search_agent python -m search_agent.main serve

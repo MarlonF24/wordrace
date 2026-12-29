@@ -1,12 +1,3 @@
 {
-  "servers": {
-    "shadcn": {
-      "command": "npx",
-      "args": [
-        "shadcn@latest",
-        "mcp"
-      ],
-      "cwd": "${workspaceFolder}/apps/nextjs_app"
-    }
-  }
+	"servers": {}
 }

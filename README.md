@@ -78,22 +78,51 @@ search can make the complete request take longer.
 | Keep the anonymous player ID between visits | `PLAYER_COOKIE_MAX_AGE_DAYS`, by default 400. The cookie contains the ID. The database holds the moves. |
 | Limit the graph copies kept by igraph | `MAX_FILTERED_GRAPH_CACHE_SIZE`, by default 4. Each copy holds the links allowed by one set of rules. |
 
-## Containers
+## Run the game with route hints
 
-If you want the complete local stack, first configure `.env` and supply the
-[compact graph](apps/search_agent/search/graph/compact/README.md). Local builds
-copy these files from disk. From the repository root run the following commands.
+Choose `make dev` to run the apps on your computer or `make docker-dev` to
+run them in containers. Both apply database migrations and start the web app
+and search API. Neither imports dictionary entries. For a first run, follow the
+[local setup guide](apps/nextjs_app/README.md) through the sample import,
+then [build the search graph](apps/search_agent/search/graph/compact/README.md)
+from that dictionary. Run the command you choose from the repository root.
+
+### Run both apps on your computer
+
+Install the web dependencies with Bun as shown in the setup guide. You also
+need uv and a running PostgreSQL server with pgvector installed. Check
+`DB_HOST`, `DB_PORT` and `DB_NAME` in `.env` before running migrations.
+If you started PostgreSQL with Compose, set `DB_HOST=127.0.0.1` and set
+`DB_PORT` to the published `DB_HOST_PORT`. Both commands then use
+**the same database**.
 
 ```bash
-# Validate configuration without printing resolved credentials.
-docker compose config --quiet
-docker compose up --build
+# In the shell where you built the graph, use it for this run only.
+SEARCH_GRAPH_DIR="$build_dir/compact" make dev
 ```
 
-PostgreSQL starts first. The web migrations create the dictionary and game
-tables. The web application and search migrations can then start. The search
-API waits for its own migrations. A fresh database still needs
-[dictionary data](apps/nextjs_app/src/lib/db/dictionary/README.md).
+If the graph is already in `apps/search_agent/search/graph/compact/`, leave
+`SEARCH_GRAPH_DIR` unset and run `make dev`.
+
+### Run both apps and PostgreSQL in Docker
+
+The Docker build reads the graph from `apps/search_agent/search/graph/compact/`.
+Place `graph.json`, `nodes.parquet` and `tagged/` from the same export there
+before building. Leave `SEARCH_GRAPH_DIR` unset so Compose uses the path
+inside the image. A path on your computer won't be available in the container.
+
+```bash
+make docker-dev
+```
+
+Compose stores the database in the `postgres_data` volume. Rebuilding the
+images or running `docker compose down` preserves it. **Adding `-v` to
+`docker compose down` deletes the volume and its data.**
+
+With either command, the default addresses are [localhost:3000](http://localhost:3000)
+for the game and [localhost:8000/docs](http://localhost:8000/docs) for the API.
+Try the [sample searches](apps/search_agent/README.md#try-both-game-modes)
+to check that the API can read the graph.
 
 ## Production deployment
 

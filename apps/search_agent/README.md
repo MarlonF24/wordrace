@@ -20,8 +20,8 @@ uv run --directory apps --project search_agent python -m search_agent.main serve
 The commands in this guide start at the repository root. `--directory apps`
 makes `apps` the Python working directory. Settings come from the process
 environment and `apps/.env` if present. To read the repository's `.env`, add
-`--env-file ../.env` before `python`. Check host paths first. The example
-`SEARCH_GRAPH_DIR` is for a container.
+`--env-file ../.env` before `python`. If you set `SEARCH_GRAPH_DIR`, use a
+path the process can read from your computer.
 
 The defaults are `API_HOST=127.0.0.1` and `API_PORT=8000`. Open
 [the interactive API](http://127.0.0.1:8000/docs) to send a request.
