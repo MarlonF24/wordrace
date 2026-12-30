@@ -23,6 +23,27 @@ meaning with one fewer definition and assumes the child repeats its parent's
 values first. It removes that many items without comparing them. A missing
 `glosses` field is allowed. An empty list causes the word to be skipped.
 
+## Entry-level and meaning-level fields
+
+Each part-of-speech entry can have shared fields such as `synonyms`, and each
+meaning can have its own list for the same field. These lists are independent:
+when a child meaning repeats its parent's list prefix, the importer removes
+that prefix, but it does not compare meaning values with the entry-level list.
+The game shows entry-level values in a separate section and meaning-level
+values under their numbered meaning, so an exact value can appear in both.
+
+The chart below compares all nine shared relationship fields in the configured
+PostgreSQL dictionary on 30 December 2026. A text value matches after
+lowercasing and trimming surrounding whitespace. The left panel counts entries
+with at least one value repeated in a meaning; the right counts each matching
+meaning-level occurrence. For example, 10.6% of entries with standalone
+synonyms repeat at least one of them in a meaning, while those repeats make up
+0.33% of all meaning-level synonym items. The chart compares entry values with
+meaning values, not meaning values with each other. If a matching value appears
+under several meanings, each occurrence is counted on the right.
+
+![Entry-level and meaning-level overlap rates for all shared relationship fields. The left panel shows the percentage of entries with at least one repeated value. The right panel shows the percentage of meaning-level item occurrences that also appear on the entry.](../../../../../../docs/images/lexical-field-overlap.png)
+
 [The tokenizer](../../rich-text-tokenization.ts) converts selected text into
 `RichText`. In “She eats fruit.” the word “eats” can produce this object.
 
