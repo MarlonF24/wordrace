@@ -80,7 +80,7 @@ export async function getWordRecord(
     // A selected field on any entry or nested meaning satisfies the requirement.
     if (requireSelectedSection && !hasSelectedField) {
         throw new DictionaryRecordError(
-            `Word "${queryWord}" has no content for the selected dictionary fields. Choose another word.`
+            `Word "${queryWord}" has no content for the selected dictionary fields. Choose another word or select different fields.`
         );
     }
 

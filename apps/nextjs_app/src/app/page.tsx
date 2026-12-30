@@ -2,6 +2,13 @@ import { cn } from "@/lib/utils";
 import { ArrowRight } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import StartGameForm from "./start-game-form";
+import type { Metadata } from "next";
+
+export const metadata: Metadata = {
+  alternates: {
+    canonical: "/",
+  },
+};
 
 /** Show how a word with two meanings can connect two unlikely entries. */
 function ExampleRoute() {
@@ -51,7 +58,7 @@ export default function WelcomePage() {
             <span className="block text-primary">word to word</span>
           </h1>
           <p className="max-w-sm text-pretty text-sm font-medium leading-relaxed sm:text-base lg:text-lg">
-            Click words in Wiktionary definitions to reach your target in as few moves as possible.
+            WordRace is an online word connection game. Follow linked dictionary entries to reach your target in as few moves as possible, or meet in the middle with Collide.
           </p>
           <ExampleRoute />
         </div>

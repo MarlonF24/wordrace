@@ -3,6 +3,7 @@ import type { Metadata } from "next";
 import { Space_Grotesk, Manrope } from "next/font/google";
 import { getPlayerIdFromCookie } from "@/lib/server/player-cookie";
 import { DATA_DB } from "@/lib/db";
+import { SITE_URL } from "@/lib/site";
 
 import "./globals.css";
 
@@ -19,8 +20,28 @@ const manrope = Manrope({
 });
 
 export const metadata: Metadata = {
-  title: "WordRace",
-  description: "Follow links through dictionary entries and reach your target in as few clicks as possible.",
+  metadataBase: SITE_URL,
+  title: {
+    default: "WordRace",
+    template: "%s | WordRace",
+  },
+  verification: {
+    google: "VFrIsJsRtW3hsTKSAouBuIOIBbA5oqSV70TssEI879c",
+  },
+  description: "WikiRace with dictionary definitions; Play a word link game: follow words through dictionary definitions to reach your target in as few moves as possible.",
+  openGraph: {
+    type: "website",
+    locale: "en_US",
+    siteName: "WordRace",
+    title: "WordRace | Word Link Game",
+    description: "WikiRace with dictionary definitions: Follow words through dictionary definitions and race to your target in as few moves as possible.",
+    url: "/",
+  },
+  twitter: {
+    card: "summary",
+    title: "WordRace | Word Link Game",
+    description: "WikiRace with dictionary definitions: Follow words through dictionary definitions and race to your target in as few moves as possible.",
+  },
 };
 
 /**

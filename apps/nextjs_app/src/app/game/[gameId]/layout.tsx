@@ -2,6 +2,16 @@
 import { GameProvider } from "@/components/context/game";
 import { ErrorProvider, PendingProvider } from "@/components/context";
 import { DATA_DB } from "@/lib/db";
+import type { Metadata } from "next";
+
+
+/** Keep player-specific race pages out of search results. */
+export const metadata: Metadata = {
+    robots: {
+        index: false,
+        follow: true,
+    }
+};
 
 
 /**
