@@ -11,10 +11,10 @@ number of moves to a common word. No learned score or expansion budget is used.
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Sequence
+from functools import lru_cache
 from pathlib import Path
-from typing import ClassVar
+from typing import cast
 
 import igraph as ig
 import numpy as np
@@ -36,9 +36,10 @@ from search_agent.search.graph.artifacts import (
     GRAPH_EDGES_FILENAME,
     GRAPH_NODES_FILENAME,
     REQUIRED_EDGE_COLUMNS,
-    REQUIRED_NODE_COLUMNS,
     GraphIdentity,
 )
+
+from .routes import collide_route, regular_route
 
 # Validate public word inputs once, preserving the already-typed game constraints.
 CALL_VALIDATION = ConfigDict(strict=True)
@@ -46,40 +47,26 @@ CALL_VALIDATION = ConfigDict(strict=True)
 
 
 class IgraphSearch:
-    """Reuse graph snapshots to find routes with the fewest legal moves.
+    """Find shortest routes in one dictionary export.
 
-    Graphs are loaded on first use and shared across instances. Each exported edge
-    costs one move. Filtered copies retain all vertices even when rules remove their
-    incident links; the bounded cache avoids rebuilding frequently used profiles.
+    Create one instance for the service and reuse it across requests. It
+    loads each word form on first use and remembers recently used rule
+    combinations. A separate instance can open a different export.
     """
 
-    _graphs: ClassVar[dict[bool, ig.Graph]] = {}
-    """Complete graphs indexed by the boolean displayed/base-form setting."""
-    _filtered_graphs: ClassVar[
-        dict[
-            tuple[
-                bool,
-                frozenset[SelectableLexicalKey],
-                frozenset[WinkPosTag],
-            ],
-            ig.Graph,
-        ]
-    ] = {}
-    """Graph copies keyed by mode, allowed dictionary fields, and
-    allowed token POS. Dictionary insertion order tracks least-recent use;
-    ENV.max_filtered_graph_cache_size limits these copies, not _graphs."""
-    _word_to_id: ClassVar[dict[str, int]] = {}
-    """Shared lowercase-word to vertex-ID mapping from the node file."""
-    _id_to_word: ClassVar[dict[int, str]] = {}
-    """Reverse mapping used to turn returned vertex paths into words."""
-    _artifacts_validated: ClassVar[bool] = False
-    """Whether the required edge columns and POS values have
-    already been checked during this process's graph loading."""
-    _lexical_field_to_id: ClassVar[dict[SelectableLexicalKey, int]] = {
-        lexical_field: index for index, lexical_field in enumerate(SelectableLexicalKey)
-    }
-    """Enum-order mapping from SelectableLexicalKey to the
-    small integer edge_type values written by search.graph.export.export_graph."""
+    def __init__(self, graph_dir: Path = GRAPH_DATA_DIR) -> None:
+        """Choose the directory containing the exported words, links and graph.json."""
+        self.graph_dir = graph_dir
+        self._graphs: dict[bool, ig.Graph] = {}
+        self._word_to_id: dict[str, int] = {}
+        self._id_to_word: list[str] = []
+        self._identity: GraphIdentity | None = None
+
+        # The complete graphs stay available. Only copies for a specific
+        # selection of fields and parts of speech compete for cache space.
+        self._filtered_graph = lru_cache(maxsize=ENV.max_filtered_graph_cache_size)(
+            self._filter_graph
+        )
 
     def _load_graph(self, lemmatized: bool) -> None:
         """Load the links for one word form and keep them for later searches.
@@ -98,46 +85,46 @@ class IgraphSearch:
                 or unknown part of speech.
         """
         # Locate both parts of the snapshot before attempting to reuse a partial graph.
-        nodes_path = GRAPH_DATA_DIR / GRAPH_NODES_FILENAME
-        edges_path = GRAPH_DATA_DIR / GRAPH_EDGES_FILENAME
+        nodes_path = self.graph_dir / GRAPH_NODES_FILENAME
+        edges_path = self.graph_dir / GRAPH_EDGES_FILENAME
         if not nodes_path.exists() or not edges_path.exists():
             logger.warning(
                 "Graph data not found at %s; IgraphSearch is unavailable.",
-                GRAPH_DATA_DIR,
+                self.graph_dir,
             )
             return
 
         logger.info("Loading IgraphSearch graph with lemmatized=%s.", lemmatized)
-        identity = GraphIdentity.read(GRAPH_DATA_DIR)
-        nodes = identity.verify_nodes(nodes_path)
+        identity = GraphIdentity.read(self.graph_dir)
+        if self._identity is not None and identity != self._identity:
+            raise ValueError(
+                "The dictionary export changed. Reopen it before loading the other word form."
+            )
+
+        # Both forms share word IDs. Read and verify the word list once,
+        # before either graph uses its row numbers as vertex IDs.
+        if self._identity is None:
+            nodes = identity.verify_nodes(nodes_path)
+            self._id_to_word = nodes["word"].to_list()
+            self._word_to_id = {
+                word: index for index, word in enumerate(self._id_to_word)
+            }
+            self._identity = identity
+
+        # Verify the link file on each read. A changed file could refer to
+        # different words even when the number of rows stays the same.
         identity.verify_edges(edges_path)
         edges = pl.read_parquet(edges_path)
-        search_type = type(self)
-
-        # Node IDs are shared by both edge modes and only need to be loaded once.
-        if not search_type._word_to_id:
-            self._validate_columns(nodes, REQUIRED_NODE_COLUMNS, nodes_path)
-            search_type._word_to_id = dict(
-                zip(nodes["word"], nodes["node_id"], strict=True)
-            )
-            search_type._id_to_word = dict(
-                zip(nodes["node_id"], nodes["word"], strict=True)
-            )
-
-        # Check the shared artifact format before assigning its columns as edge
-        # attributes.
-        if not search_type._artifacts_validated:
-            self._validate_columns(edges, REQUIRED_EDGE_COLUMNS, edges_path)
-            self._validate_target_pos(edges, edges_path)
-            search_type._artifacts_validated = True
+        self._validate_columns(edges, REQUIRED_EDGE_COLUMNS, edges_path)
+        self._validate_target_pos(edges, edges_path)
 
         # Select the requested word-form mode while preserving relation/POS attributes.
-        edges = edges.filter(pl.col("lemmatized") == (1 if lemmatized else 0))
-        graph = ig.Graph(n=len(search_type._word_to_id), directed=True)
+        edges = edges.filter(pl.col("lemmatized") == int(lemmatized))
+        graph = ig.Graph(n=len(self._word_to_id), directed=True)
         graph.add_edges(edges.select(["source_id", "target_id"]).to_numpy())
         graph.es["edge_type"] = edges["edge_type"].to_numpy().astype(np.int16)
         graph.es["target_pos"] = edges["target_pos"].to_list()
-        search_type._graphs[lemmatized] = graph
+        self._graphs[lemmatized] = graph
         logger.info(
             "Graph loaded with %d nodes and %d edges.", graph.vcount(), graph.ecount()
         )
@@ -195,15 +182,12 @@ class IgraphSearch:
         Returns:
             A cached or newly filtered graph, retaining original vertex IDs. None means
             graph files are unavailable or no fields/POS values are enabled. A
-            restrictive
-            rule set can also return a valid graph with vertices but no edges.
+            restrictive rule set can also return a valid graph with vertices but no edges.
         """
-        # Reuse process-level graphs; load this raw/lemma mode only if it is absent.
-        search_type = type(self)
-        if edge_constraints.lemmatized not in search_type._graphs:
+        # A missing export can appear later. Only cache successful loads.
+        if edge_constraints.lemmatized not in self._graphs:
             self._load_graph(edge_constraints.lemmatized)
-
-        graph = search_type._graphs.get(edge_constraints.lemmatized)
+        graph = self._graphs.get(edge_constraints.lemmatized)
         if graph is None:
             return None
 
@@ -219,28 +203,24 @@ class IgraphSearch:
         ):
             return None
 
-        cache_key = (
-            edge_constraints.lemmatized,
-            edge_constraints.available_lexical_fields,
-            edge_constraints.available_pos,
-        )
-        # An exact rule-set match can reuse its graph without scanning all edges again.
-        if cache_key in search_type._filtered_graphs:
-            # Move this entry to the end so cache eviction removes the least recently
-            # used graph.
-            cached_graph = search_type._filtered_graphs.pop(cache_key)
-            search_type._filtered_graphs[cache_key] = cached_graph
-            return cached_graph
+        return self._filtered_graph(edge_constraints)
 
-        # Evict the least recently used filtered copy before retaining a new one.
-        if len(search_type._filtered_graphs) >= ENV.max_filtered_graph_cache_size:
-            del search_type._filtered_graphs[next(iter(search_type._filtered_graphs))]
+    def _filter_graph(self, edge_constraints: EdgeConstraints) -> ig.Graph:
+        """Build the copy that the cache keeps for one set of rules.
 
-        # Select edges by both dictionary section and the clicked token's contextual
-        # POS.
+        Args:
+            edge_constraints: Word form and allowed dictionary fields and
+                parts of speech. The full graph for this form must be loaded.
+
+        Returns:
+            A graph with unchanged word IDs, even for words left without links.
+        """
+        # Each stored edge uses the dictionary enum's position as its field ID.
+        graph = self._graphs[edge_constraints.lemmatized]
         allowed_edge_types = {
-            self._lexical_field_to_id[lexical_field]
-            for lexical_field in edge_constraints.available_lexical_fields
+            index
+            for index, field in enumerate(SelectableLexicalKey)
+            if field in edge_constraints.available_lexical_fields
         }
         allowed_pos = {pos.value for pos in edge_constraints.available_pos}
         selected_edges = graph.es.select(edge_type_in=allowed_edge_types).select(
@@ -254,12 +234,10 @@ class IgraphSearch:
             allowed_pos,
         )
         # Preserve word IDs even when filtering removes every link for a word.
-        filtered_graph = graph.subgraph_edges(
+        return graph.subgraph_edges(
             selected_edges.indices,
             delete_vertices=False,
         )
-        search_type._filtered_graphs[cache_key] = filtered_graph
-        return filtered_graph
 
     @validate_call(config=CALL_VALIDATION)
     async def search_regular(
@@ -295,20 +273,7 @@ class IgraphSearch:
         if graph is None or start_id is None or target_id is None:
             return None
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            paths = graph.get_shortest_paths(
-                start_id,
-                to=target_id,
-                mode="out",
-                output="vpath",
-            )
-        if not paths or not paths[0]:
-            return None
-
-        return RegularSearchResult(
-            start_path=tuple(self._id_to_word[word_id] for word_id in paths[0])
-        )
+        return regular_route(graph, self._id_to_word, start_id, target_id)
 
     @validate_call(config=CALL_VALIDATION)
     async def search_collide(
@@ -342,40 +307,7 @@ class IgraphSearch:
         if graph is None or start_id is None or target_id is None:
             return None
 
-        # Both sides follow outgoing links. Calculate the moves from each
-        # endpoint to every word so we can choose the smallest combined count.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            distances = np.asarray(
-                graph.distances(source=[start_id, target_id], mode="out"),
-                dtype=np.float32,
-            )
-
-        # An infinite distance means one side cannot reach that word; exclude it.
-        combined_distances = distances[0] + distances[1]
-        reachable_vertices = np.flatnonzero(np.isfinite(combined_distances))
-        if reachable_vertices.size == 0:
-            return None
-
-        meeting_id = int(
-            reachable_vertices[np.argmin(combined_distances[reachable_vertices])]
-        )
-        start_path_ids = graph.get_shortest_paths(
-            start_id,
-            to=meeting_id,
-            mode="out",
-            output="vpath",
-        )[0]
-        target_path_ids = graph.get_shortest_paths(
-            target_id,
-            to=meeting_id,
-            mode="out",
-            output="vpath",
-        )[0]
-        return CollideSearchResult(
-            start_path=tuple(self._id_to_word[word_id] for word_id in start_path_ids),
-            target_path=tuple(self._id_to_word[word_id] for word_id in target_path_ids),
-        )
+        return collide_route(graph, self._id_to_word, start_id, target_id)
 
     @validate_call(config=CALL_VALIDATION)
     def out_neighbors(
@@ -401,10 +333,8 @@ class IgraphSearch:
         word_id = self._word_to_id.get(word)
         if graph is None or word_id is None:
             return ()
-        return tuple(
-            self._id_to_word[neighbor_id]
-            for neighbor_id in graph.neighbors(word_id, mode="out")
-        )
+        neighbours = cast(list[int], graph.neighbors(word_id, mode="out"))
+        return tuple(self._id_to_word[neighbor_id] for neighbor_id in neighbours)
 
     @validate_call(config=CALL_VALIDATION)
     def distance_matrix(
@@ -468,16 +398,11 @@ class IgraphSearch:
         source_indices, source_ids = zip(*source_pairs, strict=True)
         target_indices, target_ids = zip(*target_pairs, strict=True)
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            valid_distances = graph.distances(
-                source=source_ids,
-                target=target_ids,
-                mode="out",
-            )
-
-        # Write computed values back into the original request layout; other cells stay
-        # infinite.
+        # igraph reports infinity for unreachable pairs. Leave the same value
+        # in the rows and columns belonging to unknown words.
+        valid_distances = graph.distances(
+            source=source_ids, target=target_ids, mode="out"
+        )
         distances[np.ix_(source_indices, target_indices)] = np.asarray(
             valid_distances,
             dtype=np.float32,

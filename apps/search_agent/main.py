@@ -1,4 +1,7 @@
-"""Serve the search API or benchmark explicitly selected implementations."""
+"""Start the WordRace search API or compare algorithms on a saved set of races.
+
+Run python -m search_agent.main from apps with serve or benchmark. Importing
+this module registers the commands without starting either operation."""
 
 import asyncio
 from pathlib import Path
@@ -26,16 +29,43 @@ def serve() -> None:
 
 @cli.command()
 def benchmark(
-    cases: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
-    output: Annotated[Path, typer.Option(file_okay=False)],
-    algorithm: Annotated[list[BenchmarkPreset] | None, typer.Option()] = None,
-    max_expansions: Annotated[int | None, typer.Option(min=0)] = None,
-    timeout_seconds: Annotated[float | None, typer.Option(min=0)] = None,
+    cases: Annotated[
+        Path,
+        typer.Option(
+            exists=True,
+            dir_okay=False,
+            help="JSON file of word pairs, game modes and rules to try.",
+        ),
+    ],
+    output: Annotated[
+        Path,
+        typer.Option(
+            file_okay=False,
+            help="Directory where queries.parquet and summary.csv will be replaced.",
+        ),
+    ],
+    algorithm: Annotated[
+        list[BenchmarkPreset] | None,
+        typer.Option(
+            help="Repeat to compare several algorithms. Defaults to the one configured for the API."
+        ),
+    ] = None,
+    max_expansions: Annotated[
+        int | None,
+        typer.Option(
+            min=0,
+            help="Maximum words to read links for across both sides of each search.",
+        ),
+    ] = None,
+    timeout_seconds: Annotated[
+        float | None,
+        typer.Option(min=0, help="Seconds allowed for each search after setup."),
+    ] = None,
 ) -> None:
     """Run the searches listed in --cases and write queries.parquet and summary.csv to --output.
 
-    Repeating --algorithm compares selected backends. Omitted algorithms and
-    limits use production configuration. Models load only when learned is selected.
+    Omit either limit to use its value from the API configuration.
+    The igraph algorithm ignores both limits. Only learned search loads a model.
     """
     # Resolve the deployment's uniform-cost name to the array benchmark preset.
     default: BenchmarkPreset = (
@@ -50,6 +80,8 @@ def benchmark(
         max_expansions=max_expansions,
         timeout_seconds=timeout_seconds,
     )
+
+    # Report completion only after both output files have been written.
     rows = asyncio.run(run_configured_benchmark(settings))
     typer.echo(f"Wrote {len(rows)} query measurements to {output}.")
 

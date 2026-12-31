@@ -3,7 +3,9 @@
    A*, 
    greedy, 
    beam, 
-   bidirectional (certainly to be implemented for collision mode, but gotta have a look into how to choose reverse transitions for normal mode, querying from the DB might be costly, maybe use some kind of heuristic backward stepping), 
+   bidirectional (in Regular, work backwards from the target using incoming links.
+   In Collide, follow outgoing links from both sides. Compare the database
+   cost of reading incoming links with using the saved graph),
    MCTS-ish variants (could look at f(n) values achieved in rollouts or something idk).
 
 2. Learned cost/ranking

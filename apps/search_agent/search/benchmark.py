@@ -35,6 +35,7 @@ from pydantic import (
     model_validator,
 )
 
+from search_agent.db import GameMode
 from search_agent.search.contracts import (
     CollideSearchResult,
     EdgeConstraints,
@@ -51,8 +52,6 @@ logger = logging.getLogger(__name__)
 # Keep scalar constraints consistent across case metadata and collected measurements.
 type NonemptyString = Annotated[str, StringConstraints(strict=True, min_length=1)]
 """A string containing at least one character; whitespace is preserved."""
-type SearchMode = Literal["regular", "collide"]
-"""Whether the query seeks a directed route or a common outgoing meeting."""
 type SearchResult = RegularSearchResult | CollideSearchResult
 """Public regular or Collide path result returned by a benchmark operation."""
 type BenchmarkStatus = Literal["success", "no_route", "invalid", "error"]
@@ -116,7 +115,7 @@ class BenchmarkCase(BaseModel):
     """Normalized initial word of the first search path."""
     target: LookupWord
     """Normalized destination for regular search, or initial word of the second Collide path."""
-    mode: SearchMode
+    mode: GameMode
     """Objective to solve: a directed route or two outgoing paths to a shared word."""
     constraints: EdgeConstraints
     """Complete word-form, dictionary-field, and POS rules for this query."""
@@ -194,7 +193,7 @@ class BenchmarkQueryMeasurement(BenchmarkTelemetry):
         """Return the number of moves in the returned paths, including both Collide lanes."""
         if self.result is None:
             return None
-        return sum(len(path) - 1 for path in result_paths(self.result))
+        return self.result.distance
 
 
 # A neutral MeetingResult preserves custom move costs; API results imply unit costs.
@@ -238,10 +237,18 @@ def result_paths(result: SearchResult) -> tuple[tuple[str, ...], ...]:
 
 
 def _check_result_structure(case: BenchmarkCase, result: SearchResult) -> None:
-    """Reject incorrect result modes, endpoints and common-word meetings."""
+    """Check the shape of a returned route before checking its individual moves.
+
+    Args:
+        case: Requested words and mode.
+        result: Route the search reported as a success.
+
+    Raises:
+        ValueError: The mode or starting words differ, a path is missing or
+            the route does not finish at the target or a shared meeting word.
+    """
     # Each objective requires a complete path beginning at its requested roots.
-    collide = isinstance(result, CollideSearchResult)
-    if (case.mode == "collide") != collide:
+    if case.mode != result.mode:
         raise ValueError("The result type differs from the case's search objective.")
     if not result.start_path or result.start_path[0] != case.start:
         raise ValueError(
@@ -273,12 +280,26 @@ async def measure_query(
     max_expansions: int | None = None,
     timeout_seconds: float | None = None,
 ) -> BenchmarkQueryMeasurement:
-    """Time one operation and retain ordinary failures as typed measurement rows.
+    """Time one search and check its result after stopping the clock.
 
-    The caller owns warm-up, concurrency admission and any cooperative search
-    timeout. This function adds no outer timeout. Caller cancellation propagates.
-    The optional telemetry reader is called once after execution, including when
-    execution fails. Path validation runs after the measured operation finishes.
+    Args:
+        case: Words, rules and any known answer to compare with.
+        operation: Search to run. The caller handles warm-up and any waiting
+            for other searches before starting this measurement.
+        algorithm: Label for this implementation in the report.
+        telemetry: Read this query's counters once after the operation, even
+            if it failed. Omit when counters are unavailable.
+        validate_path: Optionally check each move against the dictionary.
+            The benchmark always checks the endpoints of successful routes.
+        reference_comparable: Set to false if the known answer used different
+            dictionary links. A difference in cost would then be misleading.
+        max_expansions: Number of words the operation may read links for, if known.
+        timeout_seconds: Time allowance in seconds, if known. The operation must
+            enforce both limits. This function only records them.
+
+    Returns:
+        One row, including when search found no route, a route failed validation
+        or an operation raised an ordinary exception. Cancellation propagates.
     """
     # Time the search alone, retaining exceptions without classifying them as unreachable.
     started = time.perf_counter()
@@ -292,14 +313,14 @@ async def measure_query(
             cost = answer.cost
             result = (
                 answer.regular_result()
-                if case.mode == "regular"
+                if case.mode == GameMode.REGULAR
                 else answer.collide_result()
             )
         else:
             result = answer
-            if result is not None:
-                cost = float(sum(len(path) - 1 for path in result_paths(result)))
-        status = "success" if result is not None else "no_route"
+            if result is not None and result.distance is not None:
+                cost = float(result.distance)
+        status = "success" if cost is not None else "no_route"
     except Exception as exception:
         logger.exception("Search %s failed for case %s", algorithm, case.identifier)
         status, error = "error", f"{type(exception).__name__}: {exception}"
@@ -383,15 +404,19 @@ async def run_benchmark(
 ) -> tuple[BenchmarkQueryMeasurement, ...]:
     """Run each named operation against each frozen case, preserving input order.
 
-    Identifiers and algorithm names must be nonempty and unique within the run.
-    Operations execute sequentially; concurrency experiments can use measure_query
-    directly while retaining their own admission and response-time measurements.
+    Args:
+        cases: Queries in the order to run them, each with a distinct ID.
+        algorithms: Named searches to run in order for each query.
+
+    Returns:
+        One measurement per combination, including failed searches. Calls run
+        one at a time. Use measure_query to time concurrent searches separately.
+
+    Raises:
+        ValueError: Either list is empty, names are missing or an ID or name repeats.
     """
     # Reject ambiguous identities before executing any expensive provider work.
-    if not cases or len({case.identifier for case in cases}) != len(cases):
-        raise ValueError(
-            "Benchmark cases require a nonempty collection of unique identifiers."
-        )
+    _validate_cases(cases)
     if (
         not algorithms
         or any(not item.name for item in algorithms)
@@ -430,7 +455,7 @@ class BenchmarkSummary(BaseModel):
     """Whether this row pools every rule set or describes one exact rule set."""
     algorithm: str
     """Name of the operation whose measurements are summarized."""
-    mode: SearchMode
+    mode: GameMode
     """Regular or Collide objective shared by the summarized measurements."""
     rules: str | None
     """Serialized rule set for a per-rule row; None for a pooled row."""
@@ -469,7 +494,14 @@ class BenchmarkSummary(BaseModel):
 
 
 def _rule_description(rules: EdgeConstraints) -> str:
-    """Serialize complete masks deterministically for rule grouping and exported rows."""
+    """Group searches whose rules permit the same clicks.
+
+    Args:
+        rules: Word form, dictionary sections and parts of speech used for this case.
+
+    Returns:
+        A JSON string in which the order of the selected options does not matter.
+    """
     import json
 
     return json.dumps(
@@ -494,10 +526,19 @@ def _mean_present(values: Sequence[float | int | None]) -> float | None:
 def summarize_results(
     rows: Sequence[BenchmarkQueryMeasurement],
 ) -> tuple[BenchmarkSummary, ...]:
-    """Report pooled and per-rule statistics with explicit reference-comparison counts."""
+    """Compare algorithms across all cases and separately for each set of rules.
+
+    Args:
+        rows: Measurements for one run, including failed attempts.
+
+    Returns:
+        Summaries by algorithm and mode, then by their rules. Time and success
+        rates include failures. Only comparable successes can contribute an
+        extra cost. Empty input produces no summaries.
+    """
     # Keep pooled samples and rule-specific samples separate throughout aggregation.
     groups: defaultdict[
-        tuple[str, SearchMode, str | None], list[BenchmarkQueryMeasurement]
+        tuple[str, GameMode, str | None], list[BenchmarkQueryMeasurement]
     ] = defaultdict(list)
     for row in rows:
         groups[row.algorithm, row.case.mode, None].append(row)
@@ -552,20 +593,44 @@ def summarize_results(
     return tuple(summaries)
 
 
-def load_cases(path: Path) -> tuple[BenchmarkCase, ...]:
-    """Read a JSON array of validated cases, rejecting duplicate query identifiers."""
-    cases = TypeAdapter(tuple[BenchmarkCase, ...]).validate_json(path.read_text())
+def _validate_cases(cases: Sequence[BenchmarkCase]) -> None:
+    """Require at least one query and a unique ID for each report row per algorithm."""
     if not cases or len({case.identifier for case in cases}) != len(cases):
         raise ValueError(
-            "Case files require a nonempty collection of unique identifiers."
+            "Benchmark cases require a nonempty collection of unique identifiers."
         )
+
+
+def load_cases(path: Path) -> tuple[BenchmarkCase, ...]:
+    """Read the queries before loading a graph or a model.
+
+    Args:
+        path: JSON file containing an array of BenchmarkCase objects.
+
+    Returns:
+        Validated cases in file order.
+
+    Raises:
+        ValueError: The list is empty, a case is invalid or an identifier repeats.
+    """
+    cases = TypeAdapter(tuple[BenchmarkCase, ...]).validate_json(path.read_text())
+    _validate_cases(cases)
     return cases
 
 
 def write_benchmark_outputs(
     rows: Sequence[BenchmarkQueryMeasurement], output: Path
 ) -> None:
-    """Write query-level Parquet and pooled/per-rule summary CSV files in output."""
+    """Save the individual searches and the summary that compares algorithms.
+
+    Args:
+        rows: Measurements for this run, including failed queries.
+        output: Directory to create if needed. Replace queries.parquet first,
+            then summary.csv. A failed second write leaves the new query file.
+
+    Raises:
+        ValueError: The run has no measurements.
+    """
     if not rows:
         raise ValueError("Cannot write an empty benchmark run.")
 
@@ -578,7 +643,7 @@ def write_benchmark_outputs(
                 "case_id": row.case.identifier,
                 "start": row.case.start,
                 "target": row.case.target,
-                "mode": row.case.mode,
+                "mode": row.case.mode.value,
                 "rules": _rule_description(row.case.constraints),
                 "reference_cost": row.case.reference.cost,
                 "reference_snapshot_id": row.case.reference.snapshot_id,
@@ -604,7 +669,7 @@ def write_benchmark_outputs(
         },
     ).write_parquet(output / "queries.parquet")
     pl.DataFrame(
-        [summary.model_dump() for summary in summarize_results(rows)]
+        [summary.model_dump(mode="json") for summary in summarize_results(rows)]
     ).write_csv(output / "summary.csv")
 
 
@@ -638,12 +703,21 @@ class BenchmarkSettings(BaseModel):
 
 
 async def _validate_database_path(case: BenchmarkCase, result: SearchResult) -> bool:
-    """Check returned moves in the live dictionary without restricting snapshot vocabulary."""
+    """Check the clicks in a route against the current PostgreSQL dictionary.
+
+    Args:
+        case: Supplies the allowed word forms, sections and parts of speech.
+        result: Paths in click order, already checked for the correct endpoints.
+
+    Returns:
+        True if every click on both paths follows an allowed dictionary link.
+    """
     from search_agent.db.connections import ASYNC_SESSION_MAKER
     from search_agent.search.generalised_search.link_lookup.database_lookup import (
         DatabaseLinkLookup,
     )
 
+    # Fetch outgoing links once for each word the player would click from.
     paths = result_paths(result)
     sources = {word for path in paths for word in path[:-1]}
     async with ASYNC_SESSION_MAKER() as session:
@@ -651,7 +725,7 @@ async def _validate_database_path(case: BenchmarkCase, result: SearchResult) -> 
             sources
         )
     return all(
-        right in {edge.target for edge in links.get(left, ())}
+        any(edge.target == right for edge in links.get(left, ()))
         for path in paths
         for left, right in pairwise(path)
     )
@@ -662,7 +736,7 @@ def _case_operation(searches: SearchAlgorithms) -> BenchmarkOperation:
 
     async def search(case: BenchmarkCase) -> SearchResult | None:
         """Run the objective-specific callable with the case's frozen rules."""
-        operation = searches.regular if case.mode == "regular" else searches.collide
+        operation = searches.for_mode(case.mode)
         return await operation(case.start, case.target, case.constraints)
 
     return search
@@ -671,7 +745,20 @@ def _case_operation(searches: SearchAlgorithms) -> BenchmarkOperation:
 async def run_configured_benchmark(
     settings: BenchmarkSettings,
 ) -> tuple[BenchmarkQueryMeasurement, ...]:
-    """Load selected backends, measure frozen cases and write query/summary artifacts."""
+    """Compare the selected algorithms on the same recorded queries.
+
+    Args:
+        settings: Case file, output directory, algorithms and optional limits.
+            Missing limits use the values configured for the search service.
+
+    Returns:
+        Measurements in case order, also written to queries.parquet with a
+        summary in summary.csv. Only searches on the same saved graph are
+        compared with its known shortest distances.
+
+    Invalid input, graph or model loading errors and file errors reach the
+    caller. Individual search failures appear in the report.
+    """
     from search_agent.environment import ENV
     from search_agent.search.assembly import (
         build_array_search,
@@ -696,7 +783,8 @@ async def run_configured_benchmark(
 
     oracle: ArrayGraphOracle | None = None
 
-    # Exact comparisons use one shared vocabulary and relation store, never a live-DB assumption.
+    # Compute reference distances on the same saved graph as array and igraph.
+    # A live database can contain different words or links.
     if {"array", "igraph"}.intersection(settings.algorithms):
         from search_agent.search.generalised_search.link_lookup.array_lookup import (
             ArrayGraph,
@@ -724,16 +812,21 @@ async def run_configured_benchmark(
                 BenchmarkAlgorithm(
                     name,
                     _case_operation(searches),
-                    True,
-                    oracle.validate,
-                    max_expansions,
-                    timeout_seconds,
+                    reference_comparable=True,
+                    validate_path=oracle.validate,
+                    max_expansions=max_expansions,
+                    timeout_seconds=timeout_seconds,
                 )
             )
         elif name == "igraph":
             assert oracle is not None
             algorithms.append(
-                BenchmarkAlgorithm(name, oracle.search, True, oracle.validate)
+                BenchmarkAlgorithm(
+                    name,
+                    oracle.search,
+                    reference_comparable=True,
+                    validate_path=oracle.validate,
+                )
             )
         elif name == "database":
             searches = build_database_search(
@@ -743,10 +836,10 @@ async def run_configured_benchmark(
                 BenchmarkAlgorithm(
                     name,
                     _case_operation(searches),
-                    False,
-                    _validate_database_path,
-                    max_expansions,
-                    timeout_seconds,
+                    reference_comparable=False,
+                    validate_path=_validate_database_path,
+                    max_expansions=max_expansions,
+                    timeout_seconds=timeout_seconds,
                 )
             )
         else:
@@ -759,10 +852,10 @@ async def run_configured_benchmark(
                 BenchmarkAlgorithm(
                     name,
                     _case_operation(searches),
-                    False,
-                    _validate_database_path,
-                    max_expansions,
-                    timeout_seconds,
+                    reference_comparable=False,
+                    validate_path=_validate_database_path,
+                    max_expansions=max_expansions,
+                    timeout_seconds=timeout_seconds,
                 )
             )
 

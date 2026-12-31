@@ -55,7 +55,7 @@ class SampledRouteCosts(NamedTuple):
     path arrays; paths include an extra initial word per lane.
     """
 
-    normal: np.ndarray
+    regular: np.ndarray
     """Directed moves from each pair's start to its target, in pair order."""
     collide: np.ndarray
     """Smallest combined move count from both roots to a common descendant,
@@ -258,12 +258,12 @@ def sample_routes(graph: ig.Graph, endpoint_pairs: np.ndarray) -> SampledRouteCo
         raise ValueError("Endpoint pairs require distinct IDs within the snapshot.")
     # Measure both route modes for each exact pair, keeping unreachable distances
     # infinite.
-    normal, collide = [], []
+    regular, collide = [], []
     for start, target in endpoint_pairs.tolist():
         distances = np.asarray(graph.distances(source=[start, target], mode="out"))
-        normal.append(distances[0, target])
+        regular.append(distances[0, target])
         collide.append((distances[0] + distances[1]).min())
-    return SampledRouteCosts(np.asarray(normal), np.asarray(collide))
+    return SampledRouteCosts(np.asarray(regular), np.asarray(collide))
 
 
 def summarize_core_reachability(graph: ig.Graph) -> pl.DataFrame:

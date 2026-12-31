@@ -13,7 +13,7 @@ import polars as pl
 
 from search_agent.db import SelectableLexicalKey, WinkPosTag
 from search_agent.search.contracts import EdgeConstraints
-from search_agent.search.igraph_search.search import (
+from search_agent.search.graph.artifacts import (
     GRAPH_EDGES_FILENAME,
     GRAPH_NODES_FILENAME,
 )
@@ -62,7 +62,7 @@ def test_collide_sampling_follows_two_outgoing_lanes() -> None:
     """Distinct sources can meet even when neither can reach the other."""
     graph = ig.Graph(n=3, edges=[(0, 2), (1, 2)], directed=True)
     sample = sample_routes(graph, sample_endpoint_pairs(graph, pairs=20, seed=42))
-    assert np.isinf(sample.normal).any()
+    assert np.isinf(sample.regular).any()
     assert np.isfinite(sample.collide).all()
     assert set(sample.collide) <= {1, 2}
 
@@ -97,8 +97,8 @@ def test_shared_pairs_remain_fixed_when_profile_loses_edges() -> None:
     )
     constrained = ig.Graph(n=3, edges=[(0, 1)], directed=True)
     result = sample_routes(constrained, pairs)
-    assert len(result.normal) == len(pairs)
-    assert np.isinf(result.normal).any()
+    assert len(result.regular) == len(pairs)
+    assert np.isinf(result.regular).any()
 
 
 def test_core_roles_separate_direction_from_weak_connectivity() -> None:

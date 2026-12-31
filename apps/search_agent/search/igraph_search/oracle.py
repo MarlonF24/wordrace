@@ -5,52 +5,44 @@ has a fixed target. In Collide, try every possible meeting word and count
 the moves from both starting words together.
 """
 
-import math
+from functools import lru_cache
 from itertools import pairwise
-from typing import cast
 
 import igraph as ig
+import numpy as np
+from search_agent.db import GameMode
 from search_agent.search.benchmark import (
     BenchmarkCase,
     BenchmarkReference,
     SearchResult,
     result_paths,
 )
-from search_agent.search.contracts import (
-    CollideSearchResult,
-    EdgeConstraints,
-    RegularSearchResult,
-)
+from search_agent.search.contracts import EdgeConstraints
 from search_agent.search.generalised_search.link_lookup.array_lookup import ArrayGraph
+from search_agent.search.graph.adjacency import allowed_tags
+
+from .routes import collide_route, regular_route
 
 
 class ArrayGraphOracle:
     """Find and check routes using the same saved words and links as the search under test."""
 
     def __init__(self, snapshot: ArrayGraph, cache_size: int) -> None:
-        """Retain one snapshot and bound memory used by cached rule-filtered graphs."""
+        """Prepare to check benchmark cases against a fixed dictionary.
+
+        Args:
+            snapshot: The same words and links the algorithm under test sees.
+            cache_size: Number of recent rule combinations to keep in memory.
+        """
         self.snapshot = snapshot
-        """Shared graph arrays from which exact rule-filtered references are constructed."""
-        self.cache_size = cache_size
-        """Maximum number of rule-filtered igraph copies retained in memory."""
-        self.graphs: dict[EdgeConstraints, ig.Graph] = {}
-        """Cached rule-filtered graphs indexed by their complete edge constraints."""
-        identity = snapshot.identity
-        self.snapshot_id = f"{identity.nodes_sha256}:{identity.edges_sha256}"
-        """Node and edge content digests identifying the reference graph."""
+        self.snapshot_id = snapshot.identity.snapshot_id
+        self._graph = lru_cache(maxsize=cache_size)(self._build_graph)
 
-    def _graph(self, rules: EdgeConstraints) -> ig.Graph:
-        """Keep a link if at least one occurrence of it satisfies all the rules."""
-        import numpy as np
-        from search_agent.search.graph.adjacency import allowed_tags
-
-        cached = self.graphs.get(rules)
-        if cached is not None:
-            return cached
-
+    def _build_graph(self, rules: EdgeConstraints) -> ig.Graph:
+        """Keep a move when at least one mention of its word satisfies all the rules."""
         # Two mentions of the same word can differ in section or part of speech.
         # Test each mention before combining repeated links into a single move.
-        adjacency = self.snapshot.outgoing.adjacencies[0]
+        (adjacency,) = self.snapshot.outgoing.adjacencies
         permitted = allowed_tags(rules)[adjacency.tags]
         sources = np.repeat(
             np.arange(len(self.snapshot.outgoing.words)), np.diff(adjacency.offsets)
@@ -61,16 +53,10 @@ class ArrayGraphOracle:
         )
         graph.simplify(multiple=True, loops=True)
 
-        # Drop the oldest graph when another combination of rules needs the space.
-        if len(self.graphs) >= self.cache_size:
-            del self.graphs[next(iter(self.graphs))]
-        self.graphs[rules] = graph
         return graph
 
     async def search(self, case: BenchmarkCase) -> SearchResult | None:
         """Return the shortest route, or None for unknown words or no legal route."""
-        import numpy as np
-
         # Unknown words are outside this snapshot, independently of live DB coverage.
         lookup = self.snapshot.outgoing
         source, target = (
@@ -82,35 +68,10 @@ class ArrayGraphOracle:
         graph = self._graph(case.constraints)
         words = lookup.words
 
-        # Exact Collide costs minimize the sum of two forward distances to a meeting.
-        if case.mode == "collide":
-            distances = np.asarray(
-                graph.distances(source=[source, target], mode="out"), dtype=np.float64
-            )
-            combined = distances.sum(axis=0)
-            meeting = int(combined.argmin())
-            if not math.isfinite(float(combined[meeting])):
-                return None
-
-            # Once the best meeting word is known, recover a path to it from each side.
-            start_path = cast(
-                list[list[int]], graph.get_shortest_paths(source, to=meeting)
-            )[0]
-            target_path = cast(
-                list[list[int]], graph.get_shortest_paths(target, to=meeting)
-            )[0]
-            return CollideSearchResult(
-                start_path=tuple(words[v] for v in start_path),
-                target_path=tuple(words[v] for v in target_path),
-            )
-
-        # Check reachability before asking igraph for paths, avoiding an unreachable warning.
-        if not math.isfinite(
-            float(graph.distances(source=[source], target=[target], mode="out")[0][0])
-        ):
-            return None
-        path = cast(list[list[int]], graph.get_shortest_paths(source, to=target))[0]
-        return RegularSearchResult(start_path=tuple(words[v] for v in path))
+        # The benchmark and the API use the same move counts and tie breaking.
+        if case.mode == GameMode.COLLIDE:
+            return collide_route(graph, words, source, target)
+        return regular_route(graph, words, source, target)
 
     async def reference(self, case: BenchmarkCase) -> BenchmarkReference:
         """Report whether a route exists and how many moves the best route needs."""
@@ -130,7 +91,7 @@ class ArrayGraphOracle:
         # Each path includes its starting word, which costs no move.
         return BenchmarkReference(
             status="reachable",
-            cost=sum(len(path) - 1 for path in result_paths(result)),
+            cost=result.distance,
             snapshot_id=self.snapshot_id,
         )
 

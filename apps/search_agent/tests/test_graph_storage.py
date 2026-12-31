@@ -118,7 +118,7 @@ def test_export_selects_vocabulary_without_embedding_dependency() -> None:
     """Node and edge exports share the filtered Words query, including isolated vertices."""
     nodes = str(graph_node_query().compile(compile_kwargs={"literal_binds": True}))
     edges = graph_edge_query()
-    assert "dictionary.words" in nodes and "ml.embeddings" not in nodes + edges
+    assert "dictionary.words" in nodes and "search.embeddings" not in nodes + edges
     assert "!~" in nodes and "word != ''" in nodes
     assert nodes in edges and "AS d" in edges
 
@@ -144,39 +144,105 @@ def test_database_lowercases_tokens_without_enforcing_snapshot_membership() -> N
     asyncio.run(check())
 
 
-def test_igraph_reads_the_same_embedding_independent_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The exact backend checks snapshot identity and preserves isolated vertices."""
-    from search_agent.search.igraph_search import search as module
-
-    directory, _ = graph_fixture(tmp_path / "exact")
-    monkeypatch.setattr(module, "GRAPH_DATA_DIR", directory)
-    search_type = module.IgraphSearch
-    for cache in (
-        search_type._graphs,
-        search_type._filtered_graphs,
-        search_type._word_to_id,
-        search_type._id_to_word,
-    ):
-        cache.clear()
-    search_type._artifacts_validated = False
+def test_igraph_reads_the_same_embedding_independent_snapshot(tmp_path: Path) -> None:
+    """The exact backend keeps isolated words and applies each request's rules."""
+    from search_agent.search.igraph_search.search import IgraphSearch
 
     async def check() -> None:
-        """Resolve exact routes through the shared identified graph snapshot."""
-        search = search_type()
+        """A restricted search must leave the complete graph intact."""
+        directory, _ = graph_fixture(tmp_path / "exact")
+        search = IgraphSearch(directory)
         found = await search.search_regular("A", "B")
         assert found is not None and found.start_path == ("a", "b")
         assert await search.search_regular("a", "isolated") is None
 
-    try:
-        asyncio.run(check())
-    finally:
-        for cache in (
-            search_type._graphs,
-            search_type._filtered_graphs,
-            search_type._word_to_id,
-            search_type._id_to_word,
-        ):
-            cache.clear()
-        search_type._artifacts_validated = False
+        # An isolated target cannot meet either side. An unknown source
+        # keeps its row in the distance matrix, even without a word ID.
+        assert await search.search_collide("a", "isolated") is None
+        distances = search.distance_matrix(["missing", "a"], ["b", "isolated"])
+        np.testing.assert_array_equal(distances, [[np.inf, np.inf], [1, np.inf]])
+
+        # Restrict the search to an unrelated section, then allow the original move again.
+        restricted = EdgeConstraints(
+            available_lexical_fields=frozenset({SelectableLexicalKey.CATEGORIES})
+        )
+        assert await search.search_regular("a", "b", restricted) is None
+        assert await search.search_regular("a", "b") == found
+
+    asyncio.run(check())
+
+
+def test_array_adapter_returns_complete_results_of_the_correct_objective(
+    tmp_path: Path,
+) -> None:
+    """Regular search must never masquerade as Collide with an empty second path."""
+    from search_agent.search.assembly import build_array_search
+    from search_agent.search.contracts import CollideSearchResult, RegularSearchResult
+
+    directory, identity = graph_fixture(tmp_path / "typed-results")
+    graph = ArrayGraph.load(directory / "nodes.parquet", directory / "tagged")
+    solvers = build_array_search(graph, max_expansions=100, timeout_seconds=1)
+
+    async def check() -> None:
+        """Check real traversal output for both objectives and an unreachable pair."""
+        route = await solvers.regular("a", "b", EdgeConstraints())
+        assert type(route) is RegularSearchResult
+        assert route.distance == 1 and route.status == "exact"
+        assert route.graph_id == identity.snapshot_id
+        meeting = await solvers.collide("a", "b", EdgeConstraints())
+        assert type(meeting) is CollideSearchResult
+        assert meeting.distance == 1 and meeting.status == "exact"
+        assert meeting.start_path[-1] == meeting.target_path[-1]
+        missing = await solvers.regular("b", "a", EdgeConstraints())
+        assert type(missing) is RegularSearchResult
+        assert missing.status == "unreachable" and missing.distance is None
+
+    asyncio.run(check())
+
+
+def test_compact_comparison_replays_each_distinct_search_limit(tmp_path: Path) -> None:
+    """Compare like with like when models had different amounts of time or work."""
+    from search_agent.search.contracts import EdgeDirection, LinkLookupConstraints
+    from search_agent.search.generalised_search.scoring.heuristic.learned.evaluation.compact_search import (
+        benchmark_compact,
+    )
+
+    # The dictionary has a direct click from a to b. Finding it needs one expansion.
+    directory, _ = graph_fixture(tmp_path / "comparison")
+    rules = LinkLookupConstraints(edge_direction=EdgeDirection.OUTGOING)
+    queries = tmp_path / "queries.parquet"
+    output = tmp_path / "comparison.parquet"
+    query = {"case": 1, "source": 0, "target": 1, "exact": 1, "mode": "regular"}
+    pl.DataFrame(
+        [
+            {
+                **query,
+                "model": model,
+                "max_expansions": limit,
+                "timeout_seconds": seconds,
+            }
+            for model in ("first", "second")
+            for limit, seconds in [(0, 3.0), (1, 0.0), (1, 3.0)]
+        ]
+    ).write_parquet(queries)
+
+    # Repeating the same limits for two models should not double the number of searches.
+    benchmark_compact(
+        queries, {1: rules}, directory / "nodes.parquet", directory, output
+    )
+    results = pl.read_parquet(output).sort("max_expansions", "timeout_seconds")
+    assert results.select("max_expansions", "timeout_seconds", "success").rows() == [
+        (0, 3.0, False),
+        (1, 0.0, False),
+        (1, 3.0, True),
+    ]
+
+    # Reject an unknown mode before filtering out rows or replacing the previous report.
+    original = pl.read_parquet(queries)
+    outdated = original.with_columns(pl.lit("normal").alias("mode"))
+    pl.concat([original, outdated]).write_parquet(queries)
+    with pytest.raises(ValueError, match="normal"):
+        benchmark_compact(
+            queries, {1: rules}, directory / "nodes.parquet", directory, output
+        )
+    assert pl.read_parquet(output).height == 3
