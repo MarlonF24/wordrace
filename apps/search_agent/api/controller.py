@@ -1,4 +1,4 @@
-"""Find routes for WordRace through the /search and /collide-search endpoints.
+"""Find routes for internal callers and report move counts to the game.
 
 At startup the API loads the algorithm selected by SEARCH_ALGORITHM. Requests
 supply two words and the rules that decide which dictionary links are legal.
@@ -10,23 +10,32 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Literal, assert_never
 
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from fastapi import FastAPI
+from pydantic import BaseModel, ConfigDict
 
+from search_agent.api.models import DistanceRequest, DistanceResponse, SearchRequest
+from search_agent.api.search_service import SearchService
+from search_agent.db import GameMode
+from search_agent.db.search.result_cache import close_cache
 from search_agent.environment import ENV
-from search_agent.logger import logger
 from search_agent.search import (
     CollideSearchResult,
-    EdgeConstraints,
     RegularSearchResult,
     SearchAlgorithms,
 )
-from search_agent.search.contracts import LookupWord
-from search_agent.search.igraph_search.search import IgraphSearch
 
 
-def _build_search_algorithm() -> SearchAlgorithms:
-    """Prepare both game modes with the algorithm selected for this server."""
+def _build_search_algorithms() -> tuple[SearchAlgorithms, SearchAlgorithms, str | None]:
+    """Load the configured search algorithm once for the lifetime of this process.
+
+    Returns:
+        Searches for live hints, searches for saved reviews and the ID of the
+        dictionary graph. Only uniform cost search supplies this ID and can use
+        different time and expansion limits for reviews. The other algorithms
+        use the same search for both purposes and return None for the ID.
+
+    If the graph or model fails to load, the API cannot start.
+    """
     # Load the files and libraries for the chosen algorithm only.
     match ENV.search_algorithm:
         case "uniform_cost":
@@ -35,26 +44,42 @@ def _build_search_algorithm() -> SearchAlgorithms:
                 ArrayGraph,
             )
 
-            # Load one shared snapshot. Rules filter its relation labels per request.
+            # Every request uses the same dictionary links and chooses which to allow.
             array_graph = ArrayGraph.load_compact(ENV.search_graph_dir)
-            return build_array_search(
-                array_graph,
-                max_expansions=ENV.search_max_expansions,
-                timeout_seconds=ENV.search_timeout_seconds,
+
+            # Reviews can spend longer searching than a player waiting for a hint.
+            return (
+                build_array_search(
+                    array_graph,
+                    max_expansions=ENV.search_max_expansions,
+                    timeout_seconds=ENV.search_timeout_seconds,
+                ),
+                build_array_search(
+                    array_graph,
+                    max_expansions=ENV.verification_max_expansions,
+                    timeout_seconds=ENV.verification_timeout_seconds,
+                ),
+                array_graph.identity.snapshot_id,
             )
 
         case "igraph":
+            from search_agent.search.igraph_search.search import IgraphSearch
+
             algorithm = IgraphSearch()
-            return SearchAlgorithms(algorithm.search_regular, algorithm.search_collide)
+            searches = SearchAlgorithms(
+                algorithm.search_regular, algorithm.search_collide
+            )
+            return searches, searches, None
 
         case "learned":
             from search_agent.search.assembly import build_learned_search
 
-            return build_learned_search(
+            searches = build_learned_search(
                 ENV.search_model_path,
                 max_expansions=ENV.search_max_expansions,
                 timeout_seconds=ENV.search_timeout_seconds,
             )
+            return searches, searches, None
 
         case _:
             assert_never(ENV.search_algorithm)
@@ -62,9 +87,26 @@ def _build_search_algorithm() -> SearchAlgorithms:
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
-    """Load the selected search once at startup and share it across requests."""
-    application.state.search_algorithm = _build_search_algorithm()
-    yield
+    """Prepare the typed search service at startup and close cache connections at shutdown.
+
+    Args:
+        application: FastAPI instance whose state retains the service and loaded graph identity.
+
+    Yields:
+        Control to FastAPI after startup has finished. Loader errors propagate;
+        the finally block releases cache connections when serving ends.
+    """
+    # Share the loaded graph across requests until the API shuts down.
+    interactive, verification, graph_id = _build_search_algorithms()
+    application.state.search_service = SearchService(
+        interactive, verification, graph_id
+    )
+
+    # Close any connections the search cache opened while serving requests.
+    try:
+        yield
+    finally:
+        await close_cache()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -79,23 +121,6 @@ class HealthResponse(BaseModel):
     model availability, or that a route search would succeed."""
 
 
-class SearchRequest(BaseModel):
-    """Ask for a route from the player's current position.
-
-    The API lowercases both words. The caller supplies the spellings to look up.
-    For example, if clicking "eats" opened "eat", send "eat" for that side.
-    """
-
-    start: LookupWord
-    """Latest word the player reached from the start, or the start word before any moves."""
-    target: LookupWord
-    """Fixed destination in a regular race. In Collide, supply the current word
-    on the second side. The search looks for a word both sides can reach."""
-    constraints: EdgeConstraints
-    """Choose which links the search can follow. The word form setting applies
-    to those links and leaves the supplied start and target words unchanged."""
-
-
 @app.get("/health", include_in_schema=False)
 def health() -> HealthResponse:
     """Report HTTP process status without loading graphs or checking the database."""
@@ -106,7 +131,6 @@ def health() -> HealthResponse:
     "/search",
     operation_id="search_regular",
     response_model=RegularSearchResult,
-    responses={404: {"description": "No legal regular route was found."}},
 )
 async def search(request: SearchRequest) -> RegularSearchResult:
     """Find a route that follows the request's game constraints.
@@ -116,37 +140,18 @@ async def search(request: SearchRequest) -> RegularSearchResult:
             allowed parts of speech.
 
     Returns:
-        The ordered words from the start through the target.
-
-    Raises:
-        HTTPException: Status 404 when the configured search finds no route.
+        The path starts at the supplied start word and ends at the target.
+        An empty path with status unreachable means no legal route exists.
+        With status incomplete, search stopped before it could decide.
     """
-    algorithms: SearchAlgorithms = app.state.search_algorithm
-    result = await algorithms.regular(
-        request.start,
-        request.target,
-        request.constraints,
-    )
-    if result is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"No route found from '{request.start}' to '{request.target}'.",
-        )
-
-    logger.info(
-        "Regular search completed: %s -> %s (%s).",
-        request.start,
-        request.target,
-        result.start_path,
-    )
-    return result
+    service: SearchService = app.state.search_service
+    return await service.regular(request)
 
 
 @app.post(
     "/collide-search",
     operation_id="search_collide",
     response_model=CollideSearchResult,
-    responses={404: {"description": "No legal collide route was found."}},
 )
 async def collide_search(request: SearchRequest) -> CollideSearchResult:
     """Find two legal routes that meet at the same word.
@@ -159,28 +164,52 @@ async def collide_search(request: SearchRequest) -> CollideSearchResult:
         The ordered words for the start and target lanes, ending at their
         shared meeting word.
 
-    Raises:
-        HTTPException: Status 404 when the configured search finds no meeting paths.
+    If both paths are empty, check the status. With unreachable the sides
+    cannot meet. With incomplete the search stopped before it could decide.
     """
-    algorithms: SearchAlgorithms = app.state.search_algorithm
-    result = await algorithms.collide(
-        request.start,
-        request.target,
-        request.constraints,
-    )
-    if result is None:
-        raise HTTPException(
-            status_code=404,
-            detail=(
-                f"No collision route found from '{request.start}' and '{request.target}'."
-            ),
-        )
+    service: SearchService = app.state.search_service
+    return await service.collide(request)
 
-    logger.info(
-        "Collide search completed: %s and %s (%s, %s).",
-        request.start,
-        request.target,
-        result.start_path,
-        result.target_path,
-    )
-    return result
+
+@app.post("/distance", operation_id="search_distance", response_model=DistanceResponse)
+async def distance(request: DistanceRequest) -> DistanceResponse:
+    """Count the moves remaining without revealing a route.
+
+    Args:
+        request: Current words, race mode, allowed links and whether to use the
+            search limits for saved reviews.
+
+    Returns:
+        A count for the whole race position, including both sides in Collide.
+        Check status to tell whether the count is a minimum and, if the count
+        is missing, whether search ruled out a route.
+    """
+    service: SearchService = app.state.search_service
+    # Each mode counts moves on different paths. Keep the public response identical.
+    match request.mode:
+        case GameMode.REGULAR:
+            result = await service.regular(request)
+        case GameMode.COLLIDE:
+            result = await service.collide(request)
+        case _:
+            assert_never(request.mode)
+    return DistanceResponse.from_result(result)
+
+
+class SearchInfoResponse(BaseModel):
+    """Identify the graph whose results this process can certify."""
+
+    model_config = ConfigDict(use_attribute_docstrings=True)
+
+    algorithm: str
+    """The search algorithm selected when the API started."""
+    graph_id: str | None
+    """ID of the dictionary links in memory. Null if the algorithm cannot identify them."""
+
+
+@app.get("/search-info", response_model=SearchInfoResponse)
+def search_info() -> SearchInfoResponse:
+    """Identify the dictionary version that a new search would use."""
+    # Report the graph loaded at startup, even if an operator later replaces its files.
+    service: SearchService = app.state.search_service
+    return SearchInfoResponse(algorithm=ENV.search_algorithm, graph_id=service.graph_id)

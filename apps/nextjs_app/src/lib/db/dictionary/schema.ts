@@ -109,7 +109,7 @@ export const dictionary = defineTable(
 );
 
 /**
- * The graph exporter and `ml.embeddings` both use this list of spellings.
+ * The graph exporter and `search.embeddings` both use this list of spellings.
  * `sync-vocabulary` adds missing words after a rebuild. Clearing this table
  * with CASCADE can also delete the stored vectors.
  */

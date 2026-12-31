@@ -17,6 +17,7 @@ from collections.abc import (
     Collection,
 )
 from contextlib import aclosing
+from dataclasses import dataclass
 from enum import Enum, auto
 from typing import NamedTuple
 
@@ -46,6 +47,16 @@ from .scoring import Scorer, UniformCostScorer
 # Estimates compare traversal work, independently of the cost of a game move.
 type FrontierWorkEstimate = Callable[[Collection[str]], int]
 """Estimate expansion work for queued words; both frontier callbacks must use the same units."""
+
+
+@dataclass
+class SearchProgress:
+    """Keep the stopping reason with one request while its two sides take turns.
+
+    Unless the search records another reason, it used its expansion allowance
+    or stopped without enough evidence to prove an answer."""
+
+    reason: str = "expansion_limit"
 
 
 class SearchNodePair(NamedTuple):
@@ -206,9 +217,22 @@ class GeneralisedShortestPathSearch:
     ) -> GeneralisedShortestPathSearch:
         """Follow links from the start until a path reaches the target.
 
-        The target stays in the list of known words on the other side.
-        We never read or score links from that side. This makes one-way
-        search possible when the dictionary provides only outgoing links.
+        Args:
+            scorer: Decide which paths from the start to try first.
+            link_lookup: Read possible clicks from each word.
+            queue_limit: Maximum pending words per side. By default keep all
+                candidates. Dropping a word can hide a shorter route.
+            batch_size: Read links for up to this many words per turn. None
+                uses the whole queue within the remaining expansion allowance.
+            max_cost: The total cost must be strictly less than this limit.
+            max_lane_cost: Each side's cost must also be below this limit.
+            max_solutions: Stop after this many improving routes, counting the
+                first. By default keep looking for a cheaper route.
+            solution_callback: If supplied, call once when the first route is found.
+
+        Returns:
+            A search that keeps the target fixed. It never needs a list of the
+            words that link to the target.
         """
         return cls(
             scorer,
@@ -239,10 +263,26 @@ class GeneralisedShortestPathSearch:
     ) -> GeneralisedShortestPathSearch:
         """Follow outgoing links from either end until both paths share a word.
 
-        Set alternate_lanes to take turns while both sides have work.
-        Otherwise the lower queue score goes first. A valid pair must cost
-        less than max_cost in total and less than max_lane_cost on each side.
+        Args:
+            scorer: Decide which paths to try first on each side.
+            link_lookup: Read possible clicks from either side.
+            alternate_lanes: Take turns when both sides have work. By default
+                try the side whose next path has the lower score.
+            queue_limit: Maximum pending words per side. By default keep all
+                candidates. Dropping a word can hide a shorter route.
+            batch_size: Read links for up to this many words per turn. None
+                uses the whole queue within the remaining expansion allowance.
+            max_cost: The total cost must be strictly less than this limit.
+            max_lane_cost: Each side's cost must also be below this limit.
+            max_solutions: Stop after this many improving routes, counting the
+                first. By default keep looking for a cheaper route.
+            solution_callback: If supplied, call once when the first route is found.
+
+        Returns:
+            A search for a word reachable from both sides. A meeting can occur
+            at either starting word, with no moves on that side.
         """
+        # In Collide the target side follows the same outgoing links as the start.
         selection = (
             FrontierSelection.ALTERNATE
             if alternate_lanes
@@ -277,10 +317,25 @@ class GeneralisedShortestPathSearch:
     ) -> GeneralisedShortestPathSearch:
         """Follow clicks from the start and look for possible previous words from the target.
 
-        Both readers must describe the same graph and legal-link rules. Scores
-        guide ordering; declared lower bounds can also prune work because each
-        reader can reverse the other reader's paths. An arbitrary scorer remains
-        usable without declaring any bound.
+        Args:
+            scorer: Order paths on each side. Search can skip paths only if
+                the scorer gives a reliable lower bound on their remaining cost.
+            outgoing_links: Read words reached by a click.
+            incoming_links: Read words a player could have clicked from, using
+                the same dictionary and costs as outgoing_links.
+            queue_limit: Maximum pending words per side. By default keep all
+                candidates. Dropping a word can hide a shorter route.
+            batch_size: Read links for up to this many words per turn. None
+                uses the whole queue within the remaining expansion allowance.
+            max_cost: The total cost must be strictly less than this limit.
+            max_lane_cost: Each side's cost must also be below this limit.
+            max_solutions: Stop after this many improving routes, counting the
+                first. By default keep looking for a cheaper route.
+            solution_callback: If supplied, call once when the first route is found.
+
+        Returns:
+            A search that can work backward from the target. For example, if
+            dog links to pet, the target side can step from pet back to dog.
         """
         return cls(
             scorer,
@@ -310,11 +365,25 @@ class GeneralisedShortestPathSearch:
     ) -> GeneralisedShortestPathSearch:
         """Explore the cheapest paths first on each side of a regular search.
 
-        The default work estimates count queued words. Pass array readers'
-        estimate_work methods to compare stored relations instead. batch_size
-        limits each read, with None reading the complete queued frontier.
-        UniformCostScorer orders by accumulated cost and supports weighted edges.
-        Search retains improvements until its bounds rule out cheaper continuations.
+        Args:
+            outgoing_links: Read possible clicks from the start side.
+            incoming_links: Trace the same dictionary links backward from the target.
+            outgoing_work: Estimate the work of reading the start side's queue.
+                The default counts queued words. An array reader can instead
+                count the links stored for those words.
+            incoming_work: Estimate work on the target side in the same units.
+            batch_size: Read links for up to this many words per turn. None
+                uses the whole queue within the remaining expansion allowance.
+            max_cost: The total cost must be strictly less than this limit.
+            max_lane_cost: Each side's cost must also be below this limit.
+            max_solutions: Stop after this many improving routes, counting the
+                first. By default keep looking for a cheaper route.
+            solution_callback: If supplied, call once when the first route is found.
+
+        Returns:
+            A search that expands the side with less estimated work first.
+            Within each side, cheaper paths go first. The work estimates
+            never change how much a move costs.
         """
         return cls(
             UniformCostScorer(),
@@ -333,7 +402,8 @@ class GeneralisedShortestPathSearch:
     async def _run_search(
         self,
         solutions: AsyncGenerator[SearchNodePair],
-        timeout_seconds: float = math.inf,
+        timeout_seconds: float,
+        progress: SearchProgress,
     ) -> SearchNodePair | None:
         """Consume improving solutions under one traversal timeout.
 
@@ -343,6 +413,8 @@ class GeneralisedShortestPathSearch:
                 expansions and yields control so asyncio can deliver cancellation.
             timeout_seconds: Maximum traversal duration in seconds. Infinity
                 schedules no timer. Public search methods validate this value.
+            progress: Record a timeout or solution limit here so the caller can
+                tell why we stopped even when the generator yielded nothing.
 
         Returns:
             Last yielded solution, or None if none was found before traversal
@@ -376,11 +448,13 @@ class GeneralisedShortestPathSearch:
                             self.max_solutions is not None
                             and solution_count >= self.max_solutions
                         ):
+                            progress.reason = "solution_limit"
                             break
             except TimeoutError:
                 # Provider timeouts must reach the caller; only our own deadline ends traversal.
                 if not timer.expired():
                     raise
+                progress.reason = "timeout"
 
         return best_solution
 
@@ -413,7 +487,17 @@ class GeneralisedShortestPathSearch:
     def _select_frontier(
         self, frontiers: FrontierPair, previous: Frontier
     ) -> Frontier | None:
-        """Apply the configured lane selection to nonempty queues."""
+        """Choose which side should read links next.
+
+        Args:
+            frontiers: Words queued on each side, including any stationary side.
+            previous: Last side to take a turn, used when alternating or breaking
+                a tie between equal scores.
+
+        Returns:
+            A side allowed to move that has work left, or None if both are done.
+        """
+        # A stationary target in a one-way search never takes a turn.
         available = [
             frontier
             for frontier in self.frontier_selection.active_frontiers(frontiers)
@@ -447,11 +531,21 @@ class GeneralisedShortestPathSearch:
     async def _prepare_frontiers(
         self, roots: SearchNodePair, rules: EdgeConstraints
     ) -> FrontierPair:
-        """Construct live views first, then attach scorers for active frontiers only."""
+        """Prepare both sides of a search before starting the timer.
+
+        Args:
+            roots: The two words where the paths begin.
+            rules: Which links each reader may follow, in its own direction.
+
+        Returns:
+            A pair of queues with a scorer for each side allowed to move.
+        """
         frontiers = FrontierPair(
             Frontier(roots.start.word, self.start_lookup.bind_constraints(rules)),
             Frontier(roots.target.word, self.target_lookup.bind_constraints(rules)),
         )
+
+        # A scorer can inspect paths on the opposite side, so both sides must exist first.
         for frontier in self.frontier_selection.active_frontiers(frontiers):
             frontier.attach_scorer(
                 await self.scorer.bind_frontiers(frontier, frontiers.opposite(frontier))
@@ -464,6 +558,15 @@ class GeneralisedShortestPathSearch:
         fixed_target_frontiers: frozenset[Frontier],
     ) -> float:
         """Bound the cost of any solution still requiring expansion.
+
+        Args:
+            active: Sides allowed to read links, including any whose queue is empty.
+            fixed_target_frontiers: Sides for which reaching the opposite starting
+                word represents a complete route.
+
+        Returns:
+            A lower bound on the cost of any undiscovered solution, or negative
+            infinity if the queue scores give no useful guarantee.
 
         A fixed-root score bounds the whole solution when this reader can reverse
         the other lane. A stationary opposite root also satisfies that condition.
@@ -480,7 +583,6 @@ class GeneralisedShortestPathSearch:
 
         The caller must retain all route prefixes before using these queue-wide
         bounds. A beam or a restrictive per-lane limit breaks that assumption.
-        Negative infinity means no useful score bound is available.
         """
         bounds = [
             frontier.minimum_queue_score
@@ -504,23 +606,31 @@ class GeneralisedShortestPathSearch:
         return max(bounds, default=-math.inf)
 
     async def _meeting_solutions(
-        self, frontiers: FrontierPair, max_expansions: int = 1000
+        self,
+        frontiers: FrontierPair,
+        max_expansions: int,
+        progress: SearchProgress,
     ) -> AsyncGenerator[SearchNodePair]:
-        """Publish cheaper meetings before suspending to score their continuations.
+        """Report each better route as soon as both sides reach the same word.
 
-        Both roots are recorded before scoring begins. On each turn, select a
-        nonempty frontier, read a batch of its queued words, and check its newly
-        discovered paths against all words recorded by the opposite frontier.
-        Publish an improved meeting before awaiting scores for further work.
+        Args:
+            frontiers: Paths discovered so far from each starting word. Searching
+                updates both sides in place.
+            max_expansions: How many words we may read links for across both
+                sides. A word with no links still counts.
+            progress: Record when no remaining path could improve the answer
+                or when the search has run out of paths to try.
+
+        Yields:
+            The first pair of paths that meet, then each cheaper pair. Yield
+            before scoring the next batch so a timeout cannot lose this route.
 
         The admission limit keeps paths that can complete a meeting. Expansion
         needs a stricter limit because another step costs at least MIN_EDGE_COST.
         For example, with exclusive max_cost=8 and unit edges, a path costing 7
         can finish a meeting but cannot usefully take another step.
 
-        max_expansions counts words whose links are requested across both
-        frontiers, including dead ends. Scores remain fixed in the queue until
-        a cheaper path to that word is discovered and scored again.
+        A queued word keeps its score until a cheaper path to it arrives.
         """
         active = self.frontier_selection.active_frontiers(frontiers)
 
@@ -562,6 +672,7 @@ class GeneralisedShortestPathSearch:
                     active, fixed_target_frontiers
                 )
                 if pending_bound >= best_meeting.cost:
+                    progress.reason = "proved"
                     return
 
             # A better meeting tightens both path limits, since costs are nonnegative.
@@ -612,6 +723,14 @@ class GeneralisedShortestPathSearch:
                 ),
             )
 
+        # Empty queues prove completion only when useful prefixes were retained.
+        if (
+            self._select_frontier(frontiers, previous) is None
+            and self._preserves_route_prefixes
+            and math.isinf(self.max_cost)
+        ):
+            progress.reason = "exhausted"
+
     async def _search_meeting(
         self,
         start: str,
@@ -619,22 +738,43 @@ class GeneralisedShortestPathSearch:
         edge_constraints: EdgeConstraints,
         max_expansions: int,
         timeout_seconds: float,
+        progress: SearchProgress,
     ) -> SearchNodePair | None:
-        """Prepare providers outside the traversal timeout and run the shared engine."""
+        """Find the best pair of paths within the caller's limits.
+
+        Args:
+            start: Lowercase word for the first side.
+            target: Lowercase word for the second side, fixed in a one-way search.
+            edge_constraints: Which dictionary links both sides may follow.
+            max_expansions: Total words whose links we may read.
+            timeout_seconds: Seconds to search after preparing both sides.
+            progress: Where to record why the search stopped.
+
+        Returns:
+            The two paths as linked nodes, or None if no meeting was found.
+        """
+        # Equal words need no clicks, even if the caller allows no work.
         if start == target:
+            progress.reason = "proved"
             node = SearchNode(start, 0.0, 0)
             return SearchNodePair(node, node)
-        if max_expansions == 0 or timeout_seconds == 0:
+
+        # Skip preparing readers and scorers when we cannot use them.
+        if max_expansions == 0:
+            return None
+        if timeout_seconds == 0:
+            progress.reason = "timeout"
             return None
 
-        # Binding uses injected resources; the generalized algorithm opens no sessions.
+        # Prepare both sides before starting the timer in _run_search.
         roots = SearchNodePair(SearchNode(start, 0.0, 0), SearchNode(target, 0.0, 0))
         frontiers = await self._prepare_frontiers(roots, edge_constraints)
         return await self._run_search(
-            self._meeting_solutions(frontiers, max_expansions), timeout_seconds
+            self._meeting_solutions(frontiers, max_expansions, progress),
+            timeout_seconds,
+            progress,
         )
 
-    @validate_call(config=CALL_VALIDATION)
     async def search(
         self,
         start: LookupWord,
@@ -644,27 +784,72 @@ class GeneralisedShortestPathSearch:
         *,
         timeout_seconds: NonNegativeFloat = math.inf,
     ) -> MeetingResult | None:
-        """Return the cheapest meeting found, or None if the search found none.
+        """Find the cheapest meeting we can within the search limits.
 
-        Each path starts at its own endpoint, converted to lowercase. The
-        target path follows the target reader's direction. Use regular_result()
-        to join a backwards path to the forward one, or collide_result() to
-        keep two forward paths.
+        Args:
+            start: First word. Both words are lowercased before search.
+            target: Fixed destination or the other starting word in Collide.
+            edge_constraints: By default follow lemmas in all fields and allow
+                every part of speech.
+            max_expansions: Read links for up to this many words across both sides.
+            timeout_seconds: Seconds to search after setup. By default there is
+                no deadline. Work between time checks can run past the limit.
 
-        Reading links for one word uses one expansion, even if it has no
-        neighbours. Both sides share max_expansions. The timer starts after
-        preparing the readers and scorers. Work between checks can take the
-        search past timeout_seconds. Either limit can hide a better route.
+        Returns:
+            Paths from both words to the meeting, or None if none was found.
+            Use regular_result() to join a backward path to the forward one,
+            or collide_result() to keep two forward paths. Either limit can
+            hide a better route. Use assess() to find out why search stopped.
         """
+        # Let assess validate the inputs and interpret the meeting for both callers.
+        result, _ = await self.assess(
+            start,
+            target,
+            edge_constraints,
+            max_expansions,
+            timeout_seconds=timeout_seconds,
+        )
+        return result
+
+    @validate_call(config=CALL_VALIDATION)
+    async def assess(
+        self,
+        start: LookupWord,
+        target: LookupWord,
+        edge_constraints: EdgeConstraints = DEFAULT_EDGE_CONSTRAINTS,
+        max_expansions: NonNegativeInt = 1000,
+        *,
+        timeout_seconds: NonNegativeFloat = math.inf,
+    ) -> tuple[MeetingResult | None, str]:
+        """Find a meeting and report why search stopped.
+
+        Args:
+            start: First word. Both words are lowercased before comparison.
+            target: Fixed destination or the second starting word in Collide.
+            edge_constraints: Which links to allow. By default follow lemmas
+                across all fields and parts of speech.
+            max_expansions: Words whose links we may read across both sides.
+                A word with no links still counts.
+            timeout_seconds: Seconds allowed after setup, unlimited by default.
+                Identical words need no work, even with either limit set to zero.
+
+        Returns:
+            The best meeting found (None if absent) and a stopping reason.
+            A timeout or work limit can leave a shorter route undiscovered.
+            The API uses proved and exhausted to recognize completed searches.
+        """
+        # Keep traversal evidence local so concurrent searches cannot overwrite it.
+        progress = SearchProgress()
         meeting = await self._search_meeting(
-            start, target, edge_constraints, max_expansions, timeout_seconds
+            start, target, edge_constraints, max_expansions, timeout_seconds, progress
         )
-        return (
-            MeetingResult(
-                start_path=meeting.start.path,
-                target_path=meeting.target.path,
-                cost=meeting.cost,
-            )
-            if meeting is not None
-            else None
+
+        # Return the words on each path without exposing the internal search nodes.
+        if meeting is None:
+            return None, progress.reason
+        result = MeetingResult(
+            start_path=meeting.start.path,
+            target_path=meeting.target.path,
+            cost=meeting.cost,
         )
+        return result, progress.reason

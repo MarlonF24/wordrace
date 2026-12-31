@@ -17,7 +17,7 @@ from sqlalchemy.pool import ConnectionPoolEntry
 
 from search_agent.environment import ENV
 
-from .ML import driver_setup as ml_driver_setup
+from .search import driver_setup as search_driver_setup
 
 ASYNC_ENGINE = create_async_engine(ENV.database_url(), echo=False, pool_pre_ping=True)
 """Shared asynchronous PostgreSQL engine used by request-scoped sessions."""
@@ -35,11 +35,11 @@ def async_driver_setup(
 
     Args:
         dbapi_connection: SQLAlchemy's adapted asyncpg connection passed to the
-            ml.driver_setup registration helper.
+            search_driver_setup to register pgvector.
         connection_record: Pool bookkeeping supplied by SQLAlchemy; unused here.
     """
     del connection_record
-    ml_driver_setup(dbapi_connection)
+    search_driver_setup(dbapi_connection)
 
 
 @event.listens_for(SYNC_ENGINE, "connect")

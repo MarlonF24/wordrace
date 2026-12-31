@@ -13,13 +13,13 @@ from .generated.dictionary import (
     WinkPosTag,
     Words,
 )
-from .ML.schema import (
+from .generated.public import GameMode
+from .search.embedding_schema import (
     EMBEDDING_DIMENSION,
     EMBEDDINGS_INDEX_NAME,
-    ML_SCHEMA_NAME,
     Embeddings,
-    MLBase,
 )
+from .search.schema import SEARCH_SCHEMA_NAME, SearchBase
 
 NUM_SELECTABLE_LEXICAL_KEYS = len(SelectableLexicalKey)
 """Number of selectable dictionary fields, in SelectableLexicalKey declaration order."""
@@ -29,14 +29,15 @@ NUM_WINK_POS_TAGS = len(WinkPosTag)
 __all__ = [
     "EMBEDDINGS_INDEX_NAME",
     "EMBEDDING_DIMENSION",
-    "ML_SCHEMA_NAME",
     "NUM_SELECTABLE_LEXICAL_KEYS",
     "NUM_WINK_POS_TAGS",
+    "SEARCH_SCHEMA_NAME",
     "Dictionary",
     "DictionaryRaw",
     "DummyTable",
     "Embeddings",
-    "MLBase",
+    "GameMode",
+    "SearchBase",
     "SelectableLexicalKey",
     "WiktionaryPosTag",
     "WinkPosTag",

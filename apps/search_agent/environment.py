@@ -47,6 +47,10 @@ class SearchServiceSettings(BaseSettings):
     search_timeout_seconds: float = Field(default=2, gt=0)
     """Cooperative traversal timeout in seconds. A route
     found before a resource limit is returned even if optimality is unproved."""
+    verification_max_expansions: int = Field(default=50_000, ge=1)
+    """Work budget for background record verification, independent of live hints."""
+    verification_timeout_seconds: float = Field(default=30, gt=0)
+    """Traversal timeout for background record verification."""
     search_model_path: Path = (
         Path(__file__).parent
         / "search"
@@ -62,9 +66,9 @@ class SearchServiceSettings(BaseSettings):
     """Path to the JSON file that selects a trained model, its input files
     and how each game mode uses its predictions. Used for learned search."""
     max_filtered_graph_cache_size: int = Field(default=4, ge=1)
-    """Maximum number of rule-filtered graph copies
-    retained across IgraphSearch instances. Base raw/lemma graphs are separate.
-    Increasing this saves rebuilds but consumes more memory."""
+    """How many recent rule combinations each igraph search or benchmark
+    keeps in memory. A higher limit saves repeated filtering but uses more RAM.
+    The two complete graphs used by IgraphSearch do not count toward this limit."""
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

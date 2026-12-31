@@ -7,7 +7,7 @@ from typing import Protocol
 
 import numpy as np
 from search_agent.db import EMBEDDING_DIMENSION
-from search_agent.db.ML.embeddings import get_semantic_embeddings
+from search_agent.db.search.embedding_queries import get_semantic_embeddings
 from search_agent.search.contracts import LookupWord
 from sqlalchemy.ext.asyncio import AsyncSession
 

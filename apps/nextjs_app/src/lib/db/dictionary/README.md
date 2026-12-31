@@ -70,7 +70,7 @@ does not check whether the destination has a dictionary record.
 copy of its entries and keeps the tree of meanings intact. A child may still
 have an example after the parent loses its definition. A missing word raises
 `DictionaryRecordError`. By default, so does a word with no selected field.
-An empty list counts as a present field. For the fixed target in Normal,
+An empty list counts as a present field. For the fixed target in Regular,
 the game sets `requireSelectedSection` to false because no further move is needed.
 
 ## Update the dictionary

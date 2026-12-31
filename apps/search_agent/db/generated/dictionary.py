@@ -87,7 +87,7 @@ class Dictionary(Base):
 
     word: Mapped[str] = mapped_column(Text, primary_key=True)
     lexical_entries: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    all_links: Mapped[Optional[dict]] = mapped_column(JSONB, Computed("flatten_lexical_blob_mapped(lexical_entries, ARRAY['antonyms'::text, 'synonyms'::text, 'hypernyms'::text, 'hyponyms'::text, 'holonyms'::text, 'meronyms'::text, 'derived'::text, 'related'::text, 'coordinate_terms'::text, 'glosses'::text, 'examples'::text, 'categories'::text])", persisted=True))
+    all_links: Mapped[Optional[dict]] = mapped_column(JSONB, Computed("dictionary.flatten_lexical_blob_mapped(lexical_entries, ARRAY['antonyms'::text, 'synonyms'::text, 'hypernyms'::text, 'hyponyms'::text, 'holonyms'::text, 'meronyms'::text, 'derived'::text, 'related'::text, 'coordinate_terms'::text, 'glosses'::text, 'examples'::text, 'categories'::text])", persisted=True))
 
 
 class DictionaryRaw(Base):

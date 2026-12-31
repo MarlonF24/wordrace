@@ -7,7 +7,7 @@ retain this identity so equally sized graphs cannot silently exchange vertex IDs
 
 from __future__ import annotations
 
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
@@ -41,6 +41,11 @@ REQUIRED_EDGE_COLUMNS = frozenset(
     {"source_id", "target_id", "edge_type", "lemmatized", "target_pos"}
 )
 """Columns every exported edge table must provide."""
+# A stored link uses numbers for its field and part of speech. Writing and
+# reading a graph must agree on which name each number represents.
+LEXICAL_FIELDS = tuple(field.value for field in SelectableLexicalKey)
+PARTS_OF_SPEECH = tuple(pos.value for pos in WinkPosTag)
+
 type Sha256Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 """Lowercase hexadecimal SHA-256 digest identifying an artifact's contents."""
 
@@ -52,10 +57,18 @@ def sha256_file(path: Path) -> str:
 
 
 def read_graph_nodes(path: Path) -> pl.DataFrame:
-    """Read unique lowercase vertices with contiguous IDs and whitespace-free words.
+    """Read the words that players can visit in an exported dictionary.
 
-    The returned rows are sorted by node_id. Empty and isolated vocabularies are
-    valid. Missing columns, nulls, invalid words, and gaps in IDs are rejected.
+    Args:
+        path: Parquet file with word and node_id columns.
+
+    Returns:
+        Rows sorted so that row 0 describes word ID 0, and so on. The file
+        may be empty and may include words with no links.
+
+    Raises:
+        ValueError: A required column is absent, IDs have gaps or duplicates,
+            or a word is missing, repeated, empty, mixed case or contains whitespace.
     """
     # Validate vocabulary before consumers use row positions as vertex IDs.
     nodes = pl.read_parquet(path)
@@ -76,7 +89,7 @@ def read_graph_nodes(path: Path) -> pl.DataFrame:
             "Graph nodes require unique words and contiguous integer IDs starting at zero."
         )
 
-    # Export vocabulary is a projection of Words, independent of stored embeddings.
+    # The game can follow links only to single words in their stored lowercase spelling.
     invalid = nodes.filter(
         (pl.col("word") == "")
         | pl.col("word").str.contains(GRAPH_WORD_WHITESPACE_PATTERN)
@@ -90,10 +103,12 @@ def read_graph_nodes(path: Path) -> pl.DataFrame:
 
 
 class GraphIdentity(BaseModel):
-    """Describe the exact graph files and numeric relation-label vocabulary.
+    """Identify which words and links belong together in a dictionary export.
 
-    Compact and model bundles can omit the edge Parquet while retaining its digest
-    as provenance. They verify their node file and derived arrays against this identity.
+    Word 42 can mean something different in a later export. Checking only the
+    number of words would let a search combine the wrong words and links.
+    Even when a model ships without the original edge file, it records the
+    file's digest so we can identify the export used for training.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -107,21 +122,25 @@ class GraphIdentity(BaseModel):
     """Number of exported words, including isolated vertices."""
     relation_count: NonNegativeInt
     """Number of stored tagged edge rows before traversal deduplication."""
-    lexical_fields: tuple[str, ...] = tuple(
-        field.value for field in SelectableLexicalKey
-    )
+    lexical_fields: tuple[str, ...] = LEXICAL_FIELDS
     """Dictionary field names in numeric edge_type order."""
-    parts_of_speech: tuple[str, ...] = tuple(pos.value for pos in WinkPosTag)
+    parts_of_speech: tuple[str, ...] = PARTS_OF_SPEECH
     """Contextual POS names in the order used by relation tags."""
+
+    @property
+    def snapshot_id(self) -> str:
+        """Return a stable identifier covering the vocabulary, edges and relation labels."""
+        return sha256(self.model_dump_json().encode()).hexdigest()
 
     @model_validator(mode="after")
     def require_current_label_order(self) -> Self:
         """Reject relation codes whose meanings differ from this application's enums."""
 
         # Verify enum ordering before interpreting numeric field and POS codes.
-        if self.lexical_fields != tuple(
-            field.value for field in SelectableLexicalKey
-        ) or self.parts_of_speech != tuple(pos.value for pos in WinkPosTag):
+        if (
+            self.lexical_fields != LEXICAL_FIELDS
+            or self.parts_of_speech != PARTS_OF_SPEECH
+        ):
             raise ValueError(
                 "Graph relation labels differ from the current enum order; rebuild graph assets."
             )
@@ -129,7 +148,18 @@ class GraphIdentity(BaseModel):
 
     @classmethod
     def from_files(cls, nodes_path: Path, edges_path: Path) -> GraphIdentity:
-        """Identify completed Parquets after validating the exported node mapping."""
+        """Record the contents and size of a dictionary export.
+
+        Args:
+            nodes_path: Parquet file mapping word IDs to words.
+            edges_path: Parquet file describing links between those IDs.
+
+        Returns:
+            Counts and digests for these files. Call write() to save them.
+
+        Raises:
+            ValueError: The word mapping is invalid or a required link column
+                is missing. This check does not validate each individual link."""
         # Record actual row counts and bytes rather than trusting a producer's estimate.
         nodes = read_graph_nodes(nodes_path)
         edge_schema = pl.read_parquet_schema(edges_path)
@@ -148,7 +178,17 @@ class GraphIdentity(BaseModel):
 
     @classmethod
     def read(cls, directory: Path) -> GraphIdentity:
-        """Read the required graph.json completion record from an artifact directory."""
+        """Load graph.json from a directory containing an exported graph.
+
+        Args:
+            directory: Folder where write() saved the identity.
+
+        Returns:
+            The recorded identity. Call verify_nodes() or verify_edges() to
+            check the contents of the corresponding file.
+
+        Raises:
+            ValueError: The record is missing, invalid or uses different labels."""
         path = directory / GRAPH_IDENTITY_FILENAME
         if not path.is_file():
             raise ValueError(
@@ -164,7 +204,17 @@ class GraphIdentity(BaseModel):
         temporary.replace(directory / GRAPH_IDENTITY_FILENAME)
 
     def verify_nodes(self, path: Path) -> pl.DataFrame:
-        """Verify file identity and node semantics, returning rows in vertex-ID order."""
+        """Read the words for this particular graph.
+
+        Args:
+            path: Candidate nodes.parquet file.
+
+        Returns:
+            One row per word in ID order.
+
+        Raises:
+            ValueError: The file differs from the export, contains invalid
+                words or IDs, or has the wrong number of rows."""
 
         # Verify file bytes before trusting the metadata describing this graph generation.
         if sha256_file(path) != self.nodes_sha256:
@@ -179,7 +229,13 @@ class GraphIdentity(BaseModel):
         return nodes
 
     def verify_edges(self, path: Path) -> None:
-        """Reject an edge Parquet from a different graph snapshot."""
+        """Check the links before using them with this graph's word IDs.
+
+        Args:
+            path: Candidate edges.parquet file.
+
+        Raises:
+            ValueError: Its contents or row count differ from the recorded export."""
 
         # Match the edge file bytes to the export identified by this metadata.
         if sha256_file(path) != self.edges_sha256:

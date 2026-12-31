@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from enum import StrEnum
-from typing import Annotated, Literal, NamedTuple
+from typing import Annotated, ClassVar, Literal, NamedTuple, Self, assert_never
 
 from pydantic import (
     AllowInfNan,
@@ -25,9 +25,10 @@ from pydantic import (
     NonNegativeFloat,
     PositiveFloat,
     StringConstraints,
+    model_validator,
 )
 
-from search_agent.db import SelectableLexicalKey, WinkPosTag
+from search_agent.db import GameMode, SelectableLexicalKey, WinkPosTag
 
 type LookupWord = Annotated[
     str, StringConstraints(strict=True, min_length=1, to_lower=True)
@@ -40,14 +41,14 @@ type Finite[T: float] = Annotated[T, AllowInfNan(False)]
 """Require a floating-point type to reject NaN and both infinities."""
 
 
-class EdgeConstraints(BaseModel):
+class EdgeConstraints(BaseModel, frozen=True):
     """Select the dictionary fields, parts of speech, and word form for legal links."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(use_attribute_docstrings=True)
 
     lemmatized: bool = True
     """Choose where a click leads. When True, a link on "eats" leads to
-    its lemma "eat". When False, it leads to "eats". The caller still
+    its base form (lemma) "eat". When False, it leads to "eats". The caller still
     supplies the exact start and target words to look up."""
     available_lexical_fields: frozenset[SelectableLexicalKey] = frozenset(
         SelectableLexicalKey
@@ -96,7 +97,7 @@ class EdgeDirection(StrEnum):
         }[self]
 
 
-class LinkLookupConstraints(EdgeConstraints):
+class LinkLookupConstraints(EdgeConstraints, frozen=True):
     """Specify which links one side of the search can follow and in which direction."""
 
     edge_direction: EdgeDirection
@@ -105,11 +106,14 @@ class LinkLookupConstraints(EdgeConstraints):
     def permits_reverse_of(self, other: LinkLookupConstraints) -> bool:
         """Whether these rules allow every reversed step allowed by other.
 
-        Both readers must use the same dictionary graph and edge costs. The word
-        form must match, and these field and POS sets must contain the other's.
-        For example, outgoing can reverse incoming, while bidirectional can
-        reverse any direction. This checks what the rules guarantee; it does
-        not scan the graph for additional inclusions that happen to hold.
+        Args:
+            other: Rules for a reader using the same dictionary and edge costs.
+
+        Returns:
+            True if the word form matches, this reader allows all the same
+            sections and parts of speech, and it can follow the reverse direction.
+            For example, an outgoing reader can reverse an incoming reader.
+            This check compares the rules without inspecting individual links.
         """
         return (
             self.lemmatized == other.lemmatized
@@ -125,31 +129,114 @@ class LinkLookupConstraints(EdgeConstraints):
     def from_rules(
         cls, rules: EdgeConstraints, direction: EdgeDirection
     ) -> LinkLookupConstraints:
-        """Retain the game rules and select the provider's configured direction."""
+        """Choose how one side will read the links allowed by the game.
+
+        Args:
+            rules: The word form, sections and parts of speech selected for the race.
+            direction: Which way to follow each permitted link.
+
+        Returns:
+            The same game rules with a direction for this reader.
+        """
+        # A caller can pass rules that already specify a direction. The reader
+        # decides the direction for this side and keeps every other game rule.
         return cls(
-            lemmatized=rules.lemmatized,
-            available_lexical_fields=rules.available_lexical_fields,
-            available_pos=rules.available_pos,
+            **rules.model_dump(exclude={"edge_direction"}),
             edge_direction=direction,
         )
 
 
+type SearchStatus = Literal["exact", "route_found", "unreachable", "incomplete"]
+"""A proved minimum, an upper bound, a proved absence, or an unfinished search."""
+
+
 class RegularSearchResult(BaseModel):
-    """Store the words visited from start to target, including both endpoints."""
+    """A path to the fixed target, or an empty path if the search found none."""
+
+    # A Regular result must reject a second path, even when it comes from cached JSON.
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", use_attribute_docstrings=True
+    )
+
+    mode: ClassVar[GameMode] = GameMode.REGULAR
+    """Use the fixed-target game's cache key for this path format."""
+
+    status: SearchStatus = "route_found"
+    """An exact path is shortest. A route_found path may have a shorter alternative.
+    With no path, unreachable rules out a route and incomplete leaves the question open."""
+    stop_reason: str = "unspecified"
+    """Why search stopped. For example, timeout means it reached its time limit."""
+    graph_id: str | None = None
+    """Version of the dictionary links used for this search, or null when unknown."""
 
     start_path: tuple[str, ...]
     """Words visited from the start. In a regular game the last word is
     the target. In Collide it is the word where the two paths meet.
     Four words represent three moves. A single word represents zero moves."""
 
+    @model_validator(mode="after")
+    def validate_outcome(self) -> Self:
+        """Require a path exactly when the status reports that a route was found.
+
+        Returns:
+            This complete result after validation.
+
+        Raises:
+            ValueError: A success has no path, or a no-route outcome contains one.
+        """
+        has_route = self.status in {"exact", "route_found"}
+        if bool(self.start_path) != has_route:
+            raise ValueError("Route presence must agree with the search outcome.")
+        return self
+
+    @property
+    def distance(self) -> int | None:
+        """Return dictionary moves, excluding the initial word, or None without a route.
+
+        This derived value is not serialized by the route API or persisted in
+        cached route JSON. It counts moves, independently of any weighted search cost.
+        """
+        return len(self.start_path) - 1 if self.start_path else None
+
 
 class CollideSearchResult(RegularSearchResult):
-    """Store outgoing paths from both endpoints to one shared meeting word."""
+    """Two paths ending at the same word, or two empty paths if search found no meeting."""
+
+    mode: ClassVar[GameMode] = GameMode.COLLIDE
+    """Keep these two paths separate from a Regular route between the same words."""
 
     target_path: tuple[str, ...]
-    """Target-to-meeting route in forward traversal order, not reversed.
-    Both paths include their initial words and end at the same word. Combined
-    move count is len(start_path) + len(target_path) - 2."""
+    """Words reached by following clicks from the second word.
+    Both paths include their initial words and end at the same word.
+    For example, two words on each path mean one move on each side, two in total."""
+
+    @model_validator(mode="after")
+    def validate_meeting(self) -> Self:
+        """Require both paths to exist together and end at one shared word.
+
+        Returns:
+            This complete result after checking its two paths.
+
+        Raises:
+            ValueError: Only one path exists, or their meeting words differ.
+        """
+        if bool(self.start_path) != bool(self.target_path):
+            raise ValueError("Collide must contain both paths or neither path.")
+        if self.start_path and self.start_path[-1] != self.target_path[-1]:
+            raise ValueError("Collide paths must end at the same meeting word.")
+        return self
+
+    @property
+    def distance(self) -> int | None:
+        """Return combined moves in both outgoing paths, or None without a meeting.
+
+        Each path includes its initial word, so two one-word paths have distance zero.
+        """
+        return (
+            len(self.start_path) + len(self.target_path) - 2
+            if self.start_path
+            else None
+        )
 
 
 class MeetingResult(BaseModel):
@@ -161,26 +248,83 @@ class MeetingResult(BaseModel):
     from cat, collide_result() keeps both paths ending at animal.
     """
 
-    start_path: tuple[str, ...]
+    model_config = ConfigDict(frozen=True)
+
+    start_path: tuple[str, ...] = Field(min_length=1)
     """Words from the start root through the shared meeting."""
-    target_path: tuple[str, ...]
+    target_path: tuple[str, ...] = Field(min_length=1)
     """Words from the target root through the same meeting."""
     cost: float
     """Sum of edge costs across both paths. Each dictionary move costs one unit."""
 
-    def regular_result(self) -> RegularSearchResult:
-        """Reverse the path from the target and include the meeting word only once.
+    @model_validator(mode="after")
+    def validate_meeting(self) -> Self:
+        """Reject internal meeting paths whose final words differ.
 
-        Also applies to one-way search, whose target path contains just its root.
+        Returns:
+            This meeting after checking the common endpoint.
+
+        Raises:
+            ValueError: The two nonempty paths do not meet at one word.
+        """
+        if self.start_path[-1] != self.target_path[-1]:
+            raise ValueError("Meeting paths must end at the same word.")
+        return self
+
+    def regular_result(
+        self,
+        *,
+        status: SearchStatus = "route_found",
+        stop_reason: str = "unspecified",
+        graph_id: str | None = None,
+    ) -> RegularSearchResult:
+        """Join forward and reverse paths while constructing complete result metadata.
+
+        Args:
+            status: Route outcome supplied by the search's stopping condition; defaults to an unproved route.
+            stop_reason: Reason traversal ended; defaults to unspecified for callers without proof evidence.
+            graph_id: Loaded snapshot identity, or None when unavailable.
+
+        Returns:
+            A Regular result with the target path reversed and the meeting included once.
+            Also supports one-way search, whose target path contains only its root.
+
+        Raises:
+            pydantic.ValidationError: status describes no route despite these meeting paths.
         """
         return RegularSearchResult(
-            start_path=self.start_path + tuple(reversed(self.target_path[:-1]))
+            start_path=self.start_path + tuple(reversed(self.target_path[:-1])),
+            status=status,
+            stop_reason=stop_reason,
+            graph_id=graph_id,
         )
 
-    def collide_result(self) -> CollideSearchResult:
-        """Keep both paths when both readers follow outgoing edges in the game graph."""
+    def collide_result(
+        self,
+        *,
+        status: SearchStatus = "route_found",
+        stop_reason: str = "unspecified",
+        graph_id: str | None = None,
+    ) -> CollideSearchResult:
+        """Construct a complete Collide result without reversing either outgoing path.
+
+        Args:
+            status: Route outcome supplied by the search's stopping condition; defaults to an unproved route.
+            stop_reason: Reason traversal ended; defaults to unspecified without proof evidence.
+            graph_id: Loaded snapshot identity, or None when unavailable.
+
+        Returns:
+            The two paths in their original directions, with the supplied proof metadata.
+
+        Raises:
+            pydantic.ValidationError: status describes no route despite these meeting paths.
+        """
         return CollideSearchResult(
-            start_path=self.start_path, target_path=self.target_path
+            start_path=self.start_path,
+            target_path=self.target_path,
+            status=status,
+            stop_reason=stop_reason,
+            graph_id=graph_id,
         )
 
 
@@ -222,7 +366,16 @@ class SearchPolicies(BaseModel):
     regular: SearchPolicy = Field(default_factory=SearchPolicy)
     """Queue ordering for a fixed destination."""
     collide: CollideSearchPolicy = Field(default_factory=CollideSearchPolicy)
-    """Queue ordering and lane selection for finding a common descendant."""
+    """How to rank paths and pick a side when both sides can move."""
+
+    def for_mode(self, mode: GameMode) -> SearchPolicy:
+        """Return the model's settings for the requested game mode."""
+        match mode:
+            case GameMode.REGULAR:
+                return self.regular
+            case GameMode.COLLIDE:
+                return self.collide
+        assert_never(mode)
 
 
 class SearchAlgorithms(NamedTuple):
@@ -232,3 +385,12 @@ class SearchAlgorithms(NamedTuple):
     """Callable returning a start-to-target route."""
     collide: SearchFunction[CollideSearchResult]
     """Callable returning two outgoing paths to a common word."""
+
+    def for_mode(self, mode: GameMode) -> SearchFunction[RegularSearchResult]:
+        """Select the configured search for a game or benchmark case."""
+        match mode:
+            case GameMode.REGULAR:
+                return self.regular
+            case GameMode.COLLIDE:
+                return self.collide
+        assert_never(mode)

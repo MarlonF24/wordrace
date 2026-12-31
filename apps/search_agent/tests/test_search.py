@@ -13,6 +13,7 @@ import pytest
 from numpy.typing import NDArray
 from pydantic import ValidationError
 
+from search_agent.db import GameMode
 from search_agent.search.contracts import (
     EdgeConstraints,
     EdgeDirection,
@@ -23,6 +24,7 @@ from search_agent.search.generalised_search.algorithm import (
     FrontierSelection,
     GeneralisedShortestPathSearch,
     SearchNodePair,
+    SearchProgress,
 )
 from search_agent.search.generalised_search.contracts import SearchLink, SearchNode
 from search_agent.search.generalised_search.frontier import (
@@ -368,7 +370,10 @@ def test_fixed_target_promises_do_not_bound_collide_solutions() -> None:
             EdgeConstraints(),
         )
         assert [
-            meeting.cost async for meeting in search._meeting_solutions(frontiers)
+            meeting.cost
+            async for meeting in search._meeting_solutions(
+                frontiers, max_expansions=1000, progress=SearchProgress()
+            )
         ] == [9, 4]
         for bound, expected in ((True, ["s"]), (False, ["s", "a", "b"])):
             lookup = InMemoryLinkLookup(
@@ -503,7 +508,7 @@ class DelayedReader(MemoryReader):
 
 
 class DelayedLookup(InMemoryLinkLookup):
-    """Inject suspended reads through the normal lookup binding interface."""
+    """Inject suspended reads through the regular lookup binding interface."""
 
     def bind_constraints(self, rules: EdgeConstraints) -> DelayedReader:
         return DelayedReader(
@@ -755,11 +760,60 @@ def test_forced_admissibility_diagnostic_can_return_a_more_expensive_route() -> 
                 5,
                 estimate,
                 100,
-                "regular",
+                GameMode.REGULAR,
                 10,
                 is_admissible=assumed,
             )
             assert result["success"]
             assert result["length"] == expected
+
+    asyncio.run(check())
+
+
+def test_assessment_distinguishes_proof_from_expansion_limit() -> None:
+    """A returned route and an empty answer both need evidence before claiming exactness."""
+
+    async def check() -> None:
+        """Use a shorter route hidden behind a second expansion to distinguish the outcomes."""
+        lookup = InMemoryLinkLookup(
+            {"s": (SearchLink("t", 5), SearchLink("a")), "a": (SearchLink("t"),)}
+        )
+        engine = GeneralisedShortestPathSearch.one_way(
+            UniformCostScorer(), link_lookup=lookup, max_cost=math.inf
+        )
+
+        # One expansion sees a legal route but cannot exclude the cheaper continuation.
+        route, reason = await engine.assess("s", "t", max_expansions=1)
+        assert route is not None and route.cost == 5
+        assert reason == "expansion_limit"
+        route, reason = await engine.assess("s", "t")
+        assert route is not None and route.cost == 2
+        assert reason in {"proved", "exhausted"}
+
+        # The same missing path is unknown with no budget and unreachable after exhaustion.
+        route, reason = await engine.assess("s", "isolated", max_expansions=0)
+        assert route is None and reason == "expansion_limit"
+        route, reason = await engine.assess("s", "isolated")
+        assert route is None and reason == "exhausted"
+
+    asyncio.run(check())
+
+
+def test_assessment_retains_timeout_evidence_with_an_incumbent() -> None:
+    """A legal route surviving expiry must not acquire an exact-distance label."""
+
+    async def check() -> None:
+        engine = GeneralisedShortestPathSearch.one_way(
+            DelayedScorer(),
+            link_lookup=InMemoryLinkLookup(
+                {"s": (SearchLink("t", 5), SearchLink("a"))}
+            ),
+            max_cost=math.inf,
+        )
+        route, reason = await engine.assess("s", "t", timeout_seconds=0.02)
+        assert route is not None and route.cost == 5
+        assert reason == "timeout"
+        route, reason = await engine.assess("s", "t", timeout_seconds=0)
+        assert route is None and reason == "timeout"
 
     asyncio.run(check())

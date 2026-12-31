@@ -18,6 +18,7 @@ from search_agent.db import (
     EMBEDDING_DIMENSION,
     NUM_SELECTABLE_LEXICAL_KEYS,
     NUM_WINK_POS_TAGS,
+    GameMode,
     SelectableLexicalKey,
     WinkPosTag,
 )
@@ -26,6 +27,7 @@ from search_agent.search.contracts import (
     EdgeConstraints,
     EdgeDirection,
     LinkLookupConstraints,
+    SearchPolicies,
     SearchPolicy,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.features.assembly import (
@@ -102,6 +104,23 @@ def test_model_families_reject_irrelevant_and_inconsistent_options() -> None:
         MODEL_SETTINGS.validate_python(
             {"architecture": "dense_mlp", "features": {"language": "all"}}
         )
+
+
+def test_saved_search_settings_use_the_same_modes_as_the_game() -> None:
+    """Reject obsolete keys before a model can silently use default settings."""
+    # Each mode has a distinct setting so switching the policies fails the test.
+    policies = SearchPolicies.model_validate(
+        {
+            "regular": {"heuristic_weight": 8},
+            "collide": {"ordering": "uniform_cost"},
+        }
+    )
+    assert policies.for_mode(GameMode.REGULAR).heuristic_weight == 8
+    assert policies.for_mode(GameMode.COLLIDE).ordering == "uniform_cost"
+    assert set(policies.model_dump()) == set(GameMode)
+
+    with pytest.raises(ValidationError, match="normal"):
+        SearchPolicies.model_validate({"normal": {"heuristic_weight": 8}})
 
 
 def test_predictor_uses_injected_providers_and_fetches_target_once() -> None:

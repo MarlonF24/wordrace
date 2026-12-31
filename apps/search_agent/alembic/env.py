@@ -1,3 +1,9 @@
+"""Apply search migrations or print their SQL for inspection.
+
+The search tables live in the search schema. Revision history stays in
+ml.alembic_version so existing installations resume at the correct migration.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -10,53 +16,38 @@ from sqlalchemy.schema import CreateSchema
 
 from alembic import context
 
+from search_agent.db.search import SEARCH_SCHEMA_NAME, SearchBase
 from search_agent.environment import ENV
-from search_agent.db.ML.schema import ML_SCHEMA_NAME, MLBase
 
-# this is the Alembic Config object, which provides
-# access to the values within the .ini file in use.
 config = context.config
-
-# Interpret the config file for Python logging.
-# This line sets up loggers basically.
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# add your model's MetaData object here
-# for 'autogenerate' support
-# from myapp import mymodel
-# target_metadata = mymodel.Base.metadata
-target_metadata = MLBase.metadata
-
-# other values from the config, defined by the needs of env.py,
-# can be acquired:
-# my_important_option = config.get_main_option("my_important_option")
-# ... etc.
+MIGRATION_LEDGER_SCHEMA = "ml"
+target_metadata = SearchBase.metadata
 
 
 def include_name(name, type_, parent_names):
+    """Limit autogeneration to the tables this service manages.
+
+    Args:
+        name: Database object under inspection.
+        type_: Alembic's object kind, such as schema or table.
+        parent_names: Names of the enclosing objects, including the full table name.
+
+    Returns:
+        Whether Alembic should compare this object with the model definitions.
+        Web migrations manage the dictionary and player tables separately.
+    """
     if type_ == "schema":
-        # Only include the ML schema
-        return name == ML_SCHEMA_NAME
-    elif type_ == "table":
-        # Only include tables present in our metadata
+        return name == SEARCH_SCHEMA_NAME
+    if type_ == "table":
         return parent_names.get("schema_qualified_table_name") in target_metadata.tables
-    else:
-        return True
+    return True
 
 
 def run_migrations_offline() -> None:
-    """Run migrations in 'offline' mode.
-
-    This configures the context with just a URL
-    and not an Engine, though an Engine is acceptable
-    here as well.  By skipping the Engine creation
-    we don't even need a DBAPI to be available.
-
-    Calls to context.execute() here emit the given string to the
-    script output.
-
-    """
+    """Write SQL for the configured database dialect without connecting to PostgreSQL."""
     url = config.get_main_option("sqlalchemy.url", ENV.database_url())
     context.configure(
         url=url,
@@ -65,7 +56,7 @@ def run_migrations_offline() -> None:
         dialect_opts={"paramstyle": "named"},
         include_schemas=True,
         include_name=include_name,
-        version_table_schema=ML_SCHEMA_NAME,
+        version_table_schema=MIGRATION_LEDGER_SCHEMA,
     )
 
     with context.begin_transaction():
@@ -73,16 +64,22 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
+    """Apply the requested revisions using Alembic's open PostgreSQL connection.
+
+    Args:
+        connection: Connection with permission to create the revision schema
+            on first use and to apply the selected changes.
+    """
     # Alembic needs its schema before it can create the schema-qualified version table.
     with connection.begin():
-        connection.execute(CreateSchema(ML_SCHEMA_NAME, if_not_exists=True))
+        connection.execute(CreateSchema(MIGRATION_LEDGER_SCHEMA, if_not_exists=True))
 
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
         include_schemas=True,
         include_name=include_name,
-        version_table_schema=ML_SCHEMA_NAME,
+        version_table_schema=MIGRATION_LEDGER_SCHEMA,
     )
 
     with context.begin_transaction():
@@ -90,10 +87,7 @@ def do_run_migrations(connection: Connection) -> None:
 
 
 async def run_async_migrations() -> None:
-    """In this scenario we need to create an Engine
-    and associate a connection with the context.
-
-    """
+    """Open one migration connection and release it even when a revision fails."""
     section = config.get_section(config.config_ini_section, {})
     if not section.get("sqlalchemy.url"):
         section["sqlalchemy.url"] = ENV.database_url()
@@ -104,19 +98,15 @@ async def run_async_migrations() -> None:
         poolclass=pool.NullPool,
     )
 
-    async with connectable.connect() as connection:
-        await connection.run_sync(do_run_migrations)
-
-    await connectable.dispose()
-
-
-def run_migrations_online() -> None:
-    """Run migrations in 'online' mode."""
-
-    asyncio.run(run_async_migrations())
+    # Alembic's migration callbacks run synchronously on this connection.
+    try:
+        async with connectable.connect() as connection:
+            await connection.run_sync(do_run_migrations)
+    finally:
+        await connectable.dispose()
 
 
 if context.is_offline_mode():
     run_migrations_offline()
 else:
-    run_migrations_online()
+    asyncio.run(run_async_migrations())

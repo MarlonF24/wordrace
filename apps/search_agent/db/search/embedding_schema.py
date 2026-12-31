@@ -20,24 +20,18 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.engine import AdaptedConnection
-from sqlalchemy.ext.asyncio import AsyncAttrs
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column
 
 from ..generated.dictionary import Words
+from .schema import SEARCH_SCHEMA_NAME, SearchBase
 
-ML_SCHEMA_NAME = "ml"
-"""PostgreSQL schema containing semantic-vector tables."""
 EMBEDDINGS_INDEX_NAME = "idx_embeddings_embedding"
-"""Database index name used for approximate cosine-neighbor lookup."""
+"""Database index used for approximate cosine-neighbor lookup."""
 EMBEDDING_DIMENSION = 384
 """Number of float32 values in each stored language embedding."""
 
 
-class MLBase(DeclarativeBase, AsyncAttrs):
-    """Provide SQLAlchemy metadata for semantic-vector tables in the ml schema."""
-
-
-class Embeddings(MLBase):
+class Embeddings(SearchBase):
     """Associate one dictionary vocabulary key with its semantic vector."""
 
     __tablename__ = "embeddings"
@@ -50,7 +44,7 @@ class Embeddings(MLBase):
             postgresql_with={"m": 16, "ef_construction": 64},
             postgresql_ops={"embedding": "vector_cosine_ops"},
         ),
-        {"schema": ML_SCHEMA_NAME},
+        {"schema": SEARCH_SCHEMA_NAME},
     )
 
     word: Mapped[str] = mapped_column(TEXT, primary_key=True)
@@ -63,7 +57,7 @@ class Embeddings(MLBase):
     vector directly."""
 
 
-@event.listens_for(MLBase.metadata, "before_create")
+@event.listens_for(SearchBase.metadata, "before_create")
 def create_vector_extension(
     target: MetaData, connection: Connection, **kwargs: object
 ) -> None:
@@ -73,7 +67,7 @@ def create_vector_extension(
     absent. target and kwargs are SQLAlchemy event metadata and are unused.
     """
     del target, kwargs
-    connection.execute(text(f"CREATE SCHEMA IF NOT EXISTS {ML_SCHEMA_NAME}"))
+    connection.execute(text(f"CREATE SCHEMA IF NOT EXISTS {SEARCH_SCHEMA_NAME}"))
     connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
 
 

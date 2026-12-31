@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
@@ -15,7 +16,23 @@ from sqlalchemy import Table
 pytest.importorskip("sentence_transformers")
 
 from search_agent.db import EMBEDDING_DIMENSION, EMBEDDINGS_INDEX_NAME, Embeddings
-from search_agent.db.ML import seed_embeddings as seeding
+from search_agent.db.search import embedding_queries
+from search_agent.db.search import seed_embeddings as seeding
+
+
+def test_empty_embedding_table_does_not_cache_an_invalid_mean() -> None:
+    """A later load must be visible after a request finds an empty table."""
+    session = MagicMock()
+    result = MagicMock()
+    session.execute = AsyncMock(return_value=result)
+    result.scalars.return_value.all.side_effect = [[], [[2.0, 4.0], [4.0, 8.0]]]
+
+    # Reuse the same limit for both requests so a bad cached value would mask the new data.
+    with patch.object(embedding_queries, "_GLOBAL_MEAN_CACHE", new_callable=dict):
+        with pytest.raises(ValueError, match="no word vectors"):
+            asyncio.run(embedding_queries.get_global_embedding_mean(session))
+        mean = asyncio.run(embedding_queries.get_global_embedding_mean(session))
+        np.testing.assert_array_equal(mean, [3.0, 6.0])
 
 
 @pytest.mark.parametrize("populated", [False, True])

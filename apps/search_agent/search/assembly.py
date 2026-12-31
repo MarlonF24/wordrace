@@ -16,10 +16,13 @@ from functools import partial
 from pathlib import Path
 
 from search_agent.search.contracts import (
+    CollideSearchResult,
     EdgeConstraints,
     MeetingResult,
+    RegularSearchResult,
     SearchAlgorithms,
     SearchFunction,
+    SearchStatus,
 )
 from search_agent.search.generalised_search.algorithm import (
     GeneralisedShortestPathSearch,
@@ -38,7 +41,16 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.heuristic 
 def convert_search_result[TSource, TDestination](
     search: SearchFunction[TSource], convert: Callable[[TSource], TDestination]
 ) -> SearchFunction[TDestination]:
-    """Apply convert to a route when search finds one. Pass through None and errors."""
+    """Present a search result in the form a caller needs.
+
+    Args:
+        search: Find a route for the supplied words and rules.
+        convert: Turn a successful result into the desired representation.
+            For example, a regular race joins the two paths at their meeting word.
+
+    Returns:
+        A function that accepts the same inputs and converts each route it finds.
+        It returns None when search finds nothing and lets errors reach the caller."""
 
     async def converted(
         start: str, target: str, constraints: EdgeConstraints
@@ -53,11 +65,21 @@ def convert_search_result[TSource, TDestination](
 def build_array_search(
     array_graph: ArrayGraph, *, max_expansions: int, timeout_seconds: float
 ) -> SearchAlgorithms:
-    """Use one saved graph for both modes. Each search gets its own limits.
+    """Use one saved dictionary graph for both game modes.
 
-    max_expansions counts words whose links we read across both sides.
-    timeout_seconds limits exploration after the two sides are ready.
+    Args:
+        array_graph: Links in both directions, with the rules for each click.
+        max_expansions: Words whose links each search may read across both sides.
+        timeout_seconds: Seconds each search can spend after preparing both sides.
+
+    Returns:
+        Two functions that report paths, why search stopped and the graph ID.
+        Even when neither side finds a route the caller can tell whether search
+        ran out of time or ruled out every route.
     """
+    # Both functions search the same files for their entire lifetime.
+    graph_id = array_graph.identity.snapshot_id
+
     # A click from A to B also tells us A is a possible step before B.
     regular = GeneralisedShortestPathSearch.bidirectional_uniform_cost(
         array_graph.outgoing,
@@ -74,36 +96,114 @@ def build_array_search(
         max_cost=math.inf,
     )
 
-    # Apply the same limits in both modes and return the paths each mode needs.
-    return SearchAlgorithms(
-        convert_search_result(
-            partial(
-                regular.search,
-                max_expansions=max_expansions,
-                timeout_seconds=timeout_seconds,
-            ),
-            MeetingResult.regular_result,
-        ),
-        convert_search_result(
-            partial(
-                collide.search,
-                max_expansions=max_expansions,
-                timeout_seconds=timeout_seconds,
-            ),
-            MeetingResult.collide_result,
-        ),
-    )
+    async def regular_result(
+        start: str, target: str, constraints: EdgeConstraints
+    ) -> RegularSearchResult:
+        """Find a route by following clicks from the start and tracing them back from the target.
+
+        Args:
+            start: Lowercase word from which the player can click.
+            target: Fixed destination word.
+            constraints: Legal-link rules shared by both search directions.
+
+        Returns:
+            One path in click order. If it is empty, the status tells the caller why.
+        """
+        meeting, reason = await regular.assess(
+            start, target, constraints, max_expansions, timeout_seconds=timeout_seconds
+        )
+
+        # A missing route still needs a status so callers know whether to retry.
+        status = _assessment_status(meeting, reason)
+        if meeting is None:
+            return RegularSearchResult(
+                start_path=(),
+                status=status,
+                stop_reason=reason,
+                graph_id=graph_id,
+            )
+        return meeting.regular_result(
+            status=status, stop_reason=reason, graph_id=graph_id
+        )
+
+    async def collide_result(
+        start: str, target: str, constraints: EdgeConstraints
+    ) -> CollideSearchResult:
+        """Find a word the player can reach by clicking from either side.
+
+        Args:
+            start: Current word on the first side.
+            target: Current word on the second side.
+            constraints: Legal-link rules applied to both lanes.
+
+        Returns:
+            Two paths to the same word. If both are empty, the status explains why.
+        """
+        meeting, reason = await collide.assess(
+            start, target, constraints, max_expansions, timeout_seconds=timeout_seconds
+        )
+
+        # A missing route still needs a status so callers know whether to retry.
+        status = _assessment_status(meeting, reason)
+        if meeting is None:
+            return CollideSearchResult(
+                start_path=(),
+                target_path=(),
+                status=status,
+                stop_reason=reason,
+                graph_id=graph_id,
+            )
+        return meeting.collide_result(
+            status=status, stop_reason=reason, graph_id=graph_id
+        )
+
+    return SearchAlgorithms(regular_result, collide_result)
+
+
+def _assessment_status(meeting: MeetingResult | None, reason: str) -> SearchStatus:
+    """Decide what the search established about the shortest route.
+
+    Args:
+        meeting: Best route meeting, or None when search found no route.
+        reason: Why search stopped. Only proved and exhausted rule out a better route.
+
+    Returns:
+        With a route, exact or route_found. Without one, unreachable or incomplete.
+    """
+    proved = reason in {"proved", "exhausted"}
+    if meeting is not None:
+        return "exact" if proved else "route_found"
+    return "unreachable" if proved else "incomplete"
 
 
 def build_database_search(
     *, max_expansions: int, timeout_seconds: float
 ) -> SearchAlgorithms:
-    """Use live outgoing links with a session scoped to each complete operation."""
+    """Follow clicks by reading the live dictionary in PostgreSQL.
+
+    Args:
+        max_expansions: Total words whose links each search may read.
+        timeout_seconds: Seconds allowed for search after setup.
+
+    Returns:
+        Regular and Collide searches. Each opens its own database session,
+        releases it on completion or cancellation and returns None if it finds no route.
+    """
 
     async def search_meeting(
         start: str, target: str, constraints: EdgeConstraints, *, is_collide: bool
     ) -> MeetingResult | None:
-        """Keep the session open until traversal and cancellation cleanup finish."""
+        """Read links in a session that stays open until search finishes or is cancelled.
+
+        Args:
+            start: Word on the first side.
+            target: Fixed destination or starting word on the other side.
+            constraints: Which dictionary links can be followed.
+            is_collide: Allow both sides to move toward a shared word.
+
+        Returns:
+            The best meeting found, or None if no route was found within the limits.
+        """
         from search_agent.db.connections import ASYNC_SESSION_MAKER
         from search_agent.search.generalised_search.link_lookup.database_lookup import (
             DatabaseLinkLookup,
@@ -144,9 +244,19 @@ def build_learned_search(
 ) -> SearchAlgorithms:
     """Load one model and the instructions for using it in both game modes.
 
-    The API and benchmarks use the same CPU setup. Supply link_lookup to
-    follow links from a saved graph. Otherwise search reads them from
-    PostgreSQL. Both setups can query the database for word vectors.
+    Args:
+        manifest_path: JSON file describing the model files and how each
+            mode uses the model's estimates to choose which words to try next.
+        link_lookup: Read links from this graph or, by default, PostgreSQL.
+            Both choices can still query PostgreSQL for word vectors.
+        max_expansions: Total words whose links each search may read.
+        timeout_seconds: Seconds to search after setup, unlimited by default.
+
+    Returns:
+        Two searches sharing one model on the CPU. Each returns a route or
+        None if it found no route within its limits.
+
+    Model loading errors reach the caller before either search is available.
     """
     # Keep the training libraries out of processes that use uniform-cost search.
     import torch
@@ -169,7 +279,17 @@ def build_learned_search(
     async def search_meeting(
         start: str, target: str, constraints: EdgeConstraints, *, is_collide: bool
     ) -> MeetingResult | None:
-        """Keep the session open until the last prediction and link lookup finish."""
+        """Rank paths with the loaded model while the database session is open.
+
+        Args:
+            start: Word on the first side.
+            target: Fixed destination or starting word on the other side.
+            constraints: Which dictionary links can be followed.
+            is_collide: Allow both sides to move toward a shared word.
+
+        Returns:
+            The best meeting found, or None if no route was found within the limits.
+        """
         from search_agent.db.connections import ASYNC_SESSION_MAKER
         from search_agent.search.generalised_search.link_lookup.database_lookup import (
             DatabaseLinkLookup,

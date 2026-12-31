@@ -1,10 +1,9 @@
-"""Generate word vectors on CPU or GPU and COPY them into an empty embedding table.
+"""Fill search.embeddings with one vector for each nonempty dictionary word.
 
-Sentence Transformers performs tokenization, pooling, batching and normalization.
-Every nonempty dictionary vocabulary key is eligible, including multiword terms.
-The entire load, index rebuild and provenance
-comment commit together. Database generation failures roll back the load. Existing vectors are never
-overwritten or mixed with a different generation configuration.
+The model reads the word itself, including multiword terms. PostgreSQL saves
+the vectors, rebuilds the index used to find similar words and records which
+model generated them in a single transaction. If a step fails, the table
+stays as it was before the command.
 """
 
 from __future__ import annotations
@@ -89,15 +88,22 @@ class EmbeddingGeneration(BaseModel):
 
 
 def seed_embeddings(settings: EmbeddingSeedSettings) -> None:
-    """Load one pinned model and atomically seed an empty ml.embeddings table.
+    """Generate word vectors for an empty search.embeddings table.
 
-    Requires dictionary vocabulary, the existing embedding schema and permission
-    to lock the table and rebuild its vector index. Use an offline destination
-    database. Other transactions may wait for this complete load to finish.
-    The table comment records model configuration and package versions for dumps.
-    A failed load can be restarted from the beginning with the same command.
+    Use a database that is offline for maintenance. This operation locks the
+    table until every batch and the new index are ready. If a load fails,
+    correct the problem and rerun the command from the beginning.
+
+    Args:
+        settings: Which model to load, which device to run it on and how
+            many words to read and encode together.
+
+    Raises:
+        ValueError: The table already contains vectors, the model revision
+            is unknown or its output has the wrong size or nonfinite values.
+        TypeError: The database connection does not use the psycopg2 driver.
     """
-    # Resolve mutable Hub names before loading so provenance identifies the actual weights.
+    # A branch can move. Save the exact model revision used for these vectors.
     revision = HfApi().model_info(settings.model_id, revision=settings.revision).sha
     if revision is None:
         raise ValueError("The model repository did not provide a resolved revision.")
@@ -142,11 +148,11 @@ def seed_embeddings(settings: EmbeddingSeedSettings) -> None:
             )
             if connection.scalar(select(Embeddings.word).limit(1)) is not None:
                 raise ValueError(
-                    "Embedding generation requires an empty ml.embeddings table."
+                    "Embedding generation requires an empty search.embeddings table."
                 )
             vector_index.drop(connection)
 
-            # Keyset pagination bounds host memory and avoids increasingly expensive SQL offsets.
+            # Continue after the last word of the previous batch so the full dictionary never has to fit in memory.
             while words := list(
                 connection.scalars(
                     select(Words.word)
