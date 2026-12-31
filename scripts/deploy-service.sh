@@ -4,7 +4,6 @@ set -euo pipefail
 readonly SERVICE_NAME=${1:?Usage: deploy-service.sh SERVICE}
 readonly RUNTIME_ENV_FILE=.env.production
 
-
 if [[ ! -f "$RUNTIME_ENV_FILE" ]]; then
     echo "Missing $(pwd)/$RUNTIME_ENV_FILE; provision it from .env.example first." >&2
     exit 1
@@ -33,11 +32,13 @@ done
 "${compose[@]}" pull "$SERVICE_NAME"
 
 if [[ "$SERVICE_NAME" == "nextjs_app" ]]; then
-    # Keep requests from reading or writing a JSON format while migrations change it.
-    # A failed migration leaves the web app stopped until the operator resolves it.
+    # Both processes write saved games. Stop them before changing the tables
+    # so neither can use the old format. A failed migration leaves both stopped.
+    "${compose[@]}" stop nextjs_evaluations
     "${compose[@]}" stop nextjs_app
     "${compose[@]}" run --rm --no-deps nextjs_migrate
     "${compose[@]}" up -d --wait --wait-timeout 120 --no-deps nextjs_app
+    "${compose[@]}" up -d --no-deps nextjs_evaluations
     "${compose[@]}" up -d --no-deps caddy
 else
     "${compose[@]}" run --rm --no-deps search_agent_migrate

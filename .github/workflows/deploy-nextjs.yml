@@ -8,7 +8,7 @@ on:
       - docker-compose.yml
       - Caddyfile
       - scripts/deploy-service.sh
-      - scripts/render-runtime-config.py
+      - scripts/runtime_config.py
       - .github/workflows/deploy-nextjs.yml
   workflow_dispatch:
 
@@ -35,8 +35,7 @@ jobs:
         env:
           RUNTIME_ENV_JSON: ${{ vars.NEXTJS_RUNTIME_ENV }}
         run: |
-          runtime_config_path=$(python3 scripts/render-runtime-config.py nextjs_app)
-          printf 'path=%s\n' "$runtime_config_path" >> "$GITHUB_OUTPUT"
+          python3 scripts/runtime_config.py nextjs_app >> "$GITHUB_OUTPUT"
 
       - name: Set image names
         run: |

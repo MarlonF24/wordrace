@@ -1,8 +1,7 @@
-"""Check generic runtime rendering and deployment-file selection without a server."""
+"""Check which settings reach each container and when deployments apply migrations."""
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import subprocess
@@ -11,13 +10,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts import runtime_config
+
 REPOSITORY = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location(
-    "runtime_config", REPOSITORY / "scripts/render-runtime-config.py"
-)
-assert spec is not None and spec.loader is not None
-runtime_config = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(runtime_config)
 
 
 class RuntimeConfigurationTests(unittest.TestCase):
@@ -29,11 +24,11 @@ class RuntimeConfigurationTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as directory,
             patch.object(runtime_config, "RUNTIME_CONFIG_DIRECTORY", Path(directory)),
         ):
-            output = runtime_config.render_runtime_config(
+            output, _ = runtime_config.render_runtime_config(
                 "search_agent_app",
                 json.dumps(
                     {
-                        "SEARCH_ALGORITHM": "learned",
+                        "SEARCH_ALGORITHM": "uniform_cost",
                         "NEW_SETTING": 17,
                         "ENABLED": False,
                         "TEXT": (
@@ -62,16 +57,74 @@ class RuntimeConfigurationTests(unittest.TestCase):
                 {},
             )
 
-    def test_invalid_input_is_rejected_without_overwriting_a_valid_file(self) -> None:
-        """Reject invalid keys/values before replacing a valid configuration."""
+    def test_only_learned_search_mounts_the_pinned_release(self) -> None:
+        """Switching back to uniform cost must also remove the model mount."""
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(runtime_config, "RUNTIME_CONFIG_DIRECTORY", Path(directory)),
         ):
-            output = runtime_config.render_runtime_config(
+            service = "search_agent_app"
+            learned = '{"SEARCH_ALGORITHM":"learned"}'
+            revision = "a" * 40
+
+            # A mutable tag could load different weights after a later deployment.
+            with self.assertRaisesRegex(ValueError, "SEARCH_MODEL_REVISION"):
+                runtime_config.render_runtime_config(
+                    service, learned, model_revision="main"
+                )
+
+            # The manifest and the tables it refers to must share one read-only directory.
+            output, model_dir = runtime_config.render_runtime_config(
+                service, learned, model_revision=revision
+            )
+            settings = json.loads(output.read_text())["services"][service]
+            self.assertEqual(model_dir, Path(directory) / "models" / revision)
+            (mount,) = settings["volumes"]
+            self.assertEqual(mount["source"], str(model_dir / "serving"))
+            self.assertEqual(mount["target"], "/model")
+            self.assertTrue(mount["read_only"])
+            self.assertEqual(
+                settings["environment"]["SEARCH_MODEL_PATH"], "/model/serving.json"
+            )
+
+            # A configured candidate must have no effect on a uniform-cost deployment.
+            runtime_config.render_runtime_config(
+                service, '{"SEARCH_ALGORITHM":"uniform_cost"}', model_revision=revision
+            )
+            settings = json.loads(output.read_text())["services"][service]
+            self.assertNotIn("volumes", settings)
+            self.assertNotIn("SEARCH_MODEL_PATH", settings["environment"])
+
+    def test_web_and_worker_receive_identical_runtime_settings(self) -> None:
+        """The worker must certify the same dictionary and use the same database as the app."""
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(runtime_config, "RUNTIME_CONFIG_DIRECTORY", Path(directory)),
+        ):
+            output, _ = runtime_config.render_runtime_config(
+                "nextjs_app", '{"DICTIONARY_GRAPH_ID": "snapshot"}'
+            )
+            services = json.loads(output.read_text())["services"]
+            self.assertEqual(services["nextjs_app"], services["nextjs_evaluations"])
+
+    def test_invalid_input_is_rejected_without_overwriting_a_valid_file(self) -> None:
+        """Keep the previous Compose file when a setting is invalid."""
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(runtime_config, "RUNTIME_CONFIG_DIRECTORY", Path(directory)),
+        ):
+            output, _ = runtime_config.render_runtime_config(
                 "nextjs_app", '{"KEEP": "value"}'
             )
             original = output.read_text()
+
+            # Only the web deployment configures the worker. A standalone worker
+            # override would leave two files competing to set its environment.
+            with self.assertRaises(ValueError):
+                runtime_config.render_runtime_config("nextjs_evaluations", "{}")
+            self.assertEqual(list(Path(directory).iterdir()), [output])
+
+            # A bad update must leave the working settings available for the next run.
             for invalid in (
                 "[]",
                 '{"BAD-KEY": "x"}',
@@ -87,11 +140,14 @@ class RuntimeConfigurationTests(unittest.TestCase):
     def test_deployment_loads_persisted_overrides_for_both_services(self) -> None:
         """Verify Compose arguments using a recording Docker executable."""
         with tempfile.TemporaryDirectory() as directory:
+            # Stand in for a server where both workflows have already saved settings.
             root = Path(directory)
             (root / ".env.production").write_text("DB_NAME=wordrace\n")
             (root / ".runtime").mkdir()
             for service in ("nextjs_app", "search_agent_app"):
                 (root / ".runtime" / f"{service}.compose.json").write_text("{}")
+
+            # Record what the shell script asks Docker to run, without starting containers.
             docker = root / "docker"
             docker.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$DOCKER_RECORD"\n')
             docker.chmod(0o755)
@@ -106,6 +162,8 @@ class RuntimeConfigurationTests(unittest.TestCase):
                     env=environment,
                     check=True,
                 )
+
+            # Either workflow needs both files so shared services see a consistent configuration.
             calls = (root / "calls").read_text().splitlines()
             for call in calls:
                 if call.startswith("compose "):
@@ -113,6 +171,11 @@ class RuntimeConfigurationTests(unittest.TestCase):
                     self.assertIn("--file .runtime/search_agent_app.compose.json", call)
             self.assertTrue(any("--no-deps nextjs_app" in call for call in calls))
             self.assertTrue(any("--no-deps search_agent_app" in call for call in calls))
+
+            self.assertTrue(any("stop nextjs_evaluations" in call for call in calls))
+            self.assertTrue(
+                any("--no-deps nextjs_evaluations" in call for call in calls)
+            )
 
             # A format-changing migration must finish before the new web process starts.
             stop_web = next(

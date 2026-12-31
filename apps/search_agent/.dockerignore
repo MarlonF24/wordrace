@@ -8,7 +8,7 @@
 .ruff_cache/
 **/*.dump
 search/benchmark_results/
-search/generalised_search/scoring/heuristic/learned/artifacts/datasets/
+search/generalised_search/scoring/heuristic/learned/artifacts/
 tests/
 search/generalised_search/scoring/heuristic/learned/runs/
 search/graph/data/

@@ -15,6 +15,10 @@ x-nextjs-environment: &nextjs-environment
   <<: *database-environment
   DATA_SCHEMA: ${DATA_SCHEMA:-public}
   DICT_SCHEMA: ${DICT_SCHEMA:-dictionary}
+  DICTIONARY_GRAPH_ID: ${DICTIONARY_GRAPH_ID:-}
+  SEARCH_AGENT_URL: http://search_agent_app:${SEARCH_AGENT_PORT:-8000}
+  ML_SEARCH_TIMEOUT_SECONDS: ${ML_SEARCH_TIMEOUT_SECONDS:-10}
+  VERIFICATION_REQUEST_TIMEOUT_SECONDS: ${VERIFICATION_REQUEST_TIMEOUT_SECONDS:-40}
 
 services:
   db:
@@ -56,8 +60,6 @@ services:
       PORT: 3000
       SITE_URL: https://${DOMAIN:?Missing DOMAIN environment variable}
       PLAYER_COOKIE_MAX_AGE_DAYS: ${PLAYER_COOKIE_MAX_AGE_DAYS:-400}
-      ML_SEARCH_TIMEOUT_SECONDS: ${ML_SEARCH_TIMEOUT_SECONDS:-10}
-      SEARCH_AGENT_URL: http://search_agent_app:${SEARCH_AGENT_PORT:-8000}
     depends_on:
       nextjs_migrate:
         condition: service_completed_successfully
@@ -73,6 +75,17 @@ services:
       timeout: 5s
       retries: 6
       start_period: 20s
+
+  nextjs_evaluations:
+    image: ${NEXTJS_APP_IMAGE:?Missing NEXTJS_APP_IMAGE environment variable}
+    restart: unless-stopped
+    environment: *nextjs-environment
+    depends_on:
+      nextjs_migrate:
+        condition: service_completed_successfully
+      search_agent_app:
+        condition: service_healthy
+    command: ["bun", "/app/dist/evaluation-worker.mjs"]
 
   search_agent_migrate:
     image: ${SEARCH_AGENT_APP_IMAGE:?Missing SEARCH_AGENT_APP_IMAGE environment variable}
@@ -94,6 +107,8 @@ services:
       SEARCH_GRAPH_DIR: ${SEARCH_GRAPH_DIR:-/app/search_agent/search/graph/compact}
       SEARCH_MAX_EXPANSIONS: ${SEARCH_MAX_EXPANSIONS:-500}
       SEARCH_TIMEOUT_SECONDS: ${SEARCH_TIMEOUT_SECONDS:-2}
+      VERIFICATION_MAX_EXPANSIONS: ${VERIFICATION_MAX_EXPANSIONS:-50000}
+      VERIFICATION_TIMEOUT_SECONDS: ${VERIFICATION_TIMEOUT_SECONDS:-30}
       SEARCH_MODEL_PATH: ${SEARCH_MODEL_PATH:-/app/search_agent/search/generalised_search/scoring/heuristic/learned/artifacts/models/serving/serving.json}
       MAX_FILTERED_GRAPH_CACHE_SIZE: ${MAX_FILTERED_GRAPH_CACHE_SIZE:-4}
     depends_on:

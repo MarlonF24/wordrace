@@ -20,8 +20,7 @@ files in the image. Keep the corresponding raw export for analysis.
 
 For a **new database**, also prepare a dump of the web dictionary. The
 embeddings dump is for models that use language vectors. The default
-search works without a model or embeddings. A separate Model repository
-may contain experimental weights such as `best_CostApproximation.pt`.
+search works without a model or embeddings. For learned search, [publish a complete model release](#check-or-deploy-a-trained-model).
 
 Use a new tag for each release. Record the full commit ID so you can
 reproduce a build even if a tag moves.
@@ -46,7 +45,7 @@ pg_dump \
   --dbname="$WORDRACE_DATABASE_URL" \
   --data-only \
   --format=custom \
-  --table=ml.embeddings \
+  --table=search.embeddings \
   --file=apps/search_agent/ml_embeddings.dump
 ```
 
@@ -124,6 +123,21 @@ uvx --from huggingface-hub hf download OWNER/wordrace-data \
 
 **Use an empty database.** Start PostgreSQL and make sure the application images are available before running the commands below. Each migration creates the tables needed by the next restore. Duplicate rows make the restore fail.
 
+If you plan to restore word vectors, check the table name inside the archive
+before loading any rows. From `~/wordrace` with PostgreSQL running, check for
+`TABLE DATA search embeddings` in the output.
+
+```bash
+# List the archive contents without changing the database.
+docker compose --env-file .env.production --file docker-compose.yml \
+  exec -T db pg_restore --list < bootstrap/database/ml_embeddings.dump
+```
+
+An older dump may list `ml embeddings`. The new migrations create
+`search.embeddings`. Renaming the dump file does not change the table name it
+contains. Export the vectors again from a migrated database before restoring them.
+For the default search you can omit the vector restore. Still run both migrations.
+
 Restore the dictionary first because each stored word vector references a word in `dictionary.words`. If a later step fails, the earlier restore has already committed. Inspect the database before retrying.
 
 ```bash
@@ -149,6 +163,12 @@ Back up PostgreSQL independently. These dumps contain dictionary data and word v
 
 ## Production deployment
 
+**Upgrading an existing database to race records clears saved games and
+moves once.** The old histories cannot establish whether each move was legal
+or which side moved first when Collide timestamps tie. The `race_records`
+migration keeps players, dictionary entries and word vectors. Back up
+`games` and `game_player_link` before deploying if you want to keep a copy.
+
 ### Prepare the first deployment
 
 1. Install Docker with the Compose plugin on the Oracle host. Create
@@ -171,19 +191,77 @@ deployment files can start both workflows. Each workflow updates its own
 `main` tag. Keep the commit-specific image tags for manual rollback.
 
 - [Web deployment](../.github/workflows/deploy-nextjs.yml) stops the web
-  app before applying migrations. **Players cannot use the site during
-  this step.** If migration fails the app stays stopped for inspection.
-  On success the script starts the new image and ensures Caddy is running.
+  app and its evaluation worker before applying migrations. **Players cannot use the site during
+  this step.** If migration fails, both processes stay stopped for inspection.
+  On success the script starts the web app, waits for it to respond, then
+  starts the worker and ensures Caddy is running.
 - [Search deployment](../.github/workflows/deploy-search-agent.yml) runs
   Alembic and replaces the search service. The web app stays up.
 
+### Deploy race records
+
+Deploy both applications from the same commit. The workflows run one at
+a time. Until both finish, a hint request can fail because the new web
+app calls `/distance` and uses `regular` for games with a fixed target.
+
+The web migration creates the evaluation and position tables. Each game
+now requires a starting evaluation. The search migration moves word vectors
+and creates the cache. Neither workflow exports a dictionary or decides
+which graph matches it. Before starting games, follow
+[Enable verified distances](exploration.md#enable-verified-distances) and
+set `DICTIONARY_GRAPH_ID` in `NEXTJS_RUNTIME_ENV`.
+
+After deployment, try hints in Regular and Collide. Open the review for
+a completed race. With uniform-cost search and a matching graph, the
+worker can verify the minimum and compare it with the player's moves.
+
+### Check or deploy a trained model
+
+Keep `SEARCH_ALGORITHM` set to `uniform_cost` in `SEARCH_AGENT_RUNTIME_ENV`
+for normal operation. You can check a candidate without switching the site.
+
+1. Choose one trusted [training output](../apps/search_agent/search/generalised_search/scoring/heuristic/learned/EXPERIMENTS.md).
+   Upload the complete serving directory to `serving/` in a private Hugging Face
+   **Model** repository. It must include `serving.json` (format 3), `graph.json`,
+   `nodes.parquet`, the model and all referenced tables. A weights file alone
+   cannot tell the service how to calculate the inputs. Only load models from
+   a trusted publisher because loading a Joblib file can execute code.
+2. In GitHub's `production` environment, set `SEARCH_MODEL_REPOSITORY` to
+   the repository name including the owner and `SEARCH_MODEL_REVISION` to
+   the full 40-character commit ID. Give `HF_TOKEN` read access to both
+   the model and the graph dataset. Leave `SEARCH_MODEL_PATH` out of the
+   runtime settings. The workflow supplies it.
+3. In **Actions → Deploy search agent → Run workflow**, select
+   **Load the pinned model on ARM without publishing or deploying**.
+   The runner builds the ARM image, downloads the model separately and
+   opens it through the same read-only mount as production. Look for
+   “Loaded the model and its input tables for both game modes.” This run
+   skips publishing and server access. It does not check the live database
+   or measure search quality.
+4. Before switching, confirm the model uses the playable dictionary and
+   that `search.embeddings` contains the vectors used in training if the
+   model needs them. Test both modes and held-out rules. Learned search
+   can supply hints but cannot certify public distance records.
+5. To switch, set `SEARCH_ALGORITHM` to `learned` in `SEARCH_AGENT_RUNTIME_ENV`.
+   Run the search workflow with the check-only option **off**. After
+   validating the model, the workflow copies it under
+   `.runtime/models/<commit>/serving` on the host. The service reads it
+   from `/model`. Allow enough disk space for the new and previous releases.
+   A failed download or load stops the workflow before it replaces the service.
+
+To return to uniform-cost search, set `SEARCH_ALGORITHM` to `uniform_cost`
+and run the workflow again. That deployment removes the mount. The server
+keeps previously downloaded files until you remove them.
+
 ### Change application settings
 
-Set application runtime settings in the GitHub `production` environment under Settings → Environments → production → Environment variables. Each application has one JSON map:
+In GitHub, open **Settings → Environments → production → Environment variables**.
+Set each of the following variables to a JSON object. The web app and its worker
+share their settings so they agree on the database and dictionary version.
 
 | GitHub variable | Application |
 | --- | --- |
-| `NEXTJS_RUNTIME_ENV` | `nextjs_app` |
+| `NEXTJS_RUNTIME_ENV` | `nextjs_app` and `nextjs_evaluations` |
 | `SEARCH_AGENT_RUNTIME_ENV` | `search_agent_app` |
 
 For example, the search-agent map selects the compact graph explicitly:
@@ -217,7 +295,7 @@ with that name alone has no effect. The workflow replaces that app's
 complete file under `.runtime/` on the server. An empty map clears all
 previous overrides for that app.
 
-[The renderer](../scripts/render-runtime-config.py) preserves literal dollar
+[The renderer](../scripts/runtime_config.py) preserves literal dollar
 signs and shell-like text. [The deployment script](../scripts/deploy-service.sh)
 includes the saved files on every run. Their settings take precedence over
 the base Compose file, including values read from `.env.production`.
@@ -236,6 +314,64 @@ docker compose --env-file .env.production --file docker-compose.yml \
 Omit the second `--file` if the workflow has never created it. Compose
 then uses the base file and `.env.production`. Use `up -d` to recreate a
 container after changing its environment. A restart keeps the old values.
+
+### Check search and worker activity
+
+Run these commands from `~/wordrace` on the production host. They read
+the running services and leave the deployment unchanged.
+
+**How often did search reuse an answer?** Count completed requests in the
+last 24 hours of available logs. This prints totals without displaying
+players' words or solution paths.
+
+```bash
+docker compose --env-file .env.production --file docker-compose.yml \
+  logs --since 24h --no-color --no-log-prefix search_agent_app |
+awk '
+  / search completed: .* source=(cache|solver)\.$/ {
+    total++
+    if ($NF == "source=cache.") hits++
+  }
+  END {
+    if (total) printf "%d of %d completed searches used the cache (%.1f%%)\n", hits, total, 100 * hits / total
+    else print "No completed searches in these logs."
+  }'
+```
+
+For example, 40 cached answers out of 100 completed requests means the
+solver ran 60 times. This includes hints and requests to verify a saved
+race. A solver run also counts when the database was unavailable or the
+algorithm skipped the cache. A web request that reused a saved evaluation
+without calling search never reaches these logs.
+
+An empty result means there were no matching lines in the retained logs.
+Check that the deployed version logs `source=cache` and `source=solver`.
+Replacing the container or rotating its logs can shorten the time covered.
+
+**Is the worker keeping up?** Count the current jobs by status. The query
+uses the default `public` schema. If the deployment sets a different
+`DATA_SCHEMA`, use that schema in the query.
+
+```bash
+docker compose --env-file .env.production --file docker-compose.yml \
+  exec -T db sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+SELECT status, count(*) AS jobs
+FROM public.challenge_evaluations
+GROUP BY status
+ORDER BY status;
+SQL
+```
+
+Several games can share one job. Compare the counts a few minutes apart.
+If `pending` grows or many jobs stay `offline`, check the worker and search
+logs. Search logs may contain solutions, so keep them private.
+
+```bash
+# Inspect recent failures and the current CPU and memory use of each container.
+docker compose --env-file .env.production --file docker-compose.yml \
+  logs --since 10m nextjs_evaluations search_agent_app
+docker compose --env-file .env.production --file docker-compose.yml stats --no-stream
+```
 
 ### Inspect the production database
 
@@ -272,10 +408,18 @@ the custom migration, then apply both with `bun run db:migrate`. Keep the initia
 function migration's schema creation ahead of its function; the initial table
 migration omits the duplicate `CREATE SCHEMA` emitted by the generator.
 
-From `apps/search_agent`, use the project environment to run Alembic. The initial Alembic revision creates the vector extension, embedding table, and
-cosine-neighbor index. It accepts multiword vocabulary keys and contains no graph
-IDs. Create later changes with `alembic revision --autogenerate -m description`
-and inspect the generated SQL operations before applying `alembic upgrade head`.
+Run Alembic from `apps` so it can import the `search_agent` package.
+The [search migration guide](../apps/search_agent/db/search/README.md#apply-or-reverse-the-migration)
+explains how to apply or reverse the move from `ml.embeddings` to `search.embeddings`.
+
+When you change a search table, generate a draft migration against a development
+database that already has the previous revisions. Replace `description` with
+the purpose of the change. Inspect the generated operations before applying them.
+
+```bash
+# Compare the search table definitions with the development database.
+uv run --project search_agent --env-file ../.env alembic -c search_agent/alembic.ini revision --autogenerate -m description
+```
 
 Replacing a migration history is a one-time maintenance operation, separate from
 CD. Validate the new chain on an empty database, back up the existing ledgers, and
@@ -285,3 +429,11 @@ changes. Existing dictionary, vector, player, and game rows can be preserved.
 Never clear migration records and rerun initial table creation against populated
 tables. For a deliberate database rebuild, back up data and restore compatible
 bootstrap dumps after applying the fresh migrations.
+
+## Challenge evaluations
+
+The web image also runs `nextjs_evaluations`, a worker for durable search jobs.
+See [the exploration guide](exploration.md) before setting `DICTIONARY_GRAPH_ID`;
+that setting declares that the compact graph matches the playable dictionary.
+The deployment script stops the worker before web migrations and recreates it
+afterward. Web runtime overrides apply to both processes.

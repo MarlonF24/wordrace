@@ -4,6 +4,6 @@
 dev:
 	./scripts/dev.sh
 
-# Compose starts PostgreSQL and both apps. Caddy is only needed for deployment.
+# Compose starts PostgreSQL, web, search and evaluation processing. Caddy serves deployment traffic.
 docker-dev:
-	docker compose up --build db nextjs_app search_agent_app
+	docker compose up --build db nextjs_app search_agent_app nextjs_evaluations

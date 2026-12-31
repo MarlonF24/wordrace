@@ -14,7 +14,7 @@ to get from one to the other in as few moves as possible.
 Click an underlined word to open its entry. Each click costs one move.
 The same pair of words gives you two different puzzles.
 
-- **Normal** — Start at **dog** and try to reach **cat**. If the definition
+- **Regular** — Start at **dog** and try to reach **cat**. If the definition
   of *dog* mentions *pet*, and *pet* mentions *cat*, you can win in two clicks.
 - **Collide** — Start with both entries open. Move on either side until
   the two words match. In the example below, both definitions mention *pet*.
@@ -44,6 +44,7 @@ using the rules you chose.
 | Play a local race with a small dictionary | [Run the web application](apps/nextjs_app/README.md) |
 | Follow a click from the page to the server | [Game pages and actions](apps/nextjs_app/src/app/README.md) |
 | Understand what gets saved for each player | [Game and dictionary tables](apps/nextjs_app/src/lib/db/README.md) |
+| Browse saved games, verify distances or run the background worker | [Explore records and saved games](docs/exploration.md) |
 | Import entries or change how dictionary text becomes links | [Dictionary processing](apps/nextjs_app/src/lib/db/dictionary/README.md) |
 | Run the search service or understand a route hint | [Search API and algorithms](apps/search_agent/README.md) |
 | Prepare the files the search service reads | [Build a compact graph](apps/search_agent/search/graph/compact/README.md) |
@@ -65,10 +66,10 @@ sometimes called its base form, such as **eat** for **eats**.
    A different label from Wiktionary describes the dictionary entry as a whole.
 3. The web server reads the player's ID from a cookie and checks the game rules.
    The destination must exist and have a selected section, with one exception.
-   In Normal the target only needs to exist because reaching it ends the race.
+   In Regular the target only needs to exist because reaching it ends the race.
    The server saves each successful move. The initial words cost no moves.
 4. PostgreSQL compares the latest word on each side and calculates the move count
-   and elapsed time. In a normal race, the target side keeps its original word.
+   and elapsed time. In a regular race, the target side keeps its original word.
 
 ## How hints work
 
@@ -80,6 +81,12 @@ The default search service reads a saved **graph**. Each word is a point in the
 graph and each possible move is a one-way link. The service filters links using
 the current game rules. It can stop before it finds the shortest route or before
 it finds any route. The game still works if the search service is offline.
+
+The web app asks for the **number of moves**. Search keeps the solution
+paths private. A route of five moves tells you the target is at most five
+moves away on that graph. To show five as the verified minimum, search
+must also rule out shorter routes and the site must confirm that the graph
+matches the dictionary used for play.
 
 ## Environment
 
@@ -106,6 +113,10 @@ search can make the complete request take longer.
 | Limit the graph copies kept by igraph | `MAX_FILTERED_GRAPH_CACHE_SIZE`, by default 4. Each copy holds the links allowed by one set of rules. |
 
 ## Run the game with route hints
+
+**Upgrading a database from before race records clears saved games and
+moves once.** Back them up before running migrations if you want to keep
+a copy. The dictionary and player IDs remain in place.
 
 Choose `make dev` to run the apps on your computer or `make docker-dev` to
 run them in containers. Both apply database migrations and start the web app

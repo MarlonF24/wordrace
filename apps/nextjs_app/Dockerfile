@@ -36,6 +36,8 @@ RUN bun build ./src/lib/db/migrate.ts \
     --format esm \
     --external tydantic-settings
 
+RUN bun build ./src/lib/db/data/evaluation-worker.ts --outfile ./dist/evaluation-worker.mjs --target bun --format esm --external tydantic-settings
+
 RUN bun build ./src/lib/db/dictionary/seed.ts --outfile ./dist/dictionary.mjs --target bun --format esm --external tydantic-settings
 
 FROM base AS runtime

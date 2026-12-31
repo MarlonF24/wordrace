@@ -1,9 +1,10 @@
 # Find routes between dictionary words
 
-The WordRace web app asks this service for a route from the player's
-current position. Each click costs one move. The default service reads
-a saved copy of the dictionary links and tries the cheapest paths first.
-It needs neither a trained model nor a live database connection.
+The WordRace web app asks how many moves remain from the player's current
+position. The default algorithm tries the cheapest paths first on a saved
+copy of the dictionary links. It can search without a trained model.
+It also checks PostgreSQL for previously verified answers. If that lookup
+fails, the service logs the failure and runs the search.
 
 ## Start the API
 
@@ -38,30 +39,32 @@ contains cat and dog. A different dictionary can give different routes.
 # Allow nouns in definitions. Follow the spelling shown in the text.
 request='{"start":"dog","target":"cat","constraints":{"lemmatized":false,"available_lexical_fields":["glosses"],"available_pos":["NOUN"]}}'
 
-# In a normal race, follow clicks all the way to cat.
+# Ask for a hint as the web app does. The default mode is Regular.
+curl --json "$request" http://127.0.0.1:8000/distance
+
+# In a regular race, follow clicks all the way to cat.
 curl --json "$request" http://127.0.0.1:8000/search
 
 # In Collide, follow clicks from both ends until the words match.
 curl --json "$request" http://127.0.0.1:8000/collide-search
 ```
 
-The first response gives one path. Three words mean two moves.
+For this example, `/distance` reports two moves. It also tells you whether
+search ruled out shorter routes, why it stopped and which graph it used.
+See [how to read a search response](api/README.md) for all four outcomes.
 
-```json
-{"start_path":["dog","pet","cat"]}
-```
+The two route endpoints include the same outcome, stopping reason and
+graph ID. Here are just the path fields from those responses.
 
-The second gives two paths. Count one move from dog and one from cat.
-Both lists include pet because that is where the paths meet.
-
-```json
-{"start_path":["dog","pet"],"target_path":["cat","pet"]}
-```
+| Endpoint | `start_path` | `target_path` | Move count |
+| --- | --- | --- | --- |
+| `/search` | dog → pet → cat | Omitted | 2 on one side |
+| `/collide-search` | dog → pet | cat → pet | 1 + 1 = 2 |
 
 Change `NOUN` to `VERB`. Neither definition now supplies a legal move.
-Both endpoints return **HTTP 404** when the search ends without a route.
-On a larger dictionary, a time or work limit can produce the same answer
-even when a route exists. A server error has a different status.
+The default search can exhaust the possibilities and return `unreachable`.
+A search that stops early without a route returns `incomplete`. Both
+outcomes use **HTTP 200** with a null distance or empty paths.
 
 ### What the rules mean
 
@@ -125,9 +128,11 @@ print(asyncio.run(search.regular("dog", "cat", rules)))
 print(asyncio.run(search.collide("dog", "cat", rules)))
 ```
 
-A search returns `None` when it finds no answer. If you need both paths
-before conversion, call `GeneralisedShortestPathSearch.search` and inspect
-[MeetingResult](search/contracts.py).
+These two functions return a result even when both words cannot be
+connected. Check `result.status` before reading a path. The lower-level
+`GeneralisedShortestPathSearch.search` returns
+[MeetingResult](search/contracts.py) or `None`. Call `assess` if you also
+need the reason it stopped.
 
 ## Compare search implementations
 
@@ -135,7 +140,8 @@ Run the same list of queries against each selected algorithm. The array
 and igraph benchmark options share a compact graph so differences in the
 dictionary cannot change the comparison.
 
-Save a JSON list as `apps/cases.json`. Give each case a unique identifier.
+Use `regular` for a fixed target and `collide` when both sides can move.
+These are also the modes accepted by `/distance`. Save a JSON list as `apps/cases.json`. Give each case a unique identifier.
 For example, try both modes with the same words and rules.
 
 ```json
@@ -276,6 +282,9 @@ separate test run, pass `--mode evaluate --checkpoint PATH` with matching
 settings. Keep `candidate_model.pt` with `identity.json` so you can check
 the model's expected inputs.
 
+To test a trained release on the production CPU without changing the site,
+follow [Check or deploy a trained model](../../docs/deployment.md#check-or-deploy-a-trained-model).
+
 Training does not switch the API to the new model. For learned search,
 `SEARCH_MODEL_PATH` points to a JSON file that lists the model, its inputs
 and the search settings for each mode. [build_learned_search](search/assembly.py)
@@ -291,12 +300,12 @@ game modes.
 ### Generate language embeddings
 
 Run the optional Sentence Transformers seeder against an **offline database with
-an empty `ml.embeddings` table** and the dictionary vocabulary already loaded:
+an empty `search.embeddings` table** and the dictionary vocabulary already loaded:
 
 ```bash
 # Encode vocabulary in GPU batches and COPY vectors into PostgreSQL in bounded chunks.
 uv run --directory apps --project search_agent --extra embeddings \
-  python -m search_agent.db.ML.seed_embeddings --device cuda --batch-size 512
+  python -m search_agent.db.search.seed_embeddings --device cuda --batch-size 512
 ```
 
 Set `DB_HOST`, `DB_NAME` and the other database variables in the shell first. Use `--device cpu` without a GPU. `--model-id`, `--revision`,
@@ -324,10 +333,10 @@ For database dumps and publishing the graph, see [deployment](../../docs/deploym
 ## Explore the dictionary network
 
 Open `search/network_analysis/network_analysis.ipynb` using the development Python kernel. It
-reads local Parquets without querying PostgreSQL and compares normal/collide,
+reads local Parquets without querying PostgreSQL and compares regular/collide,
 gloss/all-field, and raw/lemma profiles. The notebook covers directed degree
 distributions, isolates and sinks, weak/strong components, reciprocity, degree
-assortativity, sampled normal/collide distances, and high-degree words. Optional
+assortativity, sampled regular/collide distances, and high-degree words. Optional
 bounded-neighborhood experiments cover clustering, Leiden communities,
 count-matched and degree-preserving null models, and Laplacian spectra.
 
@@ -349,13 +358,40 @@ graph vocabulary and links can differ from live game displayability checks.
 
 ## Update Python types after a database change
 
-Apply the web migrations first. From the repository root run
-`bash apps/search_agent/scripts/generate_db_schemas.sh`. The script runs
-the root `.env` as shell code, so use a trusted file. It connects to the
-configured database and replaces the SQLAlchemy files for `DATA_SCHEMA`
-and `DICT_SCHEMA` in `apps/search_agent/db/generated`. Review the diff
-against the TypeScript schema. The ML schema requires pgvector on the
-database server.
+The web app defines the game tables and dictionary fields. For example,
+[GAME_MODE_VALUES](../nextjs_app/src/lib/game-modes.ts) determines which
+values PostgreSQL accepts for a game's mode. Search uses the Python
+`GameMode` that we generate from that database. The API also publishes
+the values so the web app can send typed requests.
+
+First [apply the web migrations](../nextjs_app/README.md) to a development
+database. Check that the repository's `.env` points to that database.
+The script runs the file as shell code, so use a trusted file.
+
+From the repository root, regenerate both SQLAlchemy modules. **This
+replaces their contents.** Make corrections in the schema or generator
+before running it again.
+
+```bash
+bash apps/search_agent/scripts/generate_db_schemas.sh
+```
+
+Review `apps/search_agent/db/generated/public.py` for changes to the game
+tables and `dictionary.py` for dictionary changes. The filenames stay the
+same even when `DATA_SCHEMA` or `DICT_SCHEMA` selects a different schema.
+
+If the API's requests or responses changed, [restart the API](#start-the-api)
+with the new code. With the API listening on the default port 8000, run
+the following in a second terminal from the repository root.
+
+```bash
+cd apps/nextjs_app
+# Read /openapi.json from the running API and replace the generated client.
+bun run search:generate-client
+```
+
+Review the changes under `src/api-clients/search_agent`. Include the
+regenerated files with the source change so callers get the same types.
 
 ## Check a change
 
@@ -383,3 +419,11 @@ apps/search_agent/.venv/bin/ruff format apps/search_agent scripts
 # Check formatting without modifying files.
 apps/search_agent/.venv/bin/ruff format --check apps/search_agent scripts
 ```
+
+## Keep solution paths private
+
+Keep the Python API on the internal network. Caddy exposes Next.js to
+players. If you expose Python directly, anyone who can reach the API can
+request the solution paths. The [API guide](api/README.md) explains what
+each endpoint returns. See the [database guide](db/search/README.md) to
+manage saved results and word vectors.

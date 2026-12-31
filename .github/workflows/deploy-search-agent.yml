@@ -7,7 +7,7 @@ on:
       - apps/search_agent/**
       - docker-compose.yml
       - scripts/deploy-service.sh
-      - scripts/render-runtime-config.py
+      - scripts/runtime_config.py
       - .github/workflows/deploy-search-agent.yml
   workflow_dispatch:
     inputs:
@@ -15,19 +15,25 @@ on:
         description: Hugging Face dataset tag or full commit (defaults to the repository variable)
         required: false
         type: string
+      check_model_only:
+        description: Load the pinned model on ARM without publishing or deploying
+        type: boolean
+        default: false
 
 concurrency:
-  group: wordrace-production
+  group: ${{ inputs.check_model_only && 'wordrace-model-check' || 'wordrace-production' }}
   cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
-  SEARCH_GRAPH_REVISION: ${{ inputs.graph_revision || vars.SEARCH_GRAPH_REVISION }}
 
 jobs:
   build-and-deploy:
     runs-on: ubuntu-24.04-arm
     environment: production
+    env:
+      SEARCH_GRAPH_REVISION: ${{ inputs.graph_revision || vars.SEARCH_GRAPH_REVISION }}
+      SEARCH_MODEL_REVISION: ${{ vars.SEARCH_MODEL_REVISION }}
     permissions:
       contents: read
       packages: write
@@ -46,9 +52,13 @@ jobs:
         id: runtime-config
         env:
           RUNTIME_ENV_JSON: ${{ vars.SEARCH_AGENT_RUNTIME_ENV }}
+          CHECK_MODEL_ONLY: ${{ inputs.check_model_only }}
         run: |
-          runtime_config_path=$(python3 scripts/render-runtime-config.py search_agent_app)
-          printf 'path=%s\n' "$runtime_config_path" >> "$GITHUB_OUTPUT"
+          # A dry run exercises the learned configuration only on this runner.
+          if [[ "$CHECK_MODEL_ONLY" == true ]]; then
+            export RUNTIME_ENV_JSON='{"SEARCH_ALGORITHM":"learned"}'
+          fi
+          python3 scripts/runtime_config.py search_agent_app >> "$GITHUB_OUTPUT"
 
       - name: Set image names
         run: |
@@ -64,13 +74,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push search-agent image
+      - name: Build the search image for the production CPU
         uses: docker/build-push-action@v7
         with:
           context: apps/search_agent
           file: apps/search_agent/Dockerfile
           platforms: linux/arm64
-          push: true
+          load: true
           build-args: |
             SEARCH_GRAPH_REPOSITORY=${{ vars.SEARCH_GRAPH_REPOSITORY }}
             SEARCH_GRAPH_REVISION=${{ env.SEARCH_GRAPH_REVISION }}
@@ -82,18 +92,54 @@ jobs:
           cache-from: type=gha,scope=search-agent
           cache-to: type=gha,mode=max,scope=search-agent
 
+      - name: Download the private model outside the Docker build
+        if: steps.runtime-config.outputs.model_dir
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          SEARCH_MODEL_REPOSITORY: ${{ vars.SEARCH_MODEL_REPOSITORY }}
+          MODEL_DIR: ${{ steps.runtime-config.outputs.model_dir }}
+        run: |
+          test -n "$SEARCH_MODEL_REPOSITORY"
+          pipx run --spec huggingface-hub==1.30.0 hf download "$SEARCH_MODEL_REPOSITORY" \
+            --revision "$SEARCH_MODEL_REVISION" --include 'serving/*' \
+            --local-dir "$MODEL_DIR"
+
+      - name: Load the selected model with the production image and read-only mount
+        if: steps.runtime-config.outputs.model_dir
+        env:
+          RUNTIME_CONFIG: ${{ steps.runtime-config.outputs.path }}
+        run: |
+          export SEARCH_AGENT_APP_IMAGE="$IMAGE_NAME:sha-$GITHUB_SHA"
+          docker compose --env-file .env.example -f docker-compose.yml -f "$RUNTIME_CONFIG" \
+            run --rm --no-deps -T search_agent_app python - <<'PY'
+          from search_agent.environment import ENV
+          from search_agent.search.assembly import build_learned_search
+          build_learned_search(ENV.search_model_path)
+          print("Loaded the model and its input tables for both game modes.")
+          PY
+
+      - name: Publish the image after validation
+        if: ${{ !inputs.check_model_only }}
+        run: |
+          docker push "$IMAGE_NAME:sha-$GITHUB_SHA"
+          docker push "$IMAGE_NAME:main"
+
       - name: Copy deployment definition
+        if: ${{ !inputs.check_model_only }}
         uses: appleboy/scp-action@v1.0.0
         with:
           host: ${{ secrets.ORACLE_HOST }}
           username: ${{ secrets.ORACLE_USER }}
           key: ${{ secrets.ORACLE_SSH_KEY }}
           fingerprint: ${{ secrets.ORACLE_HOST_FINGERPRINT }}
-          source: docker-compose.yml,Caddyfile,.env.example,scripts/deploy-service.sh,${{ steps.runtime-config.outputs.path }}
+          # The clean runner contains only this service's settings and optional model.
+          source: docker-compose.yml,Caddyfile,.env.example,scripts/deploy-service.sh,.runtime
           target: ~/wordrace
           overwrite: true
+          command_timeout: 30m
 
       - name: Deploy only the search-agent service
+        if: ${{ !inputs.check_model_only }}
         uses: appleboy/ssh-action@v1.2.5
         env:
           REGISTRY: ${{ env.REGISTRY }}

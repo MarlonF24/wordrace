@@ -13,6 +13,11 @@ services:
     ports:
       - "3000:3000"
 
+  nextjs_evaluations:
+    build:
+      context: ./apps/nextjs_app
+    image: wordrace-nextjs:development
+
   search_agent_migrate:
     build:
       context: ./apps/search_agent
