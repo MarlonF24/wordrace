@@ -1,3 +1,6 @@
+/** Play a saved race using the latest word on each side of the player's route. */
+import { GameProvider } from '@/components/context/game';
+import { notFound } from 'next/navigation';
 import { DATA_DB } from '@/lib/db';
 import { getPlayerIdFromCookie } from '@/lib/server/player-cookie';
 import Link from 'next/link';
@@ -10,11 +13,14 @@ import { RouteHintPanel } from './route-hint-panel';
 
 /**
  * Show the current words and move history for the player visiting this URL.
- * A normal race has one playable side. In Collide, load both entries together.
+ * A regular race has one playable side. In Collide, load both entries together.
  *
  * An existing race can outlive a dictionary entry. If that happens, offer
- * a link to start again. A missing game, player or initial word is an error.
- * Opening a game URL does not enroll the visitor.
+ * a link to start again. Opening a game URL does not enroll the visitor.
+ *
+ * @param props.params - Game ID from the URL. The player ID comes from the cookie.
+ * @returns The race board, or the missing page if this player has no visible race here.
+ * @throws Error if either saved history lacks its initial word.
  */
 export default async function GamePage({ params }: { params: Promise<{ gameId: string }> }) {
     // Resolve the route's game ID and the cookie identity independently.
@@ -24,14 +30,11 @@ export default async function GamePage({ params }: { params: Promise<{ gameId: s
     // Load only this player's membership, together with the game's shared rules.
     const result = await DATA_DB.getPlayerRace(gameId, playerId);
 
-    // A page load must not silently create or join an unknown membership.
-    if (!result || !result.game) {
-        throw new Error('Game or player link not found');
-    }
+    if (!result?.game) notFound();
 
     const { game, ...gamePlayerLink } = result;
 
-    // Both sides start with a word. The target stays fixed during a normal race.
+    // Both sides start with a word. The target stays fixed during a regular race.
     const { startLinks, targetLinks } = gamePlayerLink;
     const currentStartStep = startLinks.at(-1);
     const currentTargetStep = targetLinks.at(-1);
@@ -70,43 +73,46 @@ export default async function GamePage({ params }: { params: Promise<{ gameId: s
         </div>
     );
 
-    // Keep the original words in the header as the player moves through entries.
+    // Give every button the same rules we just used to load this player's entries.
+    // The header keeps the original word pair as the player moves.
     return (
-        <div className="flex min-h-0 flex-1 flex-col bg-race-board">
-            <ErrorDisplay />
-            {gamePlayerLink.found && <GameCompletionDialog game={game} gamePlayerLink={gamePlayerLink} />}
-            <header className="race-summary grid grid-cols-[1fr_auto_1fr] items-center gap-2 border-b-2 border-border bg-card px-3 py-2 text-card-foreground sm:gap-6 sm:px-6">
-                <div className="flex min-w-0 flex-col">
-                    <span className="text-xs font-bold uppercase tracking-wider">Start word</span>
-                    <span className="truncate text-lg font-extrabold uppercase" title={game.startWord}>
-                        {game.startWord}
-                    </span>
-                </div>
+        <GameProvider value={game}>
+            <div className="flex min-h-0 flex-1 flex-col bg-race-board">
+                <ErrorDisplay />
+                {gamePlayerLink.found && <GameCompletionDialog game={game} gamePlayerLink={gamePlayerLink} />}
+                <header className="race-summary grid grid-cols-[1fr_auto_1fr] items-center gap-2 border-b-2 border-border bg-card px-3 py-2 text-card-foreground sm:gap-6 sm:px-6">
+                    <div className="flex min-w-0 flex-col">
+                        <span className="text-xs font-bold uppercase tracking-wider">Start word</span>
+                        <span className="truncate text-lg font-extrabold uppercase" title={game.startWord}>
+                            {game.startWord}
+                        </span>
+                    </div>
 
-                {game.aiHintsEnabled ? (
-                    <RouteHintPanel
-                        key={`${currentStartStep.word}:${currentTargetStep.word}`}
-                        gameId={game.id}
-                        startStep={currentStartStep}
-                        targetStep={currentTargetStep}
-                        mode={game.mode}
-                    />
-                ) : (
-                    <span className="text-xs font-bold uppercase tracking-wider">
-                        {game.mode === 'collide' ? 'Collide' : 'To'}
-                    </span>
-                )}
+                    {game.aiHintsEnabled ? (
+                        <RouteHintPanel
+                            key={JSON.stringify([game.id, currentStartStep.word, currentTargetStep.word])}
+                            gameId={game.id}
+                            startStep={currentStartStep}
+                            targetStep={currentTargetStep}
+                            mode={game.mode}
+                        />
+                    ) : (
+                        <span className="text-xs font-bold uppercase tracking-wider">
+                            {game.mode === 'collide' ? 'Collide' : 'To'}
+                        </span>
+                    )}
 
-                <div className="flex min-w-0 flex-col text-right">
-                    <span className="text-xs font-bold uppercase tracking-wider">Target word</span>
-                    <span className="truncate text-lg font-extrabold uppercase" title={game.targetWord}>
-                        {game.targetWord}
-                    </span>
-                </div>
-            </header>
+                    <div className="flex min-w-0 flex-col text-right">
+                        <span className="text-xs font-bold uppercase tracking-wider">Target word</span>
+                        <span className="truncate text-lg font-extrabold uppercase" title={game.targetWord}>
+                            {game.targetWord}
+                        </span>
+                    </div>
+                </header>
 
-            <div className="min-h-0 flex-1">{raceLanes}</div>
-        </div>
+                <div className="min-h-0 flex-1">{raceLanes}</div>
+            </div>
+        </GameProvider>
     );
 }
 

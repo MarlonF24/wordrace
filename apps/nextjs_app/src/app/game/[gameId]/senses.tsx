@@ -3,7 +3,8 @@ import { ChevronDown } from 'lucide-react';
 import { LEXICAL_KEY_DISPLAYS } from '@/app/dictionary-sections';
 import { Collapsible, CollapsibleTrigger, CollapsibleContent } from '@/components/ui/collapsible';
 import { SectionItems } from './lexical-field-display';
-import type { MeaningRow, MeaningSection } from './meaning-rows';
+import type { MeaningSection } from '@/lib/dictionary-text';
+import type { MeaningRow } from './meaning-rows';
 import { PosBadge } from './pos-badge';
 import { RichTextRenderer } from './rich-text-renderer';
 
@@ -42,9 +43,12 @@ export function SensesDisplay({ entries, side }: {
 }
 
 /**
- * Turn a zero-based index into a label. At depth zero the labels are
- * 1, 2, 3. Children use a through z, then aa, ab and so on. Deeper
- * meanings use bullets.
+ * Label a meaning according to its level in the dictionary.
+ *
+ * @param index - Position among meanings with the same parent, starting at zero.
+ * @param depth - Zero for a main meaning, one for its children and so on.
+ * @returns A number for main meanings, letters for children (a through z, then aa, ab)
+ * and a bullet for deeper meanings.
  */
 function marker(index: number, depth: number): string {
     if (depth === 0) return String(index + 1);
@@ -81,7 +85,7 @@ function MeaningList({ rows, depth, side }: { rows: MeaningRow[]; depth: number;
     if (!rows.length) return null;
 
     return (
-        <ul className="space-y-3">
+        <ul className={depth === 0 ? "space-y-3 pl-3" : "space-y-3"}>
             {rows.map(row => {
                 if (row.kind === 'empty') {
                     return (

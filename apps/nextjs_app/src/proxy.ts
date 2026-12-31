@@ -1,3 +1,5 @@
+/** Give returning players access to their saved games by keeping their anonymous ID in a cookie. */
+import { isUuid } from '@/lib/database-id';
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { SETTINGS } from './settings';
@@ -11,27 +13,26 @@ import { SETTINGS } from './settings';
  * number of days. Database player creation occurs later in RootLayout.
  */
 export function proxy(request: NextRequest) {
-  const existingId = request.cookies.get('playerId')?.value;
-  
-  const playerId = existingId || crypto.randomUUID();
-  const maxAgeSeconds = SETTINGS.playerCookieMaxAgeDays * 24 * 60 * 60;
+    // A damaged cookie cannot identify a saved player. Issue a valid ID before the layout runs.
+    const existingId = request.cookies.get('playerId')?.value;
+    const playerId = isUuid(existingId) ? existingId : crypto.randomUUID();
 
-  const response = NextResponse.next();
+    // Refresh the expiry on each visit so a returning player can keep their history.
+    const maxAgeSeconds = SETTINGS.playerCookieMaxAgeDays * 24 * 60 * 60;
 
-  response.cookies.set('playerId', playerId, {
-    path: '/',
-    maxAge: maxAgeSeconds,
-    httpOnly: true,            
-    sameSite: 'lax',            
-    // secure: process.env.NODE_ENV === 'production', // Only send over HTTPS in prod
-  });
+    const response = NextResponse.next();
 
-  return response;
+    response.cookies.set('playerId', playerId, {
+        path: '/',
+        maxAge: maxAgeSeconds,
+        httpOnly: true,
+        sameSite: 'lax',
+    });
+
+    return response;
 }
 
 // Keep the player cookie on app pages without running proxy work for assets.
 export const config = {
-  matcher: [
-    '/((?!api|_next/static|_next/image|favicon.ico).*)',
-  ],
+    matcher: ['/((?!api|_next/static|_next/image|favicon.ico).*)'],
 };

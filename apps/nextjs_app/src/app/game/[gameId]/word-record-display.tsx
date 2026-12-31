@@ -1,9 +1,11 @@
+/** Arrange the current word's meanings and entry sections into tabs for one side of the race. */
 import { LEXICAL_KEY_DISPLAYS } from '@/app/dictionary-sections';
 import { Card, CardContent } from '@/components/ui/card';
 import { TabsContent } from '@/components/ui/tabs';
 import { type WordRecord, SELECTABLE_ENTRY_LEXICAL_KEYS } from '@/lib/db/dictionary/types';
 import { LexicalFieldDisplay } from './lexical-field-display';
-import { meaningRows, sectionTexts } from './meaning-rows';
+import { sectionTexts } from '@/lib/dictionary-text';
+import { meaningRows } from './meaning-rows';
 import { SectionTabs } from './section-tabs';
 import { SensesDisplay } from './senses';
 

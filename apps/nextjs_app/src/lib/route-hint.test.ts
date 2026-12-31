@@ -1,20 +1,40 @@
-/** Check the move counts and labels shown beside a race. */
+/** Protect proof labels and distance categories without relying on solver paths. */
 import { expect, test } from 'bun:test';
-import { hintForPaths } from './route-hint';
+import { hintForDistance } from './route-hint';
 
-test('a regular route counts clicks, including zero when the player is already there', () => {
-    expect(hintForPaths(['dog'])).toEqual({ category: 'Hot', steps: 0 });
-    expect(hintForPaths(['dog', 'pet', 'cat'])).toEqual({ category: 'Hot', steps: 2 });
+const metadata = { graph_id: 'snapshot', stop_reason: 'proved' };
+
+test('zero moves is a real minimum and an upper bound remains explicitly approximate', () => {
+    expect(hintForDistance({ ...metadata, status: 'exact', distance: 0 })).toEqual({
+        category: 'Hot',
+        steps: 0,
+        exact: true,
+    });
+    expect(hintForDistance({ ...metadata, status: 'route_found', distance: 3 })).toEqual({
+        category: 'Warm',
+        steps: 3,
+        exact: false,
+    });
 });
 
-test('Collide adds the clicks on both sides and excludes both initial words', () => {
-    // Two moves from dog and one from plant meet at life.
-    expect(hintForPaths(['dog', 'animal', 'life'], ['plant', 'life'])).toEqual({ category: 'Warm', steps: 3 });
+test('category boundaries are independent of proof status', () => {
+    for (const [distance, category] of [
+        [2, 'Hot'],
+        [4, 'Warm'],
+        [7, 'Cool'],
+        [8, 'Cold'],
+    ] as const) {
+        expect(hintForDistance({ ...metadata, status: 'exact', distance }).category).toBe(category);
+    }
 });
 
-test('an empty path or two paths that never meet cannot supply a distance', () => {
-    const offline = { category: 'Offline', steps: null } as const;
-    expect(hintForPaths([])).toEqual(offline);
-    expect(hintForPaths(['dog'], [])).toEqual(offline);
-    expect(hintForPaths(['dog', 'pet'], ['cat', 'animal'])).toEqual(offline);
+test('an interrupted search is distinct from proved unreachability', () => {
+    expect(hintForDistance({ ...metadata, status: 'incomplete', distance: null })).toEqual({
+        category: 'Search incomplete',
+        steps: null,
+    });
+    expect(hintForDistance({ ...metadata, status: 'unreachable', distance: null })).toEqual({
+        category: 'No route',
+        steps: null,
+    });
 });

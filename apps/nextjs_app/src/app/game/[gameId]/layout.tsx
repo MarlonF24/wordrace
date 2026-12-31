@@ -1,55 +1,22 @@
-
-import { GameProvider } from "@/components/context/game";
-import { ErrorProvider, PendingProvider } from "@/components/context";
-import { DATA_DB } from "@/lib/db";
-import type { Metadata } from "next";
-
+/** Share feedback about moves between the two sides of a game. */
+import { ErrorProvider, PendingProvider } from '@/components/context';
+import type { Metadata } from 'next';
 
 /** Keep player-specific race pages out of search results. */
 export const metadata: Metadata = {
-    robots: {
-        index: false,
-        follow: true,
-    }
+    robots: { index: false, follow: true },
 };
 
-
 /**
- * Load the game's rules and provide shared client state to its page.
+ * Let both sides of a race display the same errors and wait for the same move.
  *
- * @param props - Nested route content and dynamic-route parameters.
- * @param props.children - Game content that needs game, error, and pending contexts.
- * @param props.params - Promise resolving to the requested gameId.
- * @returns GameProvider, ErrorProvider, and PendingProvider around the children.
- * @throws Error when the game ID has no saved game. Player membership is checked
- * by GamePage rather than by this shared layout.
+ * @param props.children - Game page, which loads the rules with this player's progress.
+ * @returns The page with one error message and one pending state for all word buttons.
  */
-export default async function Layout({
-    children,
-    params,
-}: {
-    children: React.ReactNode;
-    params: Promise<{ gameId: string }>
-}) {
-    // Load rules for the requested game; player-specific progress is loaded by the page.
-    const { gameId } = await params;
-
-    const game = await DATA_DB.db.query.gameTable.findFirst({
-        where: { id: gameId }
-    });
-
-    // Do not mount game contexts with missing rule data.
-    if (!game) {
-        throw new Error("Game not found");
-    }
-
+export default function Layout({ children }: { children: React.ReactNode }) {
     return (
-        <GameProvider value={game}>
-            <ErrorProvider>
-                <PendingProvider>
-                    {children}
-                </PendingProvider>
-            </ErrorProvider>
-        </GameProvider>
-    )
+        <ErrorProvider>
+            <PendingProvider>{children}</PendingProvider>
+        </ErrorProvider>
+    );
 }

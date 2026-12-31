@@ -1,36 +1,24 @@
-/** Translate a search result into the distance estimate shown beside a race. */
+/** Turn distance and proof metadata into the hint shown beside a player's current word. */
+import type { DistanceResponse } from '@/api-clients/search_agent';
 
-/**
- * A route length counts moves, excluding the initial word on each side.
- * A search can stop at a limit before finding the shortest possible route.
- * “No route” means it found none. “Offline” means no usable answer arrived.
- */
+/** “No route” is proved absence. “Search incomplete” and “Offline” establish no distance. */
 export type RouteHint =
-    | { category: 'Hot' | 'Warm' | 'Cool' | 'Cold'; steps: number }
-    | { category: 'No route' | 'Offline'; steps: null };
+    | { category: 'Hot' | 'Warm' | 'Cool' | 'Cold'; steps: number; exact?: boolean }
+    | { category: 'No route' | 'Search incomplete' | 'Offline'; steps: null };
 
-/**
- * Count the moves in a regular route or both paths of a Collide result.
- * Paths contain their initial words. Two paths of three and two words
- * therefore take (3 - 1) + (2 - 1) = 3 moves in total.
+/** Label a validated distance response without receiving solver routes.
+ *
+ * @param result - Response checked by parseDistanceResponse, with proof status adjusted
+ * by the caller if its graph does not match the playable dictionary.
+ * @returns A distance category, or an explicit no-route/incomplete state. Zero moves is Hot.
  */
-export function hintForPaths(startPath: string[], targetPath?: string[]): RouteHint {
-    // Even a zero-move route must include the initial word on each side.
-    if (!Array.isArray(startPath) || !startPath.length || targetPath?.length === 0) {
-        return { category: 'Offline', steps: null };
-    }
-    if (targetPath && startPath.at(-1) !== targetPath.at(-1)) {
-        return { category: 'Offline', steps: null };
-    }
+export function hintForDistance(result: DistanceResponse): RouteHint {
+    if (result.status === 'unreachable') return { category: 'No route', steps: null };
+    if (result.status === 'incomplete') return { category: 'Search incomplete', steps: null };
+    const steps = result.distance;
+    if (steps === null) return { category: 'Offline', steps: null };
 
-    // A regular route has a single path. Both Collide paths end at the meeting word.
-    const startMoves = startPath.length - 1;
-    const targetMoves = targetPath ? targetPath.length - 1 : 0;
-    const steps = startMoves + targetMoves;
-
-    // Shorter routes get warmer labels.
-    if (steps <= 2) return { category: 'Hot', steps };
-    if (steps <= 4) return { category: 'Warm', steps };
-    if (steps <= 7) return { category: 'Cool', steps };
-    return { category: 'Cold', steps };
+    // The thresholds control presentation only; exactness comes from the solver's proof status.
+    const category = steps <= 2 ? 'Hot' : steps <= 4 ? 'Warm' : steps <= 7 ? 'Cool' : 'Cold';
+    return { category, steps, exact: result.status === 'exact' };
 }

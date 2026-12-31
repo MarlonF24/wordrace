@@ -1,6 +1,6 @@
 /** Check which parts of an earlier game can be reused when the player starts over. */
 import { expect, test } from 'bun:test';
-import { getGameSettings, hasSelectedSection, type Game, type GameSettings } from './schema';
+import { getGameSettings, hasSelectedSection, validateDictionarySections, type Game, type GameSettings } from './schema';
 
 const choices = {
     startWord: 'dog',
@@ -18,6 +18,7 @@ test('a replay keeps every choice and discards values assigned to the previous r
     const previousGame: Game = {
         ...choices,
         id: crypto.randomUUID(),
+        evaluationId: crypto.randomUUID(),
         createdAt: new Date(0),
         availablePos: { NOUN: true },
         lexicalFields: { glosses: true, synonyms: true },
@@ -35,4 +36,22 @@ test('one section is enough even if it appears only on whole entries', () => {
     const empty = { ...choices, exclusiveSenseLexicalFields: {}, sharedLexicalFields: {} };
     expect(hasSelectedSection(empty)).toBe(false);
     expect(hasSelectedSection({ ...empty, exclusiveEntryLexicalFields: { categories: true } })).toBe(true);
+});
+
+
+test('false and unknown section keys cannot make search follow fields hidden by the page', () => {
+    expect(() => validateDictionarySections(choices)).not.toThrow();
+    const malformed = JSON.parse('{"exclusiveEntryLexicalFields":{},"exclusiveSenseLexicalFields":{"glosses":true,"examples":false},"sharedLexicalFields":{}}');
+    expect(() => validateDictionarySections(malformed)).toThrow('Unselected sections');
+    malformed.exclusiveSenseLexicalFields = { unknown: true };
+    expect(() => validateDictionarySections(malformed)).toThrow('available checkboxes');
+});
+
+test('submitted choices must mean the same thing during word lookup and database storage', () => {
+    // A forged text boolean is truthy in JavaScript but would be stored as false by PostgreSQL.
+    const submitted = JSON.parse(JSON.stringify({ ...choices, lemmatise: 'false' }));
+    expect(() => getGameSettings(submitted)).toThrow('word forms');
+    submitted.lemmatise = false;
+    submitted.mode = 'unknown';
+    expect(() => getGameSettings(submitted)).toThrow('game mode');
 });

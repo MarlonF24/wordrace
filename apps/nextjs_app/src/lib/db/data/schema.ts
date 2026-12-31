@@ -14,9 +14,13 @@ import {
   type SelectableExclusiveEntryLexicalKey,
   type SelectableSharedLexicalKey,
   type SelectableLexicalKey,
+  SELECTABLE_EXCLUSIVE_ENTRY_LEXICAL_KEYS,
+  SELECTABLE_EXCLUSIVE_SENSE_LEXICAL_KEYS,
+  SELECTABLE_SHARED_LEXICAL_KEYS,
 } from "../dictionary/types";
 import { makeEnabledKeySet, type EnabledKeySet } from '@/lib/enabled-keys';
-import { GAME_MODE_VALUES } from '@/lib/game-modes';
+import { DEFAULT_GAME_MODE, GAME_MODE_VALUES, isGameMode } from '@/lib/game-modes';
+import type { EvaluationStatus } from '@/lib/evaluation-status';
 import { type WinkPosTag, WINK_POS_TAGS } from "@/lib/part-of-speech";
 import { SETTINGS } from '@/settings';
 
@@ -60,15 +64,15 @@ const gameSettingColumns = {
   /** Word where the race begins. With “Use lemmas” enabled, “eats” is stored as “eat”. */
   startWord: pgCore.text().notNull(),
   /**
-   * The word to reach in Normal or the starting word for the second side in Collide.
+   * The word to reach in Regular or the starting word for the second side in Collide.
    * The database rejects a value equal to startWord.
    */
   targetWord: pgCore.text().notNull(),
   /**
-   * In Normal, follow clicks from the start to a fixed target.
+   * In Regular, follow clicks from the start to a fixed target.
    * In Collide, move from either end until the two words match.
    */
-  mode: gameMode().default("normal").notNull(),
+  mode: gameMode().default(DEFAULT_GAME_MODE).notNull(),
   /**
    * When enabled, clicking “eats” opens the entry for “eat” (RichToken.lemma).
    * Otherwise the game looks up “eats” (RichToken.word). The same rule applies
@@ -95,6 +99,8 @@ export const gameTable = defineTable("games", {
   /** PostgreSQL assigns the ID used in the game URL when the insert leaves it out. */
   id: pgCore.uuid().primaryKey().defaultRandom().notNull(),
   ...gameSettingColumns,
+  /** The game and its first recorded position share this evaluation. */
+  evaluationId: pgCore.uuid().notNull().references((): pgCore.AnyPgColumn => evaluationTable.id),
   /** Database timestamp at game creation, independent of each player's join time. */
   createdAt: pgCore.timestamp({withTimezone: true}).defaultNow().notNull(),
 
@@ -123,6 +129,7 @@ export const gameTable = defineTable("games", {
   lexicalFields: pgCore.jsonb().generatedAlwaysAs(sql`(exclusive_entry_lexical_fields || exclusive_sense_lexical_fields || shared_lexical_fields)`).$type<EnabledKeySet<SelectableLexicalKey>>().notNull(),
 
 }, (table) => [
+  pgCore.index('game_evaluation_index').on(table.evaluationId),
   pgCore.check(
     "unique_start_target",
     sql`${table.startWord} <> ${table.targetWord}`
@@ -144,6 +151,30 @@ export type GameSettings = Pick<Game, keyof typeof gameSettingColumns>;
 /** The player's selections for whole entries, individual meanings and sections shared by both. */
 export type DictionarySections = Pick<Game, keyof typeof dictionarySectionColumns>;
 
+/** Check that the game and search will agree on which sections are enabled.
+ * Search lists the keys in each group, so even a key set to false would be included.
+ *
+ * @param sections - The three section groups from the start form or replay.
+ * @throws Error if a group is missing or malformed, a key belongs to a different
+ * group or an included key has any value other than true.
+ */
+export function validateDictionarySections(sections: DictionarySections): void {
+  const allowedFields = {
+    exclusiveEntryLexicalFields: SELECTABLE_EXCLUSIVE_ENTRY_LEXICAL_KEYS,
+    exclusiveSenseLexicalFields: SELECTABLE_EXCLUSIVE_SENSE_LEXICAL_KEYS,
+    sharedLexicalFields: SELECTABLE_SHARED_LEXICAL_KEYS,
+  };
+  // Check each group independently. A real section name can still be in the wrong group.
+  for (const group of Object.keys(allowedFields) as (keyof DictionarySections)[]) {
+    const selection = sections[group];
+    const allowed: readonly string[] = allowedFields[group];
+    if (!selection || Array.isArray(selection) || typeof selection !== 'object'
+      || Object.entries(selection).some(([field, enabled]) => !allowed.includes(field) || enabled !== true)) {
+      throw new Error('Choose dictionary sections using the available checkboxes. Unselected sections must be omitted.');
+    }
+  }
+}
+
 /** A race needs at least one section to supply clickable text. */
 export function hasSelectedSection(settings: DictionarySections): boolean {
   const groups = Object.keys(dictionarySectionColumns) as (keyof DictionarySections)[];
@@ -155,9 +186,27 @@ export function hasSelectedSection(settings: DictionarySections): boolean {
  *
  * A saved game also has an ID, a creation time and calculated rules. TypeScript
  * allows that larger object wherever GameSettings is expected, so filter the
- * actual values before inserting a new game.
+ * actual values before inserting a new game. Validate browser-supplied values
+ * before using them to choose word forms or dictionary sections.
+ *
+ * @param input - Choices from a server action, optionally with extra saved-game fields.
+ * @returns Validated player choices with server-assigned fields removed.
+ * @throws Error if words, mode, boolean choices or dictionary section masks are malformed.
  */
 export function getGameSettings(input: GameSettings): GameSettings {
+  // PostgreSQL can coerce text booleans, while JavaScript treats "false" as true.
+  // Reject such values before dictionary lookup and storage can disagree about the rules.
+  if (
+    !input || typeof input !== 'object' || Array.isArray(input)
+    || typeof input.startWord !== 'string' || typeof input.targetWord !== 'string'
+    || !isGameMode(input.mode)
+    || typeof input.lemmatise !== 'boolean' || typeof input.aiHintsEnabled !== 'boolean'
+  ) {
+    throw new Error('Choose valid words, a game mode, word forms and route hint settings.');
+  }
+  validateDictionarySections(input);
+
+  // Copy every declared player choice, excluding IDs, ownership and generated columns.
   const choices = Object.entries(input).filter(([name]) => Object.hasOwn(gameSettingColumns, name));
   return Object.fromEntries(choices) as GameSettings;
 }
@@ -176,19 +225,25 @@ export interface RaceStep {
 
 /**
  * One player's progress in one game, uniquely identified by gameId and playerId.
- * Both histories are initialized at join time, even when normal mode shows one lane.
+ * Both histories are initialized at join time, even when regular mode shows one lane.
  */
 export const gamePlayerLink = defineTable("game_player_link", {
   /** Game whose endpoints and rules govern this player's race. */
   gameId: pgCore.uuid().references(() => gameTable.id).notNull(),
   /** Player whose progress is stored; refers to playerTable.id. */
   playerId: pgCore.uuid().references(() => playerTable.id).notNull(),
+  /** A move under a different dictionary version makes this finish ineligible for records. */
+  dictionaryUnchanged: pgCore.boolean().default(true).notNull(),
+  /** When deletion was requested; hidden immediately, purged after the undo window. */
+  deletedAt: pgCore.timestamp({ withTimezone: true }),
+  /** Identifies this deletion so an older undo cannot restore a later deletion. */
+  deletionToken: pgCore.uuid(),
   /** Whether this membership was created as the game's administrator. */
   admin: pgCore.boolean().default(false).notNull(),
   /** Ordered start-side {@link RaceStep} history, including its initial word at index zero. */
   startLinks: pgCore.jsonb().$type<RaceStep[]>().notNull(),
   /**
-   * Ordered target-side history. Normal mode retains its fixed initial target;
+   * Ordered target-side history. Regular mode retains its fixed initial target;
    * collide mode extends it along outgoing dictionary links.
    */
   targetLinks: pgCore.jsonb().$type<RaceStep[]>().notNull(),
@@ -212,4 +267,69 @@ export const gamePlayerLink = defineTable("game_player_link", {
 
 }, (table) => [
   pgCore.primaryKey({columns: [table.gameId, table.playerId]}),
+  pgCore.index("player_history_index").on(table.playerId, table.gameId),
+]);
+
+/** Rules and endpoints that determine one search, independent of hint visibility. */
+export type ChallengeDefinition = Omit<GameSettings, 'aiHintsEnabled'> & Pick<Game, 'availablePos'>;
+
+/** Save one distance calculation that several games can share.
+ * A worker reserves the row until leaseUntil while it asks search how many
+ * moves remain. If the worker stops, another worker can retry after that time.
+ * The web app stores the count and why search stopped. Routes stay with search.
+ */
+export const evaluationTable = defineTable('challenge_evaluations', {
+  /** Games and positions keep this ID even if the spelling of a rule changes. */
+  id: pgCore.uuid().primaryKey().defaultRandom(),
+  definition: pgCore.jsonb().$type<ChallengeDefinition>().notNull(),
+  /** Dictionary version declared when the challenge was saved; empty means unconfirmed. */
+  expectedGraphId: pgCore.text().notNull(),
+  /** Dictionary version used by search. For identical words the worker uses the saved version directly. */
+  graphId: pgCore.text(),
+  /** Only exact confirms a minimum. A route_found count may be longer than necessary. */
+  status: pgCore.text().$type<EvaluationStatus>().default('pending').notNull(),
+  /** Reported move count, not necessarily optimal. Null means search established no distance. */
+  distance: pgCore.integer(),
+  stopReason: pgCore.text(),
+  /** Claims made so far, including interrupted requests. Explicit retries can reset this count. */
+  attempts: pgCore.integer().default(0).notNull(),
+  /** Earliest time to try again, even if a player requests analysis manually. */
+  nextAttemptAt: pgCore.timestamp({ withTimezone: true }).defaultNow().notNull(),
+  /** Another worker may reclaim the job after this time. Null means no worker holds it. */
+  leaseUntil: pgCore.timestamp({ withTimezone: true }),
+  createdAt: pgCore.timestamp({ withTimezone: true }).defaultNow().notNull(),
+  evaluatedAt: pgCore.timestamp({ withTimezone: true }),
+}, table => [
+  // PostgreSQL compares JSON objects by their contents, regardless of key order.
+  // Two players requesting the same search concurrently must share one job.
+  pgCore.unique('evaluation_challenge_unique').on(table.expectedGraphId, table.definition),
+  // Completed proofs never need another lease, so keep them out of the polling index.
+  pgCore.index('evaluation_jobs_index').on(table.nextAttemptAt)
+    .where(sql`${table.status} NOT IN ('exact', 'unreachable')`),
+  pgCore.check('evaluation_distance_nonnegative', sql`${table.distance} IS NULL OR ${table.distance} >= 0`),
+  pgCore.check('evaluation_status_valid', sql`${table.status} IN ('pending', 'exact', 'route_found', 'unreachable', 'incomplete', 'offline')`),
+]);
+
+/** Remember both current words after every click, including when two clicks
+ * have the same timestamp. Each index counts moves from one side's starting
+ * word. In Collide, two moves from the start and one from the target give
+ * position (2, 1) after move 3. The starting position is (0, 0).
+ */
+export const racePositionTable = defineTable('race_positions', {
+  gameId: pgCore.uuid().notNull(),
+  playerId: pgCore.uuid().notNull(),
+  /** Zero-based index of the last word reached in the start history at this position. */
+  startIndex: pgCore.integer().notNull(),
+  /** Zero-based index in the target history; always zero in Regular. */
+  targetIndex: pgCore.integer().notNull(),
+  moveNumber: pgCore.integer().generatedAlwaysAs(sql`start_index + target_index`).notNull(),
+  /** The starting position shares the game’s evaluation. Later positions wait for the worker after a finish. */
+  evaluationId: pgCore.uuid().references(() => evaluationTable.id),
+}, table => [
+  pgCore.primaryKey({ columns: [table.gameId, table.playerId, table.moveNumber] }),
+  // The worker repeatedly looks for positions left unattached after completion.
+  pgCore.index('unassigned_race_positions_index').on(table.gameId, table.playerId)
+    .where(sql`${table.evaluationId} IS NULL`),
+  pgCore.foreignKey({ columns: [table.gameId, table.playerId], foreignColumns: [gamePlayerLink.gameId, gamePlayerLink.playerId] }),
+  pgCore.check('position_indices_nonnegative', sql`${table.startIndex} >= 0 AND ${table.targetIndex} >= 0`),
 ]);

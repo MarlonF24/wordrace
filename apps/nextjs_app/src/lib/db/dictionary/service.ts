@@ -5,6 +5,8 @@
  */
 import type { DictionarySections } from '../data/schema';
 import type { EnabledKeySet } from '@/lib/enabled-keys';
+import { eq } from 'drizzle-orm';
+import { dictionary } from './schema';
 import { db } from './client';
 import { DictionaryRecordError } from './errors';
 import {
@@ -26,6 +28,8 @@ import {
  * @param sections - The sections selected for the whole entry, each
  * individual meaning, or both. A game supplies all three groups.
  * @param options - Controls whether the entry must provide a section to play from.
+ * @param options.reader - Defaults to the dictionary client. When a move already
+ * holds a connection, pass its transaction to read both entries on that connection.
  * @param options.requireSelectedSection - Set to false for a finish word that
  * needs no further moves. The word must still exist in the dictionary.
  * @returns The word record with unselected sections removed.
@@ -35,25 +39,24 @@ import {
 export async function getWordRecord(
     word: string,
     sections: DictionarySections,
-    { requireSelectedSection = true } = {},
+    {
+        requireSelectedSection = true,
+        reader = db,
+    }: {
+        requireSelectedSection?: boolean;
+        reader?: Pick<typeof db, 'select'>;
+    } = {}
 ): Promise<WordRecord> {
     // The importer groups all spellings that have the same lowercase form.
     const queryWord = word.toLowerCase();
-    const result = await db.query.dictionary.findFirst({
-        columns: {
-            word: true,
-            lexicalEntries: true,
-        },
-        where: {
-            word: queryWord,
-        },
-    });
+    const [result] = await reader
+        .select({ word: dictionary.word, lexicalEntries: dictionary.lexicalEntries })
+        .from(dictionary)
+        .where(eq(dictionary.word, queryWord));
 
     // A missing dictionary row is an expected public lookup failure.
     if (!result) {
-        throw new DictionaryRecordError(
-            `Word "${queryWord}" is not in the dictionary. Choose another word.`
-        );
+        throw new DictionaryRecordError(`Word "${queryWord}" is not in the dictionary. Choose another word.`);
     }
 
     // Shared fields, such as synonyms, can appear on an entry or a single meaning.
@@ -93,12 +96,11 @@ export async function getWordRecord(
  * Keep a meaning even if all its fields are removed. A more specific meaning
  * below it may have a selected field, such as an example sentence.
  *
+ * @param roots - Top-level meanings whose fields and descendants may change.
+ * @param selectedFields - Sections to keep on each meaning.
  * @returns Whether any meaning contained a selected field, even an empty list.
  */
-function filterMeanings(
-    roots: GlossNode[],
-    selectedFields: EnabledKeySet<SelectableSenseLexicalKey>
-): boolean {
+function filterMeanings(roots: GlossNode[], selectedFields: EnabledKeySet<SelectableSenseLexicalKey>): boolean {
     // Use a separate stack so visiting a meaning never removes it from the entry.
     const pending = [...roots];
     let hasSelectedField = false;

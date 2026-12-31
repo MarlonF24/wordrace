@@ -16,52 +16,16 @@ import { isWinkPosTag } from './part-of-speech';
 const nlp = winkNLP(model);
 const { its } = nlp;
 
-/* (https://winkjs.org/wink-nlp/part-of-speech.html) 
-
-POS tag	Description	Example
-
-ADJ	Adjective: Red, unique, rare, huge, happy	That building is huge/ADJ!
-
-ADP	Adposition: There are prepositions and postpositions lik in, of, to etc.	The dog jumped over/ADP the wall.
-
-ADV	Adverb: Very, happyli, briefly, soon	The roads are very/ADV steep.
-
-AUX	Auxiliary: Do, did, is, am, are, should, must, will	I must/AUX get some sleep.
-
-CCONJ	Coordinating conjuction: And, or, but	I like tea and/CCONJ coffee.
-DET	Determiner: Words like an article, possessive, demonstrative, or quantifier. For example, my, that, few, etc.	This/DET laptop is mine.
-
-INTJ	Interjection: Alas, oh, wow	Wow/INTJ, what a beautiful day!
-
-NOUN	Noun: Man, dog, table, chair	The woman/NOUN in the picture/NOUN is my mother/NOUN.
-
-NUM	Numeral: A word or number like one, five, 3.14, 100, etc.	All visitors must pay $20/NUM.
-
-PART	Particle: 's, not, n't	I am not/PART feeling well.
-
-PRON	Pronoun: You, I he, she, myself, what, who, something, nobody, mine	I/PRON like coffee. What/PRON about you/PRON?
-
-PROPN	Proper noun: Words that refer to a specific person, place or thing like John Smith, London, UN, etc.	Mary/PROPN lives in Chicago/PROPN.
-
-PUNCT	Punctuation marks: like ‘Period: .’, ‘Comma: ,’, ‘Parentheses: ()’	Hello,/PUNCT world!/PUNCT
-
-SCONJ	Subordinating conjuction: That, if, while	Since/SCONJ he lost his money he couldn't go on the camping trip.
-
-SYM	Symbol: Currency symbols($), Mathematical operators(+,=), emojis and emoticons( :), 😝), etc.	Hello :)/SYM
-
-VERB	Verb: Run, sing, develop	I run/VERB 3 miles every morning.
-
-X	Other: Words that cannot be assigned any POS tag	He is my मित्र/X
-
-SPACE	Space: New line (\n), tab (\t), return (\r) or any combination of these characters is tagged as SPACE. This tag is not based on Universal POS tags.	Hello     /SPACE world!
-*/
-
+// See WINK_POS_TAGS and WINK_POS_LABELS in part-of-speech.ts for the tags
+// the game recognizes and the names it shows players.
 
 /**
  * Read the text in order and keep punctuation and spacing as plain strings.
  * For other tokens, keep the spelling, lemma and part of speech that
  * Wink assigns in this sentence. The game checks the destination later.
  *
+ * @param text - Dictionary text or a phrase entered on the start form.
+ * @returns Plain text and words in the order Wink found them. An empty input gives an empty list.
  * @throws Error if Wink reports a tag outside the list in `part-of-speech.ts`.
  */
 export function tokenizeToRichText(text: string): RichText {
@@ -81,7 +45,7 @@ export function tokenizeToRichText(text: string): RichText {
         // The game and the search graph must recognize the same tags.
         const pos = token.out(its.pos);
         if (!isWinkPosTag(pos)) {
-            throw new Error(`Unknown wink-nlp POS tag: ${pos}`);
+            throw new Error(`Wink returned an unrecognized part of speech: ${pos}`);
         }
 
         // The page can turn a word into a button. It always shows plain

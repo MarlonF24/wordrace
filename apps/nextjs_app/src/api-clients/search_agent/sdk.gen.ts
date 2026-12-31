@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { SearchCollideData, SearchCollideErrors, SearchCollideResponses, SearchRegularData, SearchRegularErrors, SearchRegularResponses } from './types.gen';
+import type { SearchCollideData, SearchCollideErrors, SearchCollideResponses, SearchDistanceData, SearchDistanceErrors, SearchDistanceResponses, SearchInfoSearchInfoGetData, SearchInfoSearchInfoGetResponses, SearchRegularData, SearchRegularErrors, SearchRegularResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -21,7 +21,16 @@ export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends 
 /**
  * Search
  *
- * Return a regular route or HTTP 404 when no legal route is found.
+ * Find a route that follows the request's game constraints.
+ *
+ * Args:
+ * request: Start and target words, allowed dictionary sections, and
+ * allowed parts of speech.
+ *
+ * Returns:
+ * The path starts at the supplied start word and ends at the target.
+ * An empty path with status unreachable means no legal route exists.
+ * With status incomplete, search stopped before it could decide.
  */
 export const searchRegular = <ThrowOnError extends boolean = false>(options: Options<SearchRegularData, ThrowOnError>): RequestResult<SearchRegularResponses, SearchRegularErrors, ThrowOnError> => (options.client ?? client).post<SearchRegularResponses, SearchRegularErrors, ThrowOnError>({
     url: '/search',
@@ -35,7 +44,18 @@ export const searchRegular = <ThrowOnError extends boolean = false>(options: Opt
 /**
  * Collide Search
  *
- * Return two meeting routes or HTTP 404 when no collision is found.
+ * Find two legal routes that meet at the same word.
+ *
+ * Args:
+ * request: Both endpoint words, plus the dictionary sections and parts of
+ * speech allowed for both sides.
+ *
+ * Returns:
+ * The ordered words for the start and target lanes, ending at their
+ * shared meeting word.
+ *
+ * If both paths are empty, check the status. With unreachable the sides
+ * cannot meet. With incomplete the search stopped before it could decide.
  */
 export const searchCollide = <ThrowOnError extends boolean = false>(options: Options<SearchCollideData, ThrowOnError>): RequestResult<SearchCollideResponses, SearchCollideErrors, ThrowOnError> => (options.client ?? client).post<SearchCollideResponses, SearchCollideErrors, ThrowOnError>({
     url: '/collide-search',
@@ -45,3 +65,33 @@ export const searchCollide = <ThrowOnError extends boolean = false>(options: Opt
         ...options.headers
     }
 });
+
+/**
+ * Distance
+ *
+ * Count the moves remaining without revealing a route.
+ *
+ * Args:
+ * request: Current words, race mode, allowed links and whether to use the
+ * search limits for saved reviews.
+ *
+ * Returns:
+ * A count for the whole race position, including both sides in Collide.
+ * Check status to tell whether the count is a minimum and, if the count
+ * is missing, whether search ruled out a route.
+ */
+export const searchDistance = <ThrowOnError extends boolean = false>(options: Options<SearchDistanceData, ThrowOnError>): RequestResult<SearchDistanceResponses, SearchDistanceErrors, ThrowOnError> => (options.client ?? client).post<SearchDistanceResponses, SearchDistanceErrors, ThrowOnError>({
+    url: '/distance',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Search Info
+ *
+ * Identify the dictionary version that a new search would use.
+ */
+export const searchInfoSearchInfoGet = <ThrowOnError extends boolean = false>(options?: Options<SearchInfoSearchInfoGetData, ThrowOnError>): RequestResult<SearchInfoSearchInfoGetResponses, unknown, ThrowOnError> => (options?.client ?? client).get<SearchInfoSearchInfoGetResponses, unknown, ThrowOnError>({ url: '/search-info', ...options });

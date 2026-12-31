@@ -1,0 +1,47 @@
+/** Run the background process that analyzes saved games and finishes delayed deletions.
+ * Running or importing this script starts processing immediately using SETTINGS.
+ * Normally it polls until SIGINT or SIGTERM. With --once it processes due searches
+ * until none remain and exits without waiting for future retries; unavailable search
+ * causes that mode to fail. Each turn also purges up to twenty expired deletions;
+ * --once does not promise to drain that separate backlog. The pool closes on exit.
+ */
+import { setTimeout } from 'node:timers/promises';
+import { processEvaluations, queueCompletedAnalyses } from './evaluations';
+import { purgeDeletedGames } from './history-deletion';
+import { pool } from '../pool';
+
+const once = process.argv.includes('--once');
+
+// Cancellation interrupts the idle wait; an active request finishes within its lease.
+const shutdown = new AbortController();
+process.once('SIGINT', () => shutdown.abort());
+process.once('SIGTERM', () => shutdown.abort());
+try {
+    let waitingForSearch = false;
+    do {
+        // Expired deletions must finish even when the search service is unavailable.
+        await purgeDeletedGames();
+        // Queue saved positions even during an outage. Only a successful health
+        // check allows processEvaluations to consume an attempt.
+        await queueCompletedAnalyses();
+        const processed = await processEvaluations();
+        if (processed === null) {
+            if (!waitingForSearch)
+                console.log('Waiting for the search service to become ready; evaluation attempts are preserved.');
+            waitingForSearch = true;
+            if (once) throw new Error('Search service is not ready. Start search before processing evaluations.');
+            await setTimeout(2_000, undefined, { signal: shutdown.signal });
+            continue;
+        }
+        if (waitingForSearch) console.log('Search service is ready. Processing evaluations.');
+        waitingForSearch = false;
+
+        // One-shot mode drains due work without sleeping until the next retry.
+        if (once && !processed) break;
+        if (!processed) await setTimeout(2_000, undefined, { signal: shutdown.signal });
+    } while (!shutdown.signal.aborted);
+} catch (error) {
+    if (!shutdown.signal.aborted) throw error;
+} finally {
+    await pool.end();
+}

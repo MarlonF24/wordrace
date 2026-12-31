@@ -6,9 +6,12 @@
  * PostgreSQL uses the last word in each list to decide whether the player
  * has finished. See `gamePlayerLink` for the move count and elapsed time.
  */
+import { isUuid } from '@/lib/database-id';
 import { db } from './client';
 import {
     playerTable,
+    evaluationTable,
+    racePositionTable,
     gameTable,
     gamePlayerLink,
     type RaceStep,
@@ -18,32 +21,34 @@ import {
 } from './schema';
 import { makeEnabledKeySet, type EnabledKeySet } from '@/lib/enabled-keys';
 import type { GameMode } from '@/lib/game-modes';
-import { eq, and, sql } from 'drizzle-orm';
+import { challengeForGame, ensureEvaluation } from '@/lib/challenges';
+import { isTokenInRecord } from '@/lib/legal-move';
+import { DictionaryRecordError } from '../dictionary/errors';
+import { eq, and, isNull, sql } from 'drizzle-orm';
 import { cache } from 'react';
+import { SETTINGS } from '@/settings';
 
 import { getWordRecord, type RichToken } from '../dictionary';
 import { tokenizeToRichText } from '@/lib/rich-text-tokenization';
 import { WINK_POS_TAGS, type WinkPosTag } from '@/lib/part-of-speech';
 
-const COLLIDE_FORBIDDEN_POS: ReadonlySet<WinkPosTag> = new Set([
-    'ADP',
-    'AUX',
-    'CCONJ',
-    'DET',
-    'PART',
-    'PRON',
-    'SCONJ',
-]);
+const COLLIDE_FORBIDDEN_POS: ReadonlySet<WinkPosTag> = new Set(['ADP', 'AUX', 'CCONJ', 'DET', 'PART', 'PRON', 'SCONJ']);
 
 // Store the allowed tags with the game so the buttons and hints use the same rules.
 const AVAILABLE_POS_BY_MODE: Record<GameMode, EnabledKeySet<WinkPosTag>> = {
-    normal: makeEnabledKeySet(WINK_POS_TAGS),
+    regular: makeEnabledKeySet(WINK_POS_TAGS),
     collide: makeEnabledKeySet(WINK_POS_TAGS.filter((tag) => !COLLIDE_FORBIDDEN_POS.has(tag))),
 };
 
 /**
  * Read the first word of the submitted start or target and check that
  * the mode allows its part of speech. For example, Collide excludes pronouns.
+ *
+ * @param text - Start form input. Only the first item from the tokenizer is used.
+ * @param label - Which input to identify if validation fails.
+ * @param mode - Determines which parts of speech the game allows.
+ * @returns The word as typed, its base form and its part of speech.
+ * @throws Error if the first item is absent, plain text or a disallowed word.
  */
 function readEndpoint(text: string, label: 'start' | 'target', mode: GameMode): RichToken {
     const token = tokenizeToRichText(text)[0];
@@ -61,16 +66,18 @@ function readEndpoint(text: string, label: 'start' | 'target', mode: GameMode): 
 }
 
 /**
- * Choose the dictionary word for a starting word or a later click.
+ * Choose the lowercase dictionary key for a starting word or a later click.
  * For example, “eats” leads to “eat” when the game uses lemmas.
  */
 function wordForGame(token: RichToken, settings: GameSettings): string {
-    return settings.lemmatise ? token.lemma : token.word;
+    return (settings.lemmatise ? token.lemma : token.word).toLowerCase();
 }
 
 /**
  * Register the ID from the browser cookie on the first visit.
  * Repeated or simultaneous requests leave the original creation time intact.
+ *
+ * @param playerId - UUID the proxy assigned to this browser.
  */
 export async function ensurePlayerExists(playerId: string): Promise<void> {
     await db.insert(playerTable).values({ id: playerId }).onConflictDoNothing();
@@ -79,19 +86,24 @@ export async function ensurePlayerExists(playerId: string): Promise<void> {
 /**
  * Read one player's moves together with the rules for their game.
  *
- * The page and the hint request both need the player's latest words.
- * Return undefined if this player has no record for the requested game.
+ * @param gameId - Game requested in a page URL, hint or analysis request.
+ * @param playerId - Player identified by the request cookie.
+ * @returns The player's saved progress and game, or undefined for a malformed
+ * ID, a game the player has never joined or one hidden during the Undo period.
  */
 export async function getPlayerRace(gameId: string, playerId: string) {
+    // Invalid text in a UUID comparison would make PostgreSQL reject the query.
+    if (!isUuid(gameId) || !isUuid(playerId)) return undefined;
     return db.query.gamePlayerLink.findFirst({
-        where: { gameId, playerId },
+        where: { gameId, playerId, deletedAt: { isNull: true } },
         with: { game: true },
     });
 }
 
 /**
  * Create a game and register its creator as the first player and administrator.
- * Both records are saved together. If either insert fails, neither is kept.
+ * The game, membership and initial position are saved together with the shared
+ * evaluation reference. A failed write leaves none of this new race behind.
  *
  * The game uses the first word of each input. With “Use lemmas” enabled,
  * “eats” becomes “eat”. If the player chose “eat” and “eats”, the two sides
@@ -124,18 +136,23 @@ export async function createGame(playerId: string, gameData: GameSettings) {
 
     // Check the same spellings that the race will save. For example, when
     // the player enters “eats”, the fixed target may actually be “eat”.
-    const race = { ...settings, startWord, targetWord };
+    const race = { ...settings, startWord, targetWord, availablePos: AVAILABLE_POS_BY_MODE[settings.mode] };
     await Promise.all([getWordRecordForGame(race, startWord), getWordRecordForGame(race, targetWord)]);
 
-    // Keep dictionary reads outside the transaction. Only the two writes must
-    // succeed together so a failed registration cannot leave a game with no player.
+    // Keep dictionary reads outside the transaction. The new race, membership,
+    // position and evaluation reference must commit together.
     return db.transaction(async (transaction) => {
-        const [game] = await transaction.insert(gameTable).values({
-            ...race,
-            availablePos: AVAILABLE_POS_BY_MODE[settings.mode],
-        }).returning();
+        // Games with the same words, rules and dictionary can reuse the same analysis.
+        const evaluationId = await ensureEvaluation(transaction, challengeForGame(race));
+        const [game] = await transaction
+            .insert(gameTable)
+            .values({
+                evaluationId,
+                ...race,
+            })
+            .returning();
 
-        // Start both clocks together. In normal mode the target list keeps its
+        // Start both clocks together. In regular mode the target list keeps its
         // initial word, so the same completion check works for both modes.
         const timestamp = Date.now();
         await transaction.insert(gamePlayerLink).values({
@@ -145,6 +162,9 @@ export async function createGame(playerId: string, gameData: GameSettings) {
             startLinks: [{ word: startWord, timestamp }],
             targetLinks: [{ word: targetWord, timestamp }],
         });
+        await transaction
+            .insert(racePositionTable)
+            .values({ gameId: game.id, playerId, startIndex: 0, targetIndex: 0, evaluationId });
         return game;
     });
 }
@@ -157,15 +177,17 @@ export async function createGame(playerId: string, gameData: GameSettings) {
  *
  * @param game - Race settings with the target spelling already resolved.
  * @param word - Spelling to look up. If the game uses lemmas, pass “eat” for “eats”.
+ * @param reader - Pass the move transaction while holding a row lock. Page
+ * renders can omit this to use the dictionary client.
  * @returns The word record with unselected fields removed.
  * @throws DictionaryRecordError if the word is missing. A word with no
- * selected sections is allowed only as the fixed target of a Normal race.
+ * selected sections is allowed only as the fixed target of a Regular race.
  */
-export const getWordRecordForGame = cache((game: GameSettings, word: string) => {
+export const getWordRecordForGame = cache((game: GameSettings, word: string, reader?: Pick<typeof db, 'select'>) => {
     // Reaching the fixed target ends the race. Match the exact spelling
     // PostgreSQL uses to decide whether the two histories have met.
-    const isFixedTarget = game.mode === 'normal' && word === game.targetWord;
-    return getWordRecord(word, game, { requireSelectedSection: !isFixedTarget });
+    const isFixedTarget = game.mode === 'regular' && word === game.targetWord;
+    return getWordRecord(word, game, { requireSelectedSection: !isFixedTarget, reader });
 });
 
 /**
@@ -173,10 +195,10 @@ export const getWordRecordForGame = cache((game: GameSettings, word: string) => 
  *
  * The server chooses between the displayed spelling and the word's dictionary
  * form (lemma) using the saved game rules. Before saving the move, it checks
- * that the destination exists. Only the fixed target in Normal can lack
+ * that the destination exists. Only the fixed target in Regular can lack
  * all selected sections.
- * The browser supplies the token. The server does not check whether that
- * token appeared in the previous entry.
+ * The browser supplies the token. The server checks its spelling, lemma and
+ * part of speech against the text this game allows the player to see.
  *
  * @param gameId - Game that supplies the rules for the move.
  * @param playerId - Player whose history is updated.
@@ -192,54 +214,80 @@ export async function addRaceStep(
     token: RichToken,
     side: 'start' | 'target' = 'start'
 ) {
-    // A click comes from the browser. Only the saved game determines which rules apply.
-    const game = await db.query.gameTable.findFirst({
-        where: {
-            id: gameId,
-        },
-    });
-    if (!game) {
-        throw new Error('Game not found');
-    }
+    // The browser supplies the game ID. Only a saved game can tell us its rules.
+    if (!isUuid(gameId)) throw new Error('Game not found');
+    const [saved] = await db
+        .select({ game: gameTable, expectedGraphId: evaluationTable.expectedGraphId })
+        .from(gameTable)
+        .innerJoin(evaluationTable, eq(evaluationTable.id, gameTable.evaluationId))
+        .where(eq(gameTable.id, gameId));
+    if (!saved) throw new Error('Game not found');
+    const { game, expectedGraphId } = saved;
 
     // Server actions receive values from the browser even when callers use TypeScript.
     if (side !== 'start' && side !== 'target') {
         throw new Error('Choose the start or target side of the race.');
     }
 
-    // Normal games have a fixed target, even though both histories exist.
+    // Regular games have a fixed target, even though both histories exist.
     if (side === 'target' && game.mode !== 'collide') {
         throw new Error('Only Collide games allow moves from the target word.');
     }
 
-    // Apply the same part-of-speech restriction as the word buttons.
-    if (!game.availablePos[token.pos]) {
-        throw new Error(`POS "${token.pos}" is unavailable in this game`);
-    }
+    // Lock this membership until the move is validated and saved. Two tabs must
+    // validate against successive positions, not both against an outdated entry.
+    return db.transaction(async (transaction) => {
+        const visiblePlayer = and(
+            eq(gamePlayerLink.gameId, gameId),
+            eq(gamePlayerLink.playerId, playerId),
+            isNull(gamePlayerLink.deletedAt)
+        );
+        const [progress] = await transaction.select().from(gamePlayerLink).where(visiblePlayer).for('update');
+        if (!progress) throw new DictionaryRecordError('You have not joined this game.');
+        if (progress.found)
+            throw new DictionaryRecordError('This race is already complete. Start another race to keep exploring.');
 
-    const dictionaryWord = wordForGame(token, game);
+        // The saved entry supplies the real token. A valid destination alone does
+        // not establish that the player could click it from this position.
+        const historyColumn = side === 'start' ? 'startLinks' : 'targetLinks';
+        const source = progress[historyColumn].at(-1);
+        if (!source) throw new Error('The saved race has no current word.');
 
-    // Check the destination before changing either history.
-    const record = await getWordRecordForGame(game, dictionaryWord);
+        // Reuse the connection holding the lock for both lookups. If every
+        // move waited for a second connection, a full pool could never drain.
+        const sourceRecord = await getWordRecordForGame(game, source.word, transaction);
+        if (!token || !game.availablePos[token.pos] || !isTokenInRecord(sourceRecord, token)) {
+            throw new DictionaryRecordError(
+                'That word is not a legal link from your current entry. Reload the race and choose a highlighted word.'
+            );
+        }
 
-    // Save the time of this move alongside the word so the page can show each interval.
-    const newStep: RaceStep = {
-        word: dictionaryWord,
-        timestamp: Date.now(),
-    };
+        // Look up the destination before saving either the word or its position.
+        const dictionaryWord = wordForGame(token, game);
+        const record = await getWordRecordForGame(game, dictionaryWord, transaction);
+        const newStep: RaceStep = { word: dictionaryWord, timestamp: Date.now() };
 
-    // Append in PostgreSQL so two writes cannot replace each other's history.
-    // The database recalculates the move count and completion status.
-    const historyColumn = side === 'start' ? 'startLinks' : 'targetLinks';
+        // A game can survive a dictionary deployment. Keep its route available,
+        // but do not certify a finish assembled under different dictionary versions.
+        const sameDictionary = expectedGraphId === SETTINGS.dictionaryGraphId;
 
-    const [updatedPlayerGame] = await db
-        .update(gamePlayerLink)
-        .set({
-            [historyColumn]: sql`${gamePlayerLink[historyColumn]} || ${JSON.stringify([newStep])}::jsonb`,
-        })
-        .where(and(eq(gamePlayerLink.gameId, gameId), eq(gamePlayerLink.playerId, playerId)))
-        .returning();
-
-    if (!updatedPlayerGame) throw new Error('The player has not joined this game.');
-    return { record, newStep, found: updatedPlayerGame.found };
+        // Both lanes share the membership lock and the database completion calculation.
+        const [updated] = await transaction
+            .update(gamePlayerLink)
+            .set({
+                [historyColumn]: sql`${gamePlayerLink[historyColumn]} || ${JSON.stringify([newStep])}::jsonb`,
+                dictionaryUnchanged: progress.dictionaryUnchanged && sameDictionary,
+            })
+            .where(visiblePlayer)
+            .returning();
+        // Preserve the actual interleaving of Collide moves. Millisecond timestamps
+        // alone cannot distinguish simultaneous moves made from different tabs.
+        await transaction.insert(racePositionTable).values({
+            gameId,
+            playerId,
+            startIndex: updated.startLinks.length - 1,
+            targetIndex: updated.targetLinks.length - 1,
+        });
+        return { record, newStep, found: updated.found };
+    });
 }

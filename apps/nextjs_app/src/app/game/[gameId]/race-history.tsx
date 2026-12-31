@@ -1,3 +1,4 @@
+/** Show how long the player took between clicks on one side of the race. */
 import { History } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
@@ -86,7 +87,11 @@ export function RaceHistory({ currentLinks, className }: HistoryProps & { classN
     )
 }
 
-/** Show the latest word first. Calculate each time gap in the original order. */
+/** Show the latest word first while measuring time between consecutive clicks.
+ *
+ * @param props.currentLinks - One side’s saved words, starting with its initial word.
+ * @returns A list of words and elapsed times. The initial word is marked “Start”.
+ */
 function HistoryList({ currentLinks }: HistoryProps) {
     // Pair each word with its time before reversing the rows for display.
     // Reversing the saved steps themselves would change the current word.

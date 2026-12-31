@@ -8,9 +8,7 @@ import { isDictionaryRecordError, type RichToken } from '../dictionary';
  * Tell the word button whether the move was saved. A failed dictionary
  * lookup includes a message that the page can show to the player.
  */
-export type AddRaceStepActionResult =
-    | { success: true }
-    | { success: false; error: string };
+export type AddRaceStepActionResult = { success: true } | { success: false; error: string };
 
 /**
  * Save a move for the player identified by this request's cookie.
@@ -29,6 +27,8 @@ export async function addRaceStepAction(
 ): Promise<AddRaceStepActionResult> {
     const playerId = await getPlayerIdFromCookie();
     try {
+        // Save the move and position together. The worker discovers completed
+        // histories and attaches their analyses on its next turn.
         await service.addRaceStep(gameId, playerId, token, side);
         return { success: true };
     } catch (error) {

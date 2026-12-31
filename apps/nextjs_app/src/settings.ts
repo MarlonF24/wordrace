@@ -1,10 +1,10 @@
 /** Typed, immutable server configuration resolved from environment variables. */
 
-import {
-    Settings,
-    createSyncSettings,
-    fromEnvironmentSync,
-} from 'tydantic-settings';
+import { Settings, createSyncSettings, fromEnvironmentSync } from 'tydantic-settings';
+
+/** A worker owns the saved position for one minute. Reserve five seconds to save its answer. */
+export const EVALUATION_LEASE_MS = 60_000;
+const MAX_VERIFICATION_SECONDS = EVALUATION_LEASE_MS / 1_000 - 5;
 
 /**
  * Validated server settings read from environment variables by SETTINGS.
@@ -36,6 +36,10 @@ const settingsSchema = Settings({
      * reporting Offline. This is a request timeout, not a graph-depth limit.
      */
     mlSearchTimeoutSeconds: Settings.Number({ default: 10, minimum: 1 }),
+    /** Maximum seconds to wait for search when analyzing a saved position. */
+    verificationRequestTimeoutSeconds: Settings.Number({ default: 40, minimum: 1, maximum: MAX_VERIFICATION_SECONDS }),
+    /** Graph identity declared to match the playable dictionary. Empty disables public proof claims. */
+    dictionaryGraphId: Settings.String({ default: '' }),
     /** Base URL of the Python route-search service, used by the generated client. */
     searchAgentUrl: Settings.String({
         default: 'http://localhost:8000',
@@ -53,8 +57,4 @@ const settingsSchema = Settings({
  * Nested environment-variable names use two underscores. Field meanings and
  * defaults are defined in settingsSchema.
  */
-export const SETTINGS = createSyncSettings(
-    settingsSchema,
-    [fromEnvironmentSync()],
-    { nestingSeparator: '__' }
-);
+export const SETTINGS = createSyncSettings(settingsSchema, [fromEnvironmentSync()], { nestingSeparator: '__' });

@@ -6,7 +6,7 @@ import { Input } from '@/components/ui/input';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { ArrowRight, Info, SlidersHorizontal } from 'lucide-react';
 import { startGameAction } from './start-game-action';
-import { GAME_MODES, type GameMode } from '@/lib/game-modes';
+import { DEFAULT_GAME_MODE, GAME_MODES, isGameMode } from '@/lib/game-modes';
 import { makeEnabledKeySet, type EnabledKeySet } from '@/lib/enabled-keys';
 import type { GameSettings } from '@/lib/db/data/schema';
 import {
@@ -82,16 +82,6 @@ function selectedSections<T extends SelectableLexicalKey>(
     choices: readonly T[]
 ): EnabledKeySet<T> {
     return makeEnabledKeySet(choices.filter((section) => selected.has(section)));
-}
-
-/**
- * Check that a submitted form value names a configured game mode.
- *
- * @param value - FormData field that may be text, a file, or absent.
- * @returns True if the form supplied the name of a mode the game supports.
- */
-function isGameMode(value: FormDataEntryValue | null): value is GameMode {
-    return typeof value === 'string' && Object.hasOwn(GAME_MODES, value);
 }
 
 /**
@@ -258,7 +248,7 @@ export default function StartGameForm() {
                 </span>
                 <RadioGroup
                     aria-labelledby="mode-label"
-                    defaultValue="normal"
+                    defaultValue={DEFAULT_GAME_MODE}
                     name="mode"
                     className="grid-cols-2 gap-3"
                 >

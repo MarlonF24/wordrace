@@ -4,34 +4,34 @@
  * Only the Wink tag affects whether the player can click a particular word.
  */
 export const WIKTIONARY_POS_TAGS = [
-    "phrase",
-    "adv_phrase",
-    "suffix",
-    "infix",
-    "prep",
-    "adv",
-    "article",
-    "prep_phrase",
-    "contraction",
-    "intj",
-    "name",
-    "pron",
-    "postp",
-    "adj",
-    "circumfix",
-    "num",
-    "verb",
-    "proverb",
-    "conj",
-    "affix",
-    "noun",
-    "punct",
-    "symbol",
-    "prefix",
-    "character",
-    "particle",
-    "det",
-    "interfix"
+    'phrase',
+    'adv_phrase',
+    'suffix',
+    'infix',
+    'prep',
+    'adv',
+    'article',
+    'prep_phrase',
+    'contraction',
+    'intj',
+    'name',
+    'pron',
+    'postp',
+    'adj',
+    'circumfix',
+    'num',
+    'verb',
+    'proverb',
+    'conj',
+    'affix',
+    'noun',
+    'punct',
+    'symbol',
+    'prefix',
+    'character',
+    'particle',
+    'det',
+    'interfix',
 ] as const;
 
 /** Part of speech of a complete dictionary entry, such as `noun`. */
@@ -49,30 +49,52 @@ export const WIKTIONARY_POS_TAGS_SET: ReadonlySet<string> = new Set(WIKTIONARY_P
  * See https://winkjs.org/wink-nlp/part-of-speech.html for examples by tag.
  */
 export const WINK_POS_TAGS = [
-    "ADJ",
-    "ADP",
-    "ADV",
-    "AUX",
-    "CCONJ",
-    "DET",
-    "INTJ",
-    "NOUN",
-    "NUM",
-    "PART",
-    "PRON",
-    "PROPN",
-    "PUNCT",
-    "SCONJ",
-    "SYM",
-    "VERB",
-    "X",
-    "SPACE"
+    'ADJ',
+    'ADP',
+    'ADV',
+    'AUX',
+    'CCONJ',
+    'DET',
+    'INTJ',
+    'NOUN',
+    'NUM',
+    'PART',
+    'PRON',
+    'PROPN',
+    'PUNCT',
+    'SCONJ',
+    'SYM',
+    'VERB',
+    'X',
+    'SPACE',
 ] as const;
 
 /**
  * Part of speech of one occurrence, such as `NOUN`. Stored in `RichToken.pos`.
  */
 export type WinkPosTag = (typeof WINK_POS_TAGS)[number];
+
+/** Names shown when explaining which words a player may click. */
+export const WINK_POS_LABELS: Record<WinkPosTag, string> = {
+    ADJ: 'Adjectives',
+    ADP: 'Prepositions',
+    ADV: 'Adverbs',
+    AUX: 'Auxiliary verbs',
+    CCONJ: 'Coordinating conjunctions',
+    DET: 'Determiners',
+    INTJ: 'Interjections',
+    NOUN: 'Nouns',
+    NUM: 'Numbers',
+    PART: 'Particles',
+    PRON: 'Pronouns',
+    PROPN: 'Proper nouns',
+    PUNCT: 'Punctuation',
+    SCONJ: 'Subordinating conjunctions',
+    SYM: 'Symbols',
+    VERB: 'Verbs',
+    X: 'Other words',
+    SPACE: 'Whitespace',
+};
 
 export const WINK_POS_TAGS_SET: ReadonlySet<string> = new Set(WINK_POS_TAGS);
 
