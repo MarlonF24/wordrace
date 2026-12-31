@@ -1,3 +1,5 @@
+import { Suspense } from 'react';
+import { RecordsPreview } from './explore/records-preview';
 import { cn } from "@/lib/utils";
 import { ArrowRight } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -50,7 +52,7 @@ function ExampleRoute() {
 /** Explain how a click moves the player, then let them choose the words and rules. */
 export default function WelcomePage() {
   return (
-    <main className="welcome flex grow shrink-0 items-center justify-center px-4 py-5 sm:px-7 md:py-8">
+    <main className="welcome flex grow shrink-0 flex-col items-center justify-center gap-10 px-4 py-5 sm:px-7 md:py-8">
       <div className="welcome-layout grid w-full max-w-5xl grid-cols-1 items-center justify-items-center gap-5 md:grid-cols-[minmax(0,max-content)_minmax(21rem,42%)] md:justify-center md:gap-[clamp(2rem,6vw,5rem)]">
         <div className="welcome-intro flex flex-col items-center gap-3 text-center md:items-start md:gap-6 md:text-left">
           <h1 className="font-(family-name:--font-space-grotesk) text-[clamp(2.5rem,11vw,3.5rem)] font-bold leading-[0.98] tracking-tight md:text-[clamp(3rem,6.6vw,5.25rem)]">
@@ -72,6 +74,7 @@ export default function WelcomePage() {
           </CardContent>
         </Card>
       </div>
+      <Suspense fallback={<div className="h-28 w-full max-w-5xl" aria-label="Loading distance records" />}><RecordsPreview /></Suspense>
     </main>
   );
 }

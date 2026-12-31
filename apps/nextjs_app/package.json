@@ -10,10 +10,12 @@
     "db:dictionary": "bun src/lib/db/dictionary/seed.ts",
     "db:migrate": "bun src/lib/db/migrate.ts",
     "db:push": "drizzle-kit push",
-    "search:generate-client": "bunx openapi-ts"
+    "search:generate-client": "bunx openapi-ts",
+    "records:process": "bun src/lib/db/data/evaluation-worker.ts"
   },
   "dependencies": {
     "@eslint-community/eslint-utils": "^4.9.1",
+    "@tanstack/react-table": "^9.3.8",
     "ajv": "^8.18.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -24,6 +26,7 @@
     "radix-ui": "^1.4.3",
     "react": "19.2.3",
     "react-dom": "19.2.3",
+    "react-force-graph-2d": "^1.29.4",
     "tailwind-merge": "^3.5.0",
     "tydantic-settings": "^0.1.2",
     "wink-eng-lite-web-model": "^1.8.1",

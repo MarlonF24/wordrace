@@ -1,6 +1,8 @@
 "use client";
 
+import Link from 'next/link';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { redirect } from "next/navigation";
 import type { Game } from "@/lib/db/data/schema";
@@ -29,7 +31,7 @@ export function GameCompletionDialog({ game, gamePlayerLink }: {
         <Dialog open={true}>
             <DialogContent showCloseButton={false} className="max-h-[90dvh] overflow-y-auto wrap-anywhere bg-card text-card-foreground">
                 <DialogHeader>
-                    <DialogTitle>Found!</DialogTitle>
+                    <DialogTitle><Badge variant="success" className="text-base">Found!</Badge></DialogTitle>
                 </DialogHeader>
 
                 <div className="min-w-0">
@@ -44,7 +46,8 @@ export function GameCompletionDialog({ game, gamePlayerLink }: {
 
                     <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:justify-center">
                         <Button onClick={() => startGameAction(game)}>Same Settings</Button>
-                        <Button onClick={() => redirect("/")}>Welcome Page</Button>
+                        <Button asChild variant="outline"><Link href={`/explore/race/${game.id}`}>Review your route</Link></Button>
+                        <Button onClick={() => redirect("/")} variant="outline">New words</Button>
                     </div>
                 </div>
             </DialogContent>

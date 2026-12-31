@@ -17,6 +17,9 @@
   --muted-foreground: oklch(0.3150 0 0);
   --accent: oklch(0.7965 0.1202 76.8908);
   --accent-foreground: oklch(0.2178 0 0);
+  /* Success marks completed or verified outcomes, not ordinary actions. */
+  --success: oklch(0.8000 0.1050 150);
+  --success-foreground: oklch(0.2200 0.0350 150);
   --destructive: oklch(0.6316 0.1591 22.7521);
   --destructive-foreground: oklch(1.0000 0 0);
   --border: oklch(0.3485 0 0);
@@ -116,6 +119,8 @@
   --color-border: var(--border);
   --color-destructive-foreground: var(--destructive-foreground);
   --color-destructive: var(--destructive);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
   --color-accent-foreground: var(--accent-foreground);
   --color-accent: var(--accent);
   --color-muted-foreground: var(--muted-foreground);
@@ -158,6 +163,8 @@ body {
   --muted-foreground: oklch(0.7850 0.0200 80.7054);
   --accent: oklch(0.7965 0.1202 76.8908);
   --accent-foreground: oklch(0.2178 0 0);
+  --success: oklch(0.7400 0.1150 150);
+  --success-foreground: oklch(0.1800 0.0250 150);
   --destructive: oklch(0.6316 0.1591 22.7521);
   --destructive-foreground: oklch(1.0000 0 0);
   --border: oklch(0.7200 0.0300 247.8497);
@@ -208,7 +215,7 @@ body {
 
 /* The dots stay behind the introduction so the dictionary text has a plain background. */
 .welcome {
-  background-color: var(--color-race-board);
+  background-color: var(--background);
   background-image: radial-gradient(#ffffff1a 1px, transparent 1px);
   background-size: 18px 18px;
 }
@@ -357,3 +364,61 @@ body {
     @apply sr-only;
   }
 }
+
+/* Exploration shares the game's palette while leaving long tables on a plain surface. */
+.explore-page {
+  background-image: radial-gradient(#ffffff16 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+.explore-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  border: 2px solid var(--border);
+  border-bottom: 0;
+  border-radius: 0.6rem 0.6rem 0 0;
+  padding: 0.8rem 1rem;
+  background: var(--nav);
+  font-size: 0.875rem;
+  font-weight: 800;
+}
+.explore-tab-active {
+  color: var(--card-foreground);
+  background: var(--card);
+}
+@keyframes word-reveal {
+  from { opacity: 0; transform: translateY(6px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.word-graph-selection { animation: word-reveal 180ms ease-out; }
+@media (prefers-reduced-motion: reduce) {
+  .word-graph-selection { animation: none; }
+}
+
+
+
+/* A root-scoped Radix toast keeps Undo available while moving between history views. */
+.history-deletion-viewport {
+  position: fixed;
+  right: 1rem;
+  bottom: 1rem;
+  z-index: 100;
+  display: grid;
+  gap: 0.75rem;
+  width: min(26rem, calc(100vw - 2rem));
+  list-style: none;
+}
+.history-deletion-toast {
+  overflow: hidden;
+  border: 2px solid var(--border);
+  background: var(--card);
+  color: var(--card-foreground);
+  box-shadow: var(--shadow-sm);
+}
+.history-undo-progress {
+  height: 3px;
+  background: var(--primary);
+  transform-origin: left;
+  animation: history-undo-countdown linear forwards;
+}
+@keyframes history-undo-countdown { to { transform: scaleX(0); } }
