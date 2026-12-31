@@ -15,7 +15,12 @@ import pytest
 import torch
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from search_agent.db import EMBEDDING_DIMENSION, SelectableLexicalKey, WinkPosTag
+from search_agent.db import (
+    EMBEDDING_DIMENSION,
+    GameMode,
+    SelectableLexicalKey,
+    WinkPosTag,
+)
 from search_agent.search.contracts import (
     EdgeConstraints,
     EdgeDirection,
@@ -177,7 +182,7 @@ def test_graph_features_cover_arbitrary_masks_and_match_graph_degrees(
             np.testing.assert_array_equal(values[:, :-8], background)
 
     # Joint-label histograms count each retained relation, including alternate labels on one edge.
-    prepare_relation_histograms(tables, 12)
+    prepare_relation_histograms(tables)
     histograms = RelationHistograms.load(tables / "relations")
     projected = histograms.values(np.array([0, -1]), EdgeConstraints())
     assert np.expm1(
@@ -275,7 +280,7 @@ def test_route_data_keeps_unseen_rule_families_out_of_training(
     )
     # Exercise trace collection and histogram sidecars through the existing full preparation test.
     teacher_spec = GraphFeatureSettings(landmarks=2, filtered_local=False)
-    teacher_index = GraphFeatureIndex.load(backgrounds / "normal-all-raw/index.npz")
+    teacher_index = GraphFeatureIndex.load(backgrounds / "regular-all-raw/index.npz")
     teacher = build_model(
         ResidualMLPSettings(
             features=FeatureInputSettings(
@@ -297,7 +302,6 @@ def test_route_data_keeps_unseen_rule_families_out_of_training(
             "traced_targets_per_rule": 1,
             "include_relation_histograms": True,
             "include_path_witnesses": True,
-            "all_dictionary_words": True,
         }
     )
     cases = rule_cases(settings)
@@ -315,15 +319,21 @@ def test_route_data_keeps_unseen_rule_families_out_of_training(
     workers.root.mkdir()
     prepare_data(workers, settings, minimum_free_gib=1)
 
-    # Completed stages are reused, while redundant worker aggregates are discarded.
+    # The parent assembles the three stages once. A restart can use fewer workers.
     stage_files = [
         settings.output_dir / stage / "dataset.pt"
         for stage in ("training", "validation", "test")
     ]
     timestamps = [path.stat().st_mtime_ns for path in stage_files]
-    prepare_data(workers, settings, minimum_free_gib=1)
+    prepare_data(
+        workers.model_copy(update={"workers": 1}), settings, minimum_free_gib=1
+    )
     assert timestamps == [path.stat().st_mtime_ns for path in stage_files]
-    assert not list((workers.root / "fresh-workers").glob("pool-*/worker-*/training"))
+    # A completed directory must not silently accept a different sampling seed.
+    with pytest.raises(ValueError, match="Inputs differ"):
+        prepare_data(
+            workers, settings.model_copy(update={"seed": 123}), minimum_free_gib=1
+        )
 
     # The shared layout is sufficient to resume; no second completion marker is written.
     assert (
@@ -431,7 +441,7 @@ def test_actual_searches_allow_long_paths_and_two_outgoing_lanes(
 
     # The cycle needs nine forward moves, or three from the opposite root.
     regular = asyncio.run(
-        search_case(graph, words, word_ids, 0, 9, estimate, 30, "regular", 5)
+        search_case(graph, words, word_ids, 0, 9, estimate, 30, GameMode.REGULAR, 5)
     )
     from search_agent.search.contracts import CollideSearchPolicy
 
@@ -444,7 +454,7 @@ def test_actual_searches_allow_long_paths_and_two_outgoing_lanes(
             9,
             estimate,
             30,
-            "collide",
+            GameMode.COLLIDE,
             5,
             CollideSearchPolicy(ordering="uniform_cost", alternate_lanes=True),
         )

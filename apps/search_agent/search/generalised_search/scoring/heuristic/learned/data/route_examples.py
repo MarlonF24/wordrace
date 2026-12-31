@@ -1,11 +1,14 @@
-"""Generate exact labels across varied masks while keeping serving features general.
+"""Create training examples for predicting the number of moves left in a race.
 
-Training rules, unseen validation rules and final-test rules are fixed before
-labels are generated. Both word forms and every traversal direction of a held-out mask stay outside
-training.
-All rows use the same two unrestricted background graphs and tagged adjacency.
-Labels are minimum path costs. This generator currently assigns each move cost 1
-and obtains those labels through unweighted reverse breadth-first search.
+Each row describes a starting word, a target and the rules for following links.
+The answer is the fewest moves needed to reach the target, or -1 if no route
+exists. Following links backwards from the target gives all the answers for
+that target in one search.
+
+Call generate(settings) or run this module to write the examples. Workers
+save their results under shards/<case number>. Once every case is complete,
+the parent process combines them into training, validation and test files.
+Importing this module leaves the files untouched.
 """
 
 from __future__ import annotations
@@ -13,8 +16,10 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import multiprocessing
 import shutil
 import time
+from concurrent.futures import ProcessPoolExecutor
 from enum import IntEnum
 from functools import partial
 from pathlib import Path
@@ -22,11 +27,10 @@ from typing import Literal, TypedDict
 
 import igraph as ig
 import numpy as np
-import polars as pl
 import torch
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, TypeAdapter
 from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
-from search_agent.db import SelectableLexicalKey, WinkPosTag
+from search_agent.db import GameMode, SelectableLexicalKey, WinkPosTag
 from search_agent.search.contracts import (
     EdgeConstraints,
     EdgeDirection,
@@ -36,7 +40,13 @@ from search_agent.search.graph.adjacency import (
     TAGGED_LAYOUT_FILENAME,
     prepare_tagged_edges,
 )
-from search_agent.search.graph.artifacts import GraphIdentity
+from search_agent.search.graph.artifacts import (
+    GRAPH_EDGES_FILENAME,
+    GRAPH_NODES_FILENAME,
+    GRAPH_TAGGED_DIRECTORY,
+    GraphIdentity,
+    read_graph_nodes,
+)
 from search_agent.search.network_analysis.analysis import load_network
 from search_agent.search.profiles import (
     ALL_LEXICAL_FIELDS,
@@ -57,9 +67,12 @@ from ..features.assembly import (
     build_cost_features,
 )
 from ..features.graph.index import (
+    WORD_FORMS,
     GraphFeatureIndex,
+    background_index_path,
 )
 from ..features.graph.lookup import (
+    ALLOWED_NEIGHBOUR_FEATURE_NAMES,
     GraphFeatureLookup,
     GraphFeatureSettings,
     RelationHistograms,
@@ -75,6 +88,10 @@ from ..features.schema import (
 from .storage import (
     MapCostDataset,
 )
+
+# Compare the full set of reference words with its first eight words.
+# Saved reference paths use the smaller set in both comparisons.
+COMPARISON_LANDMARKS = 8
 
 
 class SourceCohort(IntEnum):
@@ -102,19 +119,20 @@ class SourceCohort(IntEnum):
 def collect_scored_words(
     observed: list[int], rng: np.random.Generator, vertices: np.ndarray
 ) -> None:
-    """Append up to 256 sampled candidate IDs per scoring batch, bounded to 8192 IDs.
+    """Remember some words the teacher model considered during a real search.
 
-    The caller owns the list and random generator for one target's search.
-    Sampling across batches retains later search decisions within a fixed budget.
+    Args:
+        observed: Word IDs already sampled for this target. Append until the list is full.
+        rng: Generator for this case. Each batch is sampled without replacement.
+        vertices: Word IDs in the current batch. A word can recur across batches.
     """
-
-    # Bound the collected search observations so one target cannot dominate memory.
-    if len(observed) < 8192:
-        observed.extend(
-            rng.choice(
-                vertices, min(256, len(vertices), 8192 - len(observed)), replace=False
-            ).tolist()
-        )
+    # Limit each batch so the list can include decisions later in the search.
+    remaining = 8192 - len(observed)
+    if remaining > 0:
+        count = min(256, len(vertices), remaining)
+        # Search can supply an unordered set. The same seed must choose the
+        # same word IDs when another Python process takes over a case.
+        observed.extend(rng.choice(np.sort(vertices), count, replace=False).tolist())
 
 
 class ExampleMetadata(TypedDict):
@@ -142,34 +160,40 @@ class ExampleMetadata(TypedDict):
 def sample_goal_rows(
     graph: ig.Graph,
     goal: int,
-    eligible: np.ndarray,
-    eligible_mask: np.ndarray,
     count: int,
     rng: np.random.Generator,
     costs_to_target: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Label random sources, cost-balanced sources, and actual outgoing moves.
+    """Sample starting words and label their distances to one target.
 
     Args:
-        graph: Directed graph containing the links permitted by this rule case.
-        goal: Target vertex ID used by the reverse search.
-        eligible: Vertex IDs permitted as sampled words.
-        eligible_mask: Boolean array indexed by vertex ID, used to retain eligible
-            outgoing neighbours when constructing legal-next-word comparisons.
-        count: Number of rows to produce. Must be divisible by eight.
-        rng: Generator controlling source and neighbour sampling.
+        graph: Directed links allowed by the case, including isolated words.
+        goal: Target's word ID.
+        count: Number of examples. Each group of eight includes four random
+            starts, two sampled by distance and two possible next moves.
+        rng: Random generator for this case. A word may be sampled more than once.
+        costs_to_target: Optional distances indexed by word ID, with infinity
+            for unreachable words. Omit to calculate them here.
 
-    Returns source IDs, exact labels (-1 for unreachable), cohort codes, local
-    partner-row indices, and parent vertex IDs. Random and cost-stratified
-    sources exclude the target itself. A legal next move can reach the target.
-    Source sampling is with replacement. Repeated rows remain visible.
+    Returns:
+        Source IDs, distances (-1 for unreachable), sampling methods, partner
+        row numbers and parent word IDs. A row outside a pair points to itself
+        and has parent -1. A direct move to the target has distance zero left.
+
+    Raises:
+        ValueError: The number of examples is not a positive multiple of eight.
     """
-    # One reversed search labels every source, including all of their neighbours.
+    if count < 8 or count % 8:
+        raise ValueError("Each target needs a positive multiple of eight examples.")
+
+    # Use one backward search for all candidate starts, including the next moves.
     if costs_to_target is None:
         costs_to_target = np.asarray(
             graph.distances(source=[goal], mode="in")[0], dtype=np.float32
         )
-    pool = eligible[eligible != goal]
+
+    # Ordinary starts exclude the target. A next move can still finish the race.
+    pool = np.delete(np.arange(len(costs_to_target)), goal)
     random_count, balanced_count = count // 2, count // 4
     sources = rng.choice(pool, size=random_count).tolist()
     reachable = np.isfinite(costs_to_target[pool])
@@ -195,7 +219,6 @@ def sample_goal_rows(
         neighbours = np.asarray(
             graph.neighbors(sources[parent], mode="out"), dtype=np.int64
         )
-        neighbours = neighbours[eligible_mask[neighbours]]
         if len(neighbours):
             best = int(neighbours[np.argmin(costs_to_target[neighbours])])
             other_choices = neighbours[neighbours != best]
@@ -222,13 +245,18 @@ def sample_goal_rows(
 
 
 class RuleCase(BaseModel):
-    """Record one complete mask and the role of its labels in model development."""
+    """One set of allowed moves and the dataset that receives its examples.
+
+    A family selects dictionary fields and parts of speech. For example, a
+    family can allow only nouns in definitions. Both word forms and all link
+    directions in that family stay together so testing measures unfamiliar rules.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
     identifier: NonNegativeInt
     """Stable numeric case ID used in row metadata and file names."""
     family_identifier: NonNegativeInt
-    """Field/POS family shared across forms and directions."""
+    """Cases in this family use the same random seed when choosing targets."""
     cohort: Literal["standard", "single_field", "single_pos", "mixed", "empty"]
     """Explicit source of the family, used for evaluation selection."""
     stage: Literal["training", "validation", "test"]
@@ -250,7 +278,7 @@ class RouteExampleSettings(BaseSettings):
     embeddings: Path
     """Vertex-aligned language vectors used by the language controls."""
     background_dir: Path
-    """Existing normal-all-raw/lemma directories with index.npz."""
+    """Existing regular-all-raw/lemma directories with index.npz."""
     output_dir: Path
     """New or interrupted directory containing frozen inputs and shards."""
     goals: int = Field(default=128, ge=3)
@@ -279,8 +307,8 @@ class RouteExampleSettings(BaseSettings):
     teacher_model: Path | None = None
     """Frozen graph-only teacher used to collect examples from actual searches."""
     traced_targets_per_rule: int = Field(default=0, ge=0)
-    """Targets whose first quarter of random rows is replaced
-    by candidates considered during an actual teacher-guided search."""
+    """For this many targets per case, replace the first quarter of all rows
+    with words scored by the teacher when it finds candidates."""
 
 
 def validate_rule_cases(cases: list[RuleCase]) -> list[RuleCase]:
@@ -308,16 +336,24 @@ def validate_rule_cases(cases: list[RuleCase]) -> list[RuleCase]:
 
 
 def rule_cases(settings: RouteExampleSettings) -> list[RuleCase]:
-    """Freeze standard, single-field and random families without using graph labels."""
+    """Choose rule families before seeing which word pairs they connect.
+
+    Args:
+        settings: Counts and random seed, or a rules_path containing explicit cases.
+
+    Returns:
+        Cases in file order or generation order, with stable numeric IDs.
+
+    Raises:
+        ValueError: A case is malformed, an ID repeats or two stages share a family.
+    """
 
     # Honor an explicitly frozen case list before generating additional rule families.
     if settings.rules_path is not None:
-        return validate_rule_cases(
-            [
-                RuleCase.model_validate(case)
-                for case in json.loads(settings.rules_path.read_text())
-            ]
+        cases = TypeAdapter(list[RuleCase]).validate_json(
+            settings.rules_path.read_bytes()
         )
+        return validate_rule_cases(cases)
 
     # Group both forms together so a held-out field/POS mask cannot leak via its other form.
     families: list[tuple[str, str, EdgeConstraints, int]] = []
@@ -402,7 +438,7 @@ def rule_cases(settings: RouteExampleSettings) -> list[RuleCase]:
         families.append(("training", "empty", family, min(16, settings.goals)))
 
     # A family enters one stage before expanding its word forms and traversal directions.
-    cases = []
+    cases: list[RuleCase] = []
     for family_id, (stage, cohort, family, target_count) in enumerate(families):
         for form in (False, True):
             # Expand each family into traversal directions while retaining its shared stage assignment.
@@ -426,26 +462,36 @@ def rule_cases(settings: RouteExampleSettings) -> list[RuleCase]:
 
 
 def prepare_tables(settings: RouteExampleSettings, vertices: int) -> None:
-    """Reuse verified unrestricted background arrays and build one tagged edge store."""
+    """Prepare graph measurements shared by all cases before starting workers.
+
+    Args:
+        settings: Paths to the graph, existing measurements and output directory.
+            Optional features determine which extra tables to build.
+        vertices: Number of words in the graph, including words with no links.
+
+    Raises:
+        ValueError: Shared measurements belong to a different graph or have
+            the wrong number of rows for the word IDs in this export.
+    """
     tables = settings.output_dir / "tables"
     tables.mkdir(exist_ok=True)
     # Reuse immutable arrays while keeping new relation files in this round's directory.
     if settings.shared_tables is not None:
         origin = json.loads((settings.shared_tables.parent / "inputs.json").read_text())
         for name, filename in (
-            ("nodes_sha256", "nodes.parquet"),
-            ("edges_sha256", "edges.parquet"),
+            ("nodes_sha256", GRAPH_NODES_FILENAME),
+            ("edges_sha256", GRAPH_EDGES_FILENAME),
         ):
             if origin[name] != sha256_file(settings.graph_dir / filename):
                 raise ValueError("Shared tables describe a different dictionary graph.")
         shutil.copytree(settings.shared_tables, tables, dirs_exist_ok=True)
 
     # Reuse copied backgrounds or load the two unrestricted word-form indices.
-    for name in ("raw", "lemma"):
+    for name in WORD_FORMS:
         target = tables / f"{name}.npz"
         if not target.exists():
             index = GraphFeatureIndex.load(
-                settings.background_dir / f"normal-all-{name}" / "index.npz"
+                background_index_path(settings.background_dir, name)
             )
             if len(index.local) != vertices:
                 raise ValueError(
@@ -454,27 +500,38 @@ def prepare_tables(settings: RouteExampleSettings, vertices: int) -> None:
             index.save(target)
 
     # The adjacency writer publishes its layout only after both directions are complete.
-    if not (tables / "tagged" / TAGGED_LAYOUT_FILENAME).exists():
+    if not (tables / GRAPH_TAGGED_DIRECTORY / TAGGED_LAYOUT_FILENAME).exists():
         prepare_tagged_edges(
-            settings.graph_dir / "edges.parquet",
-            tables / "tagged",
+            settings.graph_dir / GRAPH_EDGES_FILENAME,
+            tables / GRAPH_TAGGED_DIRECTORY,
             GraphIdentity.read(settings.graph_dir),
         )
 
     # Prepare optional relation counts only when the selected feature comparisons need them.
     if settings.include_relation_histograms:
-        prepare_relation_histograms(tables, vertices)
+        prepare_relation_histograms(tables)
 
     # Prepare rule-checkable reference paths for the requested witness comparisons.
     if settings.include_path_witnesses:
-        prepare_path_witnesses(settings.graph_dir, tables, min(8, settings.landmarks))
+        prepare_path_witnesses(
+            settings.graph_dir, tables, min(COMPARISON_LANDMARKS, settings.landmarks)
+        )
 
 
 def feature_variants(settings: RouteExampleSettings) -> list[GraphFeatureSettings]:
-    """Define matched feature files without constructing unused combinations."""
+    """List the comparisons to save for each stage of the experiment.
+
+    Args:
+        settings: Number of reference words and optional measurements to include.
+
+    Returns:
+        Settings for one file per comparison. Use the same rows when changing
+        the number of reference words or adding counts of allowed links.
+    """
+    counts = sorted({min(COMPARISON_LANDMARKS, settings.landmarks), settings.landmarks})
     result = [
         GraphFeatureSettings(landmarks=count, filtered_local=local)
-        for count in sorted({min(8, settings.landmarks), settings.landmarks})
+        for count in counts
         for local in (False, True)
     ]
     if settings.include_relation_histograms:
@@ -482,14 +539,16 @@ def feature_variants(settings: RouteExampleSettings) -> list[GraphFeatureSetting
             GraphFeatureSettings(
                 landmarks=count, filtered_local=False, relation_histograms=True
             )
-            for count in sorted({min(8, settings.landmarks), settings.landmarks})
+            for count in counts
         )
     if settings.include_path_witnesses:
         result.extend(
             GraphFeatureSettings(
-                landmarks=count, filtered_local=False, witness_references=min(8, count)
+                landmarks=count,
+                filtered_local=False,
+                witness_references=min(COMPARISON_LANDMARKS, count),
             )
-            for count in sorted({min(8, settings.landmarks), settings.landmarks})
+            for count in counts
         )
         if settings.include_relation_histograms:
             result.append(
@@ -497,14 +556,24 @@ def feature_variants(settings: RouteExampleSettings) -> list[GraphFeatureSetting
                     landmarks=settings.landmarks,
                     filtered_local=False,
                     relation_histograms=True,
-                    witness_references=min(8, settings.landmarks),
+                    witness_references=min(COMPARISON_LANDMARKS, settings.landmarks),
                 )
             )
     return result
 
 
 def assemble(settings: RouteExampleSettings, cases: list[RuleCase], stage: str) -> None:
-    """Assemble row-aligned training/evaluation files and independent feature ablations."""
+    """Combine the completed rule cases for one stage, preserving row order.
+
+    Args:
+        settings: Location of the case files and the feature choices to compare.
+        cases: Cases in the order in which their rows should appear.
+        stage: Group to save, such as training. Skip absent or completed groups.
+
+    Write the labels, word IDs and feature files under the stage directory.
+    The same row number must describe the same example in every file.
+    Write ready.json last so an interrupted assembly can be repeated.
+    """
     directory = settings.output_dir / stage
     directory.mkdir(exist_ok=True)
 
@@ -525,7 +594,12 @@ def assemble(settings: RouteExampleSettings, cases: list[RuleCase], stage: str) 
         dtype=np.float32,
         shape=(rows, COST_FEATURE_COUNT),
     )
-    labels, pairs, kinds, partners, parents, profiles = [], [], [], [], [], []
+    labels: list[torch.Tensor] = []
+    pairs: list[torch.Tensor] = []
+    kinds: list[torch.Tensor] = []
+    partners: list[torch.Tensor] = []
+    parents: list[torch.Tensor] = []
+    profiles: list[torch.Tensor] = []
 
     # Copy each case shard into its assigned contiguous dataset section.
     for position, case in enumerate(selected):
@@ -561,10 +635,7 @@ def assemble(settings: RouteExampleSettings, cases: list[RuleCase], stage: str) 
 
     # Each ablation uses its own lower bound, including the eight-reference control.
     for feature_settings in feature_variants(settings):
-        provider = GraphFeatureLookup.load(
-            settings.output_dir / "tables", feature_settings
-        )
-        schema = provider.schema()
+        schema = feature_settings.column_names()
         path = directory / feature_settings.dataset_filename
         matrix = np.lib.format.open_memmap(
             path.with_suffix(".npy"),
@@ -607,80 +678,200 @@ def assemble(settings: RouteExampleSettings, cases: list[RuleCase], stage: str) 
             },
             path,
         )
-        del matrix, provider
+        del matrix
         path.with_suffix(".npy").unlink()
     (directory / "ready.json").write_text(
         json.dumps({"rows": rows, "dataset_sha256": digest})
     )
 
 
-def generate(settings: RouteExampleSettings) -> None:
-    """Prepare shared tables, exact labels and frozen unseen-rule datasets, resuming shards."""
+class GenerationInputs(BaseModel, frozen=True, extra="forbid"):
+    """Identify the files, rules and code that produced a directory of examples.
+
+    A worker count affects only scheduling. Changing the graph, teacher or
+    excluded targets can change the answers even if all paths stay the same.
+    """
+
+    settings: RouteExampleSettings
+    cases: list[RuleCase]
+    nodes_sha256: str
+    edges_sha256: str
+    embeddings_sha256: str
+    teacher_sha256: str | None
+    excluded_goals_sha256: str | None
+    generator_sha256: str
+    features_sha256: str
+
+
+def _select_goals(settings: RouteExampleSettings) -> np.ndarray:
+    """Choose targets once so all workers use the same word IDs.
+
+    Args:
+        settings: Paths to the prepared tables and any previously used targets,
+            plus the requested number of targets and the random seed.
+
+    Returns:
+        Distinct word IDs. Most have at least one incoming link. The remaining
+        slots also give isolated words a chance to appear.
+
+    Raises:
+        ValueError: Too few words remain after excluding earlier targets.
+    """
+    # The first column counts incoming links on a logarithmic scale.
+    # A positive value in either word form makes the word a preferred target.
+    incoming: list[np.ndarray] = []
+    for form in WORD_FORMS:
+        with np.load(settings.output_dir / "tables" / f"{form}.npz") as index:
+            incoming.append(index["local"][:, 0] > 0)
+    has_incoming = np.logical_or.reduce(incoming)
+
+    # Exclude old targets from both draws, including the unrestricted draw.
+    pool = np.arange(len(has_incoming))
+    if settings.exclude_goals is not None:
+        pool = np.setdiff1d(pool, np.load(settings.exclude_goals))
+    if len(pool) < settings.goals:
+        raise ValueError(
+            f"Requested {settings.goals} targets but only {len(pool)} words remain."
+        )
+
+    # Reserve at least one slot for the unrestricted draw, even in small tests.
+    candidates = pool[has_incoming[pool]]
+    preferred_count = min(
+        len(candidates), settings.goals - max(1, settings.goals // 10)
+    )
+    rng = np.random.default_rng(settings.seed)
+    chosen = rng.choice(candidates, preferred_count, replace=False)
+    remainder = rng.choice(
+        np.setdiff1d(pool, chosen), settings.goals - preferred_count, replace=False
+    )
+    return np.concatenate((chosen, remainder))
+
+
+def generate(settings: RouteExampleSettings, *, workers: int = 1) -> None:
+    """Create or resume a dataset, then combine the completed cases once.
+
+    Args:
+        settings: Graph, rules and output directory for this experiment.
+        workers: Maximum number of processes for computing labels. One runs
+            in the current process. The worker count can change on restart.
+
+    Write inputs.json before any case files. Each worker writes to a separate
+    case directory. A restart can skip cases that already have complete.json.
+    The top-level ready.json appears after all requested stages are assembled.
+
+    Raises:
+        ValueError: The inputs differ from an earlier run in the directory,
+            or the graph, rules or target counts are inconsistent.
+    """
     root = settings.output_dir
     root.mkdir(parents=True, exist_ok=True)
-    # Freeze sampled rules and fingerprints before creating any reusable data files.
-    cases = rule_cases(settings)
-    recipe = {
-        "settings": settings.model_dump(mode="json"),
-        "cases": [case.model_dump(mode="json") for case in cases],
-        "nodes_sha256": sha256_file(settings.graph_dir / "nodes.parquet"),
-        "edges_sha256": sha256_file(settings.graph_dir / "edges.parquet"),
-        "embeddings_sha256": sha256_file(settings.embeddings),
-        "generator_sha256": sha256_file(Path(__file__)),
-        "features_sha256": sha256_file(Path(inspect.getfile(GraphFeatureLookup))),
-    }
-    # Archived background tables must describe the same graph as the new exact labels.
-    provenance_path = settings.background_dir / "cached-index-provenance.json"
-    if provenance_path.exists():
-        provenance = json.loads(provenance_path.read_text())
-        if any(
-            provenance[key] != recipe[key] for key in ("nodes_sha256", "edges_sha256")
-        ):
-            raise ValueError(
-                "Background indices were built from a different graph snapshot."
-            )
-    manifest = root / "inputs.json"
 
-    # Require an interrupted generation to retain its original settings and case identities.
-    if manifest.exists():
-        previous = json.loads(manifest.read_text())
-        # Masks are sets. Their order in JSON can change between Python processes.
-        previous_settings = RouteExampleSettings.model_validate(
-            previous.pop("settings")
+    # Validate the graph once before workers use word numbers to look up rows.
+    graph = GraphIdentity.read(settings.graph_dir)
+    graph.verify_nodes(settings.graph_dir / GRAPH_NODES_FILENAME)
+    graph.verify_edges(settings.graph_dir / GRAPH_EDGES_FILENAME)
+    provenance = settings.background_dir / "cached-index-provenance.json"
+    if (
+        provenance.exists()
+        and GraphIdentity.model_validate_json(provenance.read_bytes()) != graph
+    ):
+        raise ValueError(
+            "Background indices were built from a different graph snapshot."
         )
-        previous_cases = [
-            RuleCase.model_validate(case) for case in previous.pop("cases")
-        ]
-        fingerprints = {
-            key: value
-            for key, value in recipe.items()
-            if key not in {"settings", "cases"}
-        }
-        if (
-            previous_settings != settings
-            or previous_cases != cases
-            or previous != fingerprints
-        ):
-            raise ValueError(
-                "Existing data has different source files or generation settings."
-            )
-    manifest.write_text(json.dumps(recipe, indent=2))
-    # Align vertex IDs, eligible words and language-vector rows across every case.
-    nodes = pl.read_parquet(settings.graph_dir / "nodes.parquet").sort("node_id")
-    if not np.array_equal(nodes["node_id"].to_numpy(), np.arange(len(nodes))):
-        raise ValueError("Vertex IDs must be contiguous and zero based.")
-    eligible = np.arange(len(nodes))
-    valid = np.zeros(len(nodes), dtype=bool)
-    valid[eligible] = True
-    embeddings = np.load(settings.embeddings, mmap_mode="r")
-    words = nodes["word"].to_list()
-    word_ids = (
-        {word: index for index, word in enumerate(words)}
+
+    # Compare parsed sets of rules. JSON can list the same fields in a
+    # different order when the process restarts.
+    cases = rule_cases(settings)
+    if not cases or any(case.target_count > settings.goals for case in cases):
+        raise ValueError(
+            "Supply at least one rule case and enough goals for every case."
+        )
+    inputs = GenerationInputs(
+        settings=settings,
+        cases=cases,
+        nodes_sha256=graph.nodes_sha256,
+        edges_sha256=graph.edges_sha256,
+        embeddings_sha256=sha256_file(settings.embeddings),
+        teacher_sha256=sha256_file(settings.teacher_model)
         if settings.teacher_model
-        else {}
+        else None,
+        excluded_goals_sha256=sha256_file(settings.exclude_goals)
+        if settings.exclude_goals
+        else None,
+        generator_sha256=sha256_file(Path(__file__)),
+        features_sha256=sha256_file(Path(inspect.getfile(GraphFeatureLookup))),
     )
-    # Prepare the shared background indices and compact relation store once.
-    prepare_tables(settings, len(nodes))
+    manifest = root / "inputs.json"
+    if manifest.exists():
+        if GenerationInputs.model_validate_json(manifest.read_bytes()) != inputs:
+            raise ValueError(
+                f"Inputs differ from {manifest}. Choose a new output directory."
+            )
+        if (root / "ready.json").exists():
+            return
+    else:
+        manifest.write_text(inputs.model_dump_json(indent=2))
+
+    # Prepare the shared files before any process starts reading them.
+    prepare_tables(settings, graph.vertex_count)
+    goals_path = root / "goals.npy"
+    if not goals_path.exists():
+        np.save(goals_path, _select_goals(settings))
+
+    # Case IDs determine both random seeds and file locations. Redistributing
+    # unfinished cases across workers leaves completed results untouched.
+    pending = [
+        case
+        for case in cases
+        if not (root / "shards" / str(case.identifier) / "complete.json").exists()
+    ]
+    count = min(workers, len(pending))
+    if count > 1:
+        with ProcessPoolExecutor(
+            count,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=torch.set_num_threads,
+            initargs=(1,),
+        ) as pool:
+            jobs = [
+                pool.submit(_generate_cases, settings, pending[i::count])
+                for i in range(count)
+            ]
+            for job in jobs:
+                job.result()
+    elif pending:
+        _generate_cases(settings, pending)
+
+    # Keep case order independent of the order in which the workers finished.
+    for stage in dict.fromkeys(case.stage for case in cases):
+        assemble(settings, cases, stage)
+    (root / "ready.json").write_text(
+        json.dumps({"cases": len(cases), "goals": settings.goals})
+    )
+
+
+def _generate_cases(settings: RouteExampleSettings, cases: list[RuleCase]) -> None:
+    """Save labels, word IDs and model inputs for one worker's cases.
+
+    Args:
+        settings: Shared graph and target files prepared by generate.
+        cases: Unfinished cases assigned exclusively to this process.
+
+    Each case gets its own directory. An error leaves the current case
+    without a completion marker so the next run will calculate it again.
+    """
+    # The saved node list uses the same IDs as the graph and the language vectors.
+    root = settings.output_dir
+    goals = np.load(root / "goals.npy")
+    embeddings = np.load(settings.embeddings, mmap_mode="r")
+    words = (
+        read_graph_nodes(settings.graph_dir / GRAPH_NODES_FILENAME)["word"].to_list()
+        if settings.teacher_model
+        else []
+    )
+    word_ids = {word: index for index, word in enumerate(words)}
+
+    # Load these large arrays once per worker, then reuse them for each case.
     tables = GraphFeatureLookup.load(
         root / "tables", GraphFeatureSettings(landmarks=settings.landmarks)
     )
@@ -690,7 +881,8 @@ def generate(settings: RouteExampleSettings) -> None:
         tables.incoming,
         tables.outgoing,
         GraphFeatureSettings(
-            landmarks=min(8, settings.landmarks), filtered_local=False
+            landmarks=min(COMPARISON_LANDMARKS, settings.landmarks),
+            filtered_local=False,
         ),
     )
     histograms = (
@@ -718,40 +910,13 @@ def generate(settings: RouteExampleSettings) -> None:
                 "background_" + name for name in tables.raw.schema(settings.landmarks)
             ),
         )
-    # Sample targets independently of candidate fitting and reuse them across rule cases.
-    goals_path = root / "goals.npy"
-    if not goals_path.exists():
-        # Share targets across rule families, keeping a bounded share of isolated words.
-        incoming = np.maximum(tables.raw.local[:, 0], tables.lemma.local[:, 0])
-        candidates = eligible[incoming[eligible] > 0]
-        if settings.exclude_goals is not None:
-            candidates = candidates[
-                ~np.isin(candidates, np.load(settings.exclude_goals))
-            ]
-        rng = np.random.default_rng(settings.seed)
-        pool = (
-            eligible
-            if settings.exclude_goals is None
-            else eligible[~np.isin(eligible, np.load(settings.exclude_goals))]
-        )
-        count = min(len(candidates), settings.goals - max(1, settings.goals // 10))
-        chosen = rng.choice(candidates, count, replace=False)
-        remainder = rng.choice(
-            np.setdiff1d(pool, chosen), settings.goals - count, replace=False
-        )
-        selected_goals = np.concatenate((chosen, remainder))
-        np.save(goals_path, selected_goals)
-    goals = np.load(goals_path)
 
-    # Only labels use filtered graphs. Model inputs never use filtered components
-    # or configuration-specific reference costs.
+    # Each rule case needs its own graph for exact distances. The reference
+    # distances used by the model stay the same across all field selections.
     for case in cases:
         shard = root / "shards" / str(case.identifier)
         shard.mkdir(parents=True, exist_ok=True)
 
-        # Resume after completed shards while leaving their labels and target identities intact.
-        if (shard / "complete.json").exists():
-            continue
         started = time.monotonic()
         graph = load_network(
             case.constraints,
@@ -773,12 +938,13 @@ def generate(settings: RouteExampleSettings) -> None:
         )
         small = (
             np.lib.format.open_memmap(
-                shard / f"background-{min(8, settings.landmarks)}.npy",
+                shard
+                / f"background-{min(COMPARISON_LANDMARKS, settings.landmarks)}.npy",
                 mode="w+",
                 dtype=np.float32,
                 shape=(rows, len(prefix.schema())),
             )
-            if settings.landmarks > 8
+            if settings.landmarks > COMPARISON_LANDMARKS
             else full
         )
         relation_rows = (
@@ -796,15 +962,32 @@ def generate(settings: RouteExampleSettings) -> None:
                 shard / "paths.npy",
                 mode="w+",
                 dtype=np.float32,
-                shape=(rows, len(PathWitnesses.names(min(8, settings.landmarks)))),
+                shape=(
+                    rows,
+                    len(
+                        PathWitnesses.names(
+                            min(COMPARISON_LANDMARKS, settings.landmarks)
+                        )
+                    ),
+                ),
             )
             if witnesses
             else None
         )
+        # The local file holds the allowed link counts and zero flags for both words.
         local = np.lib.format.open_memmap(
-            shard / "local.npy", mode="w+", dtype=np.float32, shape=(rows, 8)
+            shard / "local.npy",
+            mode="w+",
+            dtype=np.float32,
+            shape=(rows, 2 * len(ALLOWED_NEIGHBOUR_FEATURE_NAMES)),
         )
-        pairs, labels, kinds, partners, parents = [], [], [], [], []
+        pairs: list[np.ndarray] = []
+        labels: list[np.ndarray] = []
+        kinds: list[np.ndarray] = []
+        partners: list[np.ndarray] = []
+        parents: list[np.ndarray] = []
+
+        # Related cases share the same targets but sample their starts independently.
         rng = np.random.default_rng(settings.seed + case.identifier)
         case_goals = np.random.default_rng(
             settings.seed + case.family_identifier
@@ -834,8 +1017,6 @@ def generate(settings: RouteExampleSettings) -> None:
             sources, costs, cohort, partner, parent = sample_goal_rows(
                 graph,
                 int(goal),
-                eligible,
-                valid,
                 settings.rows_per_goal,
                 rng,
                 costs_to_target,
@@ -844,11 +1025,14 @@ def generate(settings: RouteExampleSettings) -> None:
             if scorer is not None and position < settings.traced_targets_per_rule:
                 observed: list[int] = []
 
-                starts = eligible[
-                    np.isfinite(costs_to_target[eligible])
-                    & (costs_to_target[eligible] >= 3)
-                ]
-                start = int(rng.choice(starts if len(starts) else eligible))
+                starts = np.flatnonzero(
+                    np.isfinite(costs_to_target) & (costs_to_target >= 3)
+                )
+                start = (
+                    int(rng.choice(starts))
+                    if len(starts)
+                    else int(rng.integers(len(words)))
+                )
                 asyncio.run(
                     search_case(
                         graph,
@@ -857,9 +1041,9 @@ def generate(settings: RouteExampleSettings) -> None:
                         start,
                         int(goal),
                         scorer,
-                        32,
-                        "regular",
-                        1,
+                        budget=32,
+                        mode=GameMode.REGULAR,
+                        seconds=1,
                         observer=partial(collect_scored_words, observed, rng),
                         lookup_constraints=case.constraints,
                     )
@@ -894,7 +1078,9 @@ def generate(settings: RouteExampleSettings) -> None:
             # Write witness bounds and availability flags for the same source/target pairs.
             if path_rows is not None and witnesses is not None:
                 path_values = witnesses.values(
-                    pair, case.constraints, min(8, settings.landmarks)
+                    pair,
+                    case.constraints,
+                    min(COMPARISON_LANDMARKS, settings.landmarks),
                 )
                 available = path_values[:, -1] > 0
                 if np.any(available & (costs < 0)) or np.any(
@@ -904,9 +1090,13 @@ def generate(settings: RouteExampleSettings) -> None:
                         "A retained legal path contradicts the exact route label."
                     )
                 path_rows[section] = path_values
+
+            # The first columns describe the unrestricted graph. The rest count
+            # links allowed by these rules. Save each part once for all comparisons.
             combined = tables.pairs(pair, case.constraints)
-            full[section] = combined[:, :-8]
-            local[section] = combined[:, -8:]
+            background_width = full.shape[1]
+            full[section] = combined[:, :background_width]
+            local[section] = combined[:, background_width:]
 
             # Reuse the full background block when the smaller prefix already shares its storage.
             if small is not full:
@@ -917,54 +1107,41 @@ def generate(settings: RouteExampleSettings) -> None:
                 position == 0
                 and case.constraints.edge_direction is EdgeDirection.OUTGOING
             ):
+                vertices = pair.ravel().tolist()
+                incoming: np.ndarray = np.asarray(
+                    graph.degree(vertices, mode="in"), dtype=np.int64
+                ).reshape(pair.shape)
+                outgoing: np.ndarray = np.asarray(
+                    graph.degree(vertices, mode="out"), dtype=np.int64
+                ).reshape(pair.shape)
+                counts = (
+                    np.log1p(incoming),
+                    np.log1p(outgoing),
+                    incoming == 0,
+                    outgoing == 0,
+                )
                 expected = np.column_stack(
-                    [
-                        value[:, side]
-                        for side in (0, 1)
-                        for value in (
-                            np.log1p(
-                                np.asarray(
-                                    graph.degree(pair.ravel().tolist(), mode="in")
-                                )
-                            ).reshape(pair.shape),
-                            np.log1p(
-                                np.asarray(
-                                    graph.degree(pair.ravel().tolist(), mode="out")
-                                )
-                            ).reshape(pair.shape),
-                            np.asarray(
-                                graph.degree(pair.ravel().tolist(), mode="in")
-                            ).reshape(pair.shape)
-                            == 0,
-                            np.asarray(
-                                graph.degree(pair.ravel().tolist(), mode="out")
-                            ).reshape(pair.shape)
-                            == 0,
-                        )
-                    ]
+                    [value[:, side] for side in (0, 1) for value in counts]
                 )
                 np.testing.assert_allclose(local[section], expected, atol=1e-6)
+
+            # Partner row numbers start at zero for each goal. Move them to
+            # the matching rows in this case before combining different goals.
             pairs.append(pair)
             labels.append(costs)
             kinds.append(cohort)
             partners.append(partner + position * settings.rows_per_goal)
             parents.append(parent)
 
-        # Flush optional witness rows before publishing the shard completion record.
-        if path_rows is not None:
-            path_rows.flush()
-
-        # Flush optional relation rows before publishing the shard completion record.
-        if relation_rows is not None:
-            relation_rows.flush()
-
-        # Flush every feature matrix before saving labels and declaring this shard complete.
-        for array in (base, full, small, local):
-            array.flush()
+        # Write every selected feature before publishing the completion marker.
+        for array in (base, full, small, local, relation_rows, path_rows):
+            if array is not None:
+                array.flush()
+        all_labels = np.concatenate(labels)
         torch.save(
             {
                 "node_pairs": torch.from_numpy(np.concatenate(pairs)),
-                "labels": torch.from_numpy(np.concatenate(labels)),
+                "labels": torch.from_numpy(all_labels),
                 "kinds": torch.from_numpy(np.concatenate(kinds)),
                 "ranking_partner": torch.from_numpy(np.concatenate(partners)),
                 "ranking_parent": torch.from_numpy(np.concatenate(parents)),
@@ -977,17 +1154,11 @@ def generate(settings: RouteExampleSettings) -> None:
             "seconds": time.monotonic() - started,
             "rows": rows,
             "edges": graph.ecount(),
-            "reachable_fraction": float((np.concatenate(labels) >= 0).mean()),
+            "reachable_fraction": float((all_labels >= 0).mean()),
         }
         (shard / "complete.json").write_text(json.dumps(report, indent=2))
         print(json.dumps(report), flush=True)
         del graph, base, full, small, local, array, relation_rows, path_rows
-    # Assemble aligned base/graph files separately for each rule-family partition.
-    for stage in ("training", "validation", "test"):
-        assemble(settings, cases, stage)
-    (root / "ready.json").write_text(
-        json.dumps({"cases": len(cases), "goals": len(goals)})
-    )
 
 
 if __name__ == "__main__":

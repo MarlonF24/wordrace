@@ -9,15 +9,10 @@ validation and test sets with the same word numbers throughout.
 from __future__ import annotations
 
 import json
-import multiprocessing
 import os
 import shutil
-from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-import numpy as np
-import polars as pl
-import torch
 from pydantic import PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from search_agent.search.contracts import EdgeConstraints
@@ -33,14 +28,12 @@ from ..artifacts import (
 )
 from ..data.route_examples import (
     RouteExampleSettings,
-    RuleCase,
-    assemble,
     generate,
-    prepare_tables,
-    rule_cases,
 )
 from ..features.graph.index import (
+    WORD_FORMS,
     GraphFeatureIndex,
+    background_index_path,
 )
 from . import BACKGROUND_DIRECTORY, GRAPH_DIRECTORY
 
@@ -88,120 +81,6 @@ def available_workers(settings: ExperimentWorkerSettings) -> int:
     return count
 
 
-def generate_rule_shard(arguments: tuple[RouteExampleSettings, Path]) -> str:
-    """Write examples for the rules assigned to this worker in its own directory."""
-    settings, rules_path = arguments
-    torch.set_num_threads(1)
-    generate(settings.model_copy(update={"rules_path": rules_path}))
-    return str(settings.output_dir)
-
-
-def link_completed_shard(source: Path, destination: Path) -> None:
-    """Reuse a generated shard on the same filesystem, marking it complete last.
-
-    ``source`` must contain a finished shard. An unfinished destination is replaced.
-    Hard links share the immutable arrays without copying their contents.
-    """
-    if (destination / "complete.json").exists():
-        return
-
-    # An interruption may leave arrays without their matching labels or other columns.
-    if destination.exists():
-        shutil.rmtree(destination)
-    shutil.copytree(
-        source,
-        destination,
-        copy_function=os.link,
-        ignore=shutil.ignore_patterns("complete.json"),
-    )
-    os.link(source / "complete.json", destination / "complete.json")
-
-
-def generate_fresh(
-    settings: ExperimentWorkerSettings,
-    source: RouteExampleSettings,
-    rules: list[RuleCase],
-) -> None:
-    """Generate independent rule shards concurrently, then assemble their unchanged labels."""
-    if (source.output_dir / "ready.json").exists():
-        return
-    # Prepare the immutable tables once. Every generator reads the same files.
-    source.output_dir.mkdir(parents=True, exist_ok=True)
-    vertices = (
-        pl.scan_parquet(source.graph_dir / GRAPH_NODES_FILENAME)
-        .select(pl.len())
-        .collect()
-        .item()
-    )
-    prepare_tables(source, vertices)
-    workers = min(available_workers(settings), len(rules))
-    jobs: list[tuple[RouteExampleSettings, Path]] = []
-    for index in range(workers):
-        directory = (
-            settings.root / "fresh-workers" / f"pool-{workers}" / f"worker-{index}"
-        )
-        directory.mkdir(parents=True, exist_ok=True)
-        if not (directory / "tables").exists():
-            (directory / "tables").symlink_to(
-                source.output_dir / "tables", target_is_directory=True
-            )
-        catalogue = directory / "rules.json"
-        selected = rules[index::workers]
-
-        # Reuse completed labels when a restart changes how rules are distributed.
-        for rule in selected:
-            destination = directory / "shards" / str(rule.identifier)
-            completed = next(
-                (settings.root / "fresh-workers").glob(
-                    f"pool-*/worker-*/shards/{rule.identifier}/complete.json"
-                ),
-                None,
-            )
-            if completed is not None:
-                link_completed_shard(completed.parent, destination)
-        freeze_json(
-            catalogue,
-            json.dumps([rule.model_dump(mode="json") for rule in selected], indent=2),
-        )
-        jobs.append(
-            (
-                source.model_copy(
-                    update={"output_dir": directory, "shared_tables": None}
-                ),
-                catalogue,
-            )
-        )
-    with ProcessPoolExecutor(
-        workers, mp_context=multiprocessing.get_context("spawn")
-    ) as pool:
-        outputs = list(pool.map(generate_rule_shard, jobs))
-
-    # Each worker samples the same frozen target pool and owns distinct rule-case IDs.
-    fresh = source.output_dir
-    fresh.mkdir(exist_ok=True)
-    goals = np.load(Path(outputs[0]) / "goals.npy")
-    for output in map(Path, outputs):
-        np.testing.assert_array_equal(np.load(output / "goals.npy"), goals)
-        for shard in (output / "shards").iterdir():
-            destination = fresh / "shards" / shard.name
-            link_completed_shard(shard, destination)
-    np.save(fresh / "goals.npy", goals)
-    if not (fresh / "tables").exists():
-        (fresh / "tables").symlink_to(
-            settings.root / "data/tables", target_is_directory=True
-        )
-    manifest = json.loads((Path(outputs[0]) / "inputs.json").read_text())
-    manifest.update(
-        settings=source.model_dump(mode="json"),
-        cases=[rule.model_dump(mode="json") for rule in rules],
-    )
-    (fresh / "inputs.json").write_text(json.dumps(manifest, indent=2))
-    assemble(source, rules, "test")
-    (fresh / "ready.json").write_text(
-        json.dumps({"cases": len(rules), "goals": len(goals)})
-    )
-
-
 def prepare_backgrounds(inputs: Path, landmarks: int) -> None:
     """Save measurements for two graphs of the whole dictionary.
 
@@ -223,7 +102,7 @@ def prepare_backgrounds(inputs: Path, landmarks: int) -> None:
     # Verify both source files before recording which graph the measurements describe.
     graph_dir = inputs / GRAPH_DIRECTORY
     identity = GraphIdentity.read(graph_dir)
-    identity.verify_nodes(graph_dir / "nodes.parquet")
+    identity.verify_nodes(graph_dir / GRAPH_NODES_FILENAME)
     identity.verify_edges(graph_dir / GRAPH_EDGES_FILENAME)
     directory = inputs / BACKGROUND_DIRECTORY
     directory.mkdir(parents=True, exist_ok=True)
@@ -233,8 +112,8 @@ def prepare_backgrounds(inputs: Path, landmarks: int) -> None:
     freeze_json(
         directory / "cached-index-provenance.json", identity.model_dump_json(indent=2)
     )
-    for form, name in ((False, "raw"), (True, "lemma")):
-        path = directory / f"normal-all-{name}" / "index.npz"
+    for name in WORD_FORMS:
+        path = background_index_path(directory, name)
         if path.exists():
             index = GraphFeatureIndex.load(path)
             index.schema(landmarks)
@@ -246,7 +125,7 @@ def prepare_backgrounds(inputs: Path, landmarks: int) -> None:
 
         # Measure links in their original direction even if a later search
         # works backwards from the target.
-        graph = load_network(EdgeConstraints(lemmatized=form), graph_dir)
+        graph = load_network(EdgeConstraints(lemmatized=name == "lemma"), graph_dir)
         index = GraphFeatureIndex.build(graph, landmarks, 42)
         path.parent.mkdir(parents=True, exist_ok=True)
         # Publish only a complete index so an interrupted save can be retried.
@@ -260,36 +139,25 @@ def prepare_data(
     data: RouteExampleSettings,
     minimum_free_gib: int = 32,
 ) -> None:
-    """Generate disjoint rule shards and assemble all three dataset stages.
+    """Prepare examples using the number of workers this host can support.
 
-    The shared shard runner assembles the test stage. Training and validation
-    are assembled explicitly from the same frozen catalogue and target pool.
-    Completed shards and dataset stages can be reused after interruption.
+    Args:
+        settings: CPU and memory limits used to choose the worker count.
+        data: Graph, sampling settings and destination for the finished files.
+        minimum_free_gib: Free space required on the output filesystem before
+            starting or resuming an incomplete run.
+
+    Raises:
+        RuntimeError: There is too little space to start writing examples.
+        ValueError: Existing results came from a different set of inputs.
     """
-    if all(
-        (data.output_dir / stage / "ready.json").exists()
-        for stage in ("training", "validation", "test")
+    # A completed run needs no additional space. Still let generate check
+    # the saved inputs before trusting results from this directory.
+    data.output_dir.mkdir(parents=True, exist_ok=True)
+    if (
+        not (data.output_dir / "ready.json").exists()
+        and shutil.disk_usage(data.output_dir).free < minimum_free_gib * 1024**3
     ):
-        return
-    settings.root.mkdir(parents=True, exist_ok=True)
-    if shutil.disk_usage(settings.root).free < minimum_free_gib * 1024**3:
         raise RuntimeError("Insufficient free disk space for the next dataset stage.")
-    catalogue = rule_cases(data)
 
-    # Use isolated workers so graph-generation memory is released before fitting.
-    generate_fresh(settings, data, catalogue)
-    for stage in ("training", "validation"):
-        assemble(data, catalogue, stage)
-
-    # The global stages and per-case shards retain every row; worker aggregates
-    # duplicate those rows and otherwise consume another complete dataset's space.
-    removed: list[str] = []
-    for worker in (settings.root / "fresh-workers").glob("pool-*/worker-*"):
-        for stage in ("training", "validation", "test"):
-            aggregate = worker / stage
-            if aggregate.is_dir() and not aggregate.is_symlink():
-                shutil.rmtree(aggregate)
-                removed.append(str(aggregate.relative_to(settings.root)))
-    (settings.root / "pruned-worker-aggregates.json").write_text(
-        json.dumps(removed, indent=2) + "\n"
-    )
+    generate(data, workers=available_workers(settings))

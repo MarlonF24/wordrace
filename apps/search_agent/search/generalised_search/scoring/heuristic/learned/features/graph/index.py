@@ -15,6 +15,16 @@ from typing import Literal
 import igraph as ig
 import numpy as np
 
+# The graph arrays use the boolean lemmatized setting as an index.
+# Row 0 represents the displayed word and row 1 represents its base form.
+WORD_FORMS = ("raw", "lemma")
+
+
+def background_index_path(directory: Path, form: Literal["raw", "lemma"]) -> Path:
+    """Locate the index built with all links for displayed words or for base forms."""
+    return directory / f"regular-all-{form}" / "index.npz"
+
+
 # These names define the endpoint-column order shared by preparation and token models.
 LOCAL_FEATURE_NAMES = (
     "log_in_degree",

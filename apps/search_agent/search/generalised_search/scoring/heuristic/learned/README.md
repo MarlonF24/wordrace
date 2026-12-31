@@ -58,11 +58,42 @@ each rule case, then averages those summaries with equal weight per case. In
 together. Failed searches remain in timing statistics. `extra_moves` averages
 successful routes, so read it alongside success rate.
 
+To compare a model against uniform cost search, `evaluation.compact_search`
+repeats regular queries from `queries.parquet`. It uses each row's
+`max_expansions` and `timeout_seconds`. If two models tried the same words
+under the same rules and limits, one comparison serves both. Changing either
+limit creates a separate comparison. This report does not measure Collide.
+Use a query report that records both limits.
+
 Offline route timing excludes graph construction, asset loading, HTTP and database
 access. It cannot establish production throughput. `evaluation.production_evaluation` measures
 asset loading, live-database searches, saved-link searches and compact regular BFS
 in separate resource-limited executions. Its JSON reports retain execution time,
 time including admission waits, batch duration, query errors and peak memory.
+
+## Resume an interrupted run
+
+Each rule case has a number. For example, `shards/12/complete.json`
+means the generator finished writing the examples and measurements for
+case 12. Every worker reads the same target IDs from `goals.npy`. Each
+case uses its own random seed, so you can change the number of workers
+without changing which examples a case should produce.
+
+Run the same command with the same output directory to resume. The
+generator checks `inputs.json` before it reuses work. It checks the graph,
+word vectors, teacher model, excluded targets, settings, rule cases and
+the contents of `data/route_examples.py` and `features/graph/lookup.py`.
+Even a documentation edit in either Python file changes its fingerprint.
+
+If those inputs changed, keep the old directory and choose a new one.
+Do not copy completion markers or edit fingerprints to force a resume.
+A finished model can still be evaluated with its original inputs. A change
+to the meaning or order of feature columns requires retraining and validation.
+
+The parent process combines each stage once. `training/ready.json`,
+`validation/ready.json` and `test/ready.json` mark the completed stages.
+A run with only test cases creates only the test stage. Check the top-level
+`ready.json` for the number of cases and targets in the complete run.
 
 ## Concepts and inputs
 
@@ -186,7 +217,10 @@ Read earlier artifacts with their frozen experiment source, which preserves thei
 
 ## Serving and release
 
-Set `SEARCH_ALGORITHM=learned` and point `SEARCH_MODEL_PATH` at the JSON
+For GitHub Actions, follow the [deployment guide](../../../../../../../docs/deployment.md#check-or-deploy-a-trained-model).
+It explains how to load a candidate on ARM before switching the site.
+
+When running Python directly, set `SEARCH_ALGORITHM=learned` and point `SEARCH_MODEL_PATH` at the JSON
 manifest for one trained model. The manifest identifies the model, word
 IDs, graph tables and search settings for each game mode. Keep the files
 together. `build_learned_search` reads the manifest once and uses the

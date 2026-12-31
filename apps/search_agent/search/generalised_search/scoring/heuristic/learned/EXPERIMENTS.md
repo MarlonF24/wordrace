@@ -137,6 +137,7 @@ worker processes can import the script without starting another run.
 result there, the worker reads that result and skips the search.
 
 ```python
+from search_agent.db import GameMode
 from search_agent.search.contracts import SearchPolicy
 from search_agent.search.generalised_search.scoring.heuristic.learned.experiments.model_comparison import (
     assess,
@@ -159,7 +160,11 @@ for weight in (1, 2):
 
 # Partition 1 is for validation. Save the final test cases for after selection.
 report = assess(
-    variants, settings, partition=1, name="regular-weights-1-and-2", modes=("regular",)
+    variants,
+    settings,
+    partition=1,
+    name="regular-weights-1-and-2",
+    modes=(GameMode.REGULAR,),
 )
 ```
 

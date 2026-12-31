@@ -10,6 +10,7 @@ from collections.abc import Collection
 from pathlib import Path
 
 import polars as pl
+from search_agent.db import GameMode
 from search_agent.search.benchmark import (
     BenchmarkCase,
     BenchmarkReference,
@@ -32,19 +33,21 @@ from search_agent.search.generalised_search.link_lookup.array_lookup import (
 )
 from search_agent.search.graph.artifacts import GRAPH_TAGGED_DIRECTORY
 
+from .report_tables import read_route_queries, route_measurements
+
 
 class MeasuredLinkLookup:
-    """Count reads through an otherwise unchanged direction-configured lookup."""
+    """Count how many words one side of the search reads links for."""
 
     def __init__(self, lookup: ArrayLinkLookup) -> None:
-        """Start a query-local expansion counter over the supplied traversal direction."""
+        """Start the count at zero for this query and direction."""
         self.lookup = lookup
-        """Direction-configured array provider being measured."""
+        """Reader for the links this side can follow."""
         self.expansions = 0
-        """Number of source words requested since this query-local counter was created."""
+        """Number of words requested, including those with no outgoing links."""
 
     def estimate_work(self, words: Collection[str]) -> int:
-        """Estimate inspected relations through the wrapped array provider, without changing counters."""
+        """Estimate how many links the reader would inspect without counting them as work already done."""
         return self.lookup.estimate_work(words)
 
     def bind_constraints(self, rules: EdgeConstraints) -> BoundLinkLookup:
@@ -53,14 +56,17 @@ class MeasuredLinkLookup:
 
 
 class BoundMeasuredLinkLookup:
-    """Count expanded words independently of returned edges or admitted children."""
+    """Count each word once per request, regardless of how many links it supplies."""
 
     def __init__(self, owner: MeasuredLinkLookup, reader: BoundLinkLookup) -> None:
-        """Share the query counter while retaining the reader and its fixed constraints."""
-        self.owner, self.reader = owner, reader
-        """owner: Query-local object accumulating the expansion count.
+        """Share the counter for one side of the current search.
 
-        reader: Original rule-bound reader to which batches are forwarded."""
+        Args:
+            owner: Accumulates the number of words requested on this side.
+            reader: Reads links under the rules chosen for this query.
+        """
+        self.owner = owner
+        self.reader = reader
         self.constraints = reader.constraints
         """Authoritative rules of the wrapped reader."""
 
@@ -75,9 +81,24 @@ async def _benchmark_case(
     cases: dict[int, LinkLookupConstraints],
     graph: ArrayGraph,
 ) -> dict[str, object]:
-    """Measure one query with callbacks whose state cannot leak into another query."""
+    """Repeat a recorded query with the same limits and no learned model.
+
+    Args:
+        query: A regular search from queries.parquet, including the IDs of
+            both words, the rule case, known distance and search limits.
+        cases: Rules for each case number in the report.
+        graph: Dictionary with the same word IDs as the original search.
+
+    Returns:
+        The input row with a new algorithm name, timings, counts and outcome.
+    """
+    # A comparison is meaningful only if both searches had the same opportunity
+    # to find a route. Use these values both to run search and to label the row.
+    max_expansions = int(query["max_expansions"])
+    timeout_seconds = float(query["timeout_seconds"])
     rules = cases[int(query["case"])]
-    # Select a traversal and its inverse over the same original relation labels.
+
+    # The second side traces the first side's legal steps backward.
     directions = {
         EdgeDirection.OUTGOING: (graph.outgoing, graph.incoming),
         EdgeDirection.INCOMING: (graph.incoming, graph.outgoing),
@@ -90,7 +111,7 @@ async def _benchmark_case(
     started = time.perf_counter()
 
     def record_solution() -> None:
-        """Record the first published answer rather than final completion time."""
+        """Record when the search first had a route, even if it later improved it."""
         nonlocal first_solution
         first_solution = time.perf_counter() - started
 
@@ -103,16 +124,24 @@ async def _benchmark_case(
     )
 
     async def run(case: BenchmarkCase) -> MeetingResult | None:
-        """Use the production engine with the evaluator's fixed resource allowance."""
+        """Run the regular search for this recorded case.
+
+        Args:
+            case: Starting words and rules recovered from the original report.
+
+        Returns:
+            The best meeting within the recorded limits, or None if none was found.
+        """
         return await search.search(
             case.start,
             case.target,
             case.constraints,
-            max_expansions=500,
-            timeout_seconds=2,
+            max_expansions=max_expansions,
+            timeout_seconds=timeout_seconds,
         )
 
     def telemetry() -> BenchmarkTelemetry:
+        """Count work on both sides. Uniform cost search makes no model predictions."""
         return BenchmarkTelemetry(
             first_solution_seconds=first_solution,
             expansions=outgoing.expansions + incoming.expansions,
@@ -121,16 +150,18 @@ async def _benchmark_case(
             inference_seconds=0,
         )
 
+    # The report uses a negative distance for pairs with no legal route.
+    distance = float(query["exact"])
     reference = (
-        BenchmarkReference(status="reachable", cost=float(query["exact"]))
-        if float(query["exact"]) >= 0
+        BenchmarkReference(status="reachable", cost=distance)
+        if distance >= 0
         else BenchmarkReference(status="unreachable")
     )
     case = BenchmarkCase(
         identifier=f"{query['case']}:{query['source']}:{query['target']}",
         start=graph.outgoing.words[int(query["source"])],
         target=graph.outgoing.words[int(query["target"])],
-        mode="regular",
+        mode=GameMode.REGULAR,
         constraints=rules,
         reference=reference,
     )
@@ -139,32 +170,26 @@ async def _benchmark_case(
         run,
         algorithm="compact-bidirectional",
         telemetry=telemetry,
-        max_expansions=500,
-        timeout_seconds=2,
+        max_expansions=max_expansions,
+        timeout_seconds=timeout_seconds,
     )
-    return {
-        **query,
-        "model": "compact-bidirectional",
-        "success": measured.success,
-        "length": measured.length,
-        "expansions": measured.expansions,
-        "seconds": measured.elapsed_seconds,
-        "first_solution_seconds": measured.first_solution_seconds,
-        "extra_moves": measured.extra_cost,
-        "scored_words": 0,
-        "feature_seconds": 0.0,
-        "inference_seconds": 0.0,
-        "error": measured.error,
-        "status": measured.status,
-        "max_expansions": measured.max_expansions,
-        "timeout_seconds": measured.timeout_seconds,
-    }
+    # Preserve the original pair and rule labels, replacing the model's measurements.
+    return {**query, "model": measured.algorithm, **route_measurements(measured)}
 
 
 async def _benchmark(
     population: pl.DataFrame, cases: dict[int, LinkLookupConstraints], graph: ArrayGraph
 ) -> pl.DataFrame:
-    """Retain additional report metadata while measuring each query through the common runner."""
+    """Measure one regular search at a time so the timings do not overlap.
+
+    Args:
+        population: Unique combinations of words, rules and limits.
+        cases: Rules keyed by the case number in each row.
+        graph: Dictionary shared by the recorded and repeated searches.
+
+    Returns:
+        A table containing one measurement for each input row.
+    """
     rows = [
         await _benchmark_case(query, cases, graph)
         for query in population.iter_rows(named=True)
@@ -179,13 +204,29 @@ def benchmark_compact(
     tables: Path,
     output: Path,
 ) -> None:
-    """Write one measurement for each distinct regular query to a Parquet file."""
-    graph = ArrayGraph.load(nodes, tables / GRAPH_TAGGED_DIRECTORY)
+    """Compare regular search on the compact graph with a saved model report.
 
-    # A report has a row per model. The same query needs only one new measurement.
+    Args:
+        queries: The report's queries.parquet file, including search limits.
+        cases: Rules indexed by the report's case numbers.
+        nodes: The word list used when creating the report.
+        tables: Directory containing the tagged links for those words.
+        output: Parquet file to write. An existing file is replaced.
+
+    Repeated models share one comparison only when the words, rules and
+    both search limits match. Collide rows are excluded.
+
+    Raises:
+        ValueError: A game mode is unknown or there are no Regular searches.
+    """
+    # Different models can repeat a query. Preserve separate runs for different limits.
     population = (
-        pl.read_parquet(queries)
-        .filter(pl.col("mode") == "regular")
-        .unique(["case", "source", "target"])
+        read_route_queries(queries)
+        .filter(pl.col("mode") == GameMode.REGULAR.value)
+        .unique(["case", "source", "target", "max_expansions", "timeout_seconds"])
     )
+    # Load the graph only once we know the report contains searches we can repeat.
+    if population.is_empty():
+        raise ValueError(f"No Regular searches to compare in {queries}.")
+    graph = ArrayGraph.load(nodes, tables / GRAPH_TAGGED_DIRECTORY)
     asyncio.run(_benchmark(population, cases, graph)).write_parquet(output)

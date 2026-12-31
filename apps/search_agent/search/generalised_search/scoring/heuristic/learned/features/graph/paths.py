@@ -22,8 +22,10 @@ from search_agent.search.contracts import (
 )
 from search_agent.search.graph.adjacency import (
     RELATION_TAG_SHAPE,
+    TaggedNeighbours,
     allowed_tags,
 )
+from search_agent.search.graph.artifacts import GRAPH_TAGGED_DIRECTORY
 from search_agent.search.network_analysis.analysis import load_network
 from search_agent.search.profiles import (
     ALL_LEXICAL_FIELDS,
@@ -33,6 +35,7 @@ from search_agent.search.profiles import (
 )
 
 from .index import (
+    WORD_FORMS,
     GraphFeatureIndex,
 )
 
@@ -181,9 +184,7 @@ def prepare_path_witnesses(graph_dir: Path, tables: Path, count: int) -> None:
     output.mkdir(exist_ok=True)
     if (output / "complete.json").exists():
         return
-    indices = [
-        GraphFeatureIndex.load(tables / f"{name}.npz") for name in ("raw", "lemma")
-    ]
+    indices = [GraphFeatureIndex.load(tables / f"{name}.npz") for name in WORD_FORMS]
     vertices = len(indices[0].local)
     bases = [
         (fields, positions)
@@ -208,6 +209,14 @@ def prepare_path_witnesses(graph_dir: Path, tables: Path, count: int) -> None:
         dtype=np.uint32,
     )
 
+    # To retrace a shortest path from a word to a reference, inspect links
+    # in the opposite direction. All rule combinations share these two arrays.
+    directory = tables / GRAPH_TAGGED_DIRECTORY
+    predecessors = (
+        (TaggedNeighbours.load(directory, "in"), "out"),
+        (TaggedNeighbours.load(directory, "out"), "in"),
+    )
+
     # Each legal BFS graph has the same vertex IDs as the unrestricted background.
     for form, index in enumerate(indices):
         for basis, (fields, positions) in enumerate(bases):
@@ -217,15 +226,8 @@ def prepare_path_witnesses(graph_dir: Path, tables: Path, count: int) -> None:
                 available_pos=positions,
             )
             graph = load_network(rules, graph_dir)
-            for direction, (adjacency, mode) in enumerate(
-                (("in", "out"), ("out", "in"))
-            ):
-                offsets, neighbours, tags = (
-                    np.load(
-                        tables / "tagged" / f"{adjacency}_{name}.npy", mmap_mode="r"
-                    )
-                    for name in ("offsets", "neighbours", "tags")
-                )
+            for direction, (links, mode) in enumerate(predecessors):
+                offsets, neighbours, tags = links
                 destinations = np.repeat(
                     np.arange(vertices, dtype=np.int32), np.diff(offsets)
                 )

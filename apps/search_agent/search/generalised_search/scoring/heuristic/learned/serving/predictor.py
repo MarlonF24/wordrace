@@ -13,7 +13,7 @@ from pathlib import Path
 import torch
 from search_agent.search.contracts import LinkLookupConstraints
 from search_agent.search.graph.adjacency import TaggedAdjacencyLayout
-from search_agent.search.graph.artifacts import GraphIdentity
+from search_agent.search.graph.artifacts import GRAPH_TAGGED_DIRECTORY, GraphIdentity
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..contracts import CostPrediction, CostPredictor, TargetBoundCostPredictor
@@ -40,6 +40,7 @@ from ..models.outputs import (
     INFERENCE_BATCH_SIZE,
 )
 from .config import (
+    TABLES_DIRECTORY,
     ServingManifest,
 )
 
@@ -80,11 +81,12 @@ class LearnedCostPredictor(CostPredictor):
         file or a mismatch in word numbers prevents the model from loading.
         """
         # Word IDs must select the same rows in every packaged table.
+        tables = directory / TABLES_DIRECTORY
         identity = GraphIdentity.read(directory)
         nodes = identity.verify_nodes(manifest.nodes.resolve(directory))
         if (
             manifest.features
-            and TaggedAdjacencyLayout.read(directory / "tables/tagged").graph
+            and TaggedAdjacencyLayout.read(tables / GRAPH_TAGGED_DIRECTORY).graph
             != identity
         ):
             raise ValueError(
@@ -95,7 +97,7 @@ class LearnedCostPredictor(CostPredictor):
         for table in manifest.tables:
             table.resolve(directory)
         graph = (
-            GraphFeatureLookup.load(directory / "tables", manifest.features)
+            GraphFeatureLookup.load(tables, manifest.features)
             if manifest.features
             else EmptyGraphFeatures()
         )

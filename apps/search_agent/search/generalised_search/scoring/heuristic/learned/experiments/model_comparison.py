@@ -21,6 +21,7 @@ import polars as pl
 import torch
 from pydantic import PositiveInt
 from pydantic_settings import CliApp, SettingsConfigDict
+from search_agent.db import GameMode
 from search_agent.search.contracts import (
     CollideSearchPolicy,
     SearchPolicies,
@@ -35,6 +36,7 @@ from ..artifacts import (
 from ..data.route_examples import (
     RouteExampleSettings,
     RuleCase,
+    generate,
     rule_cases,
 )
 from ..evaluation.search_evaluation import (
@@ -74,7 +76,6 @@ from .candidate_execution import (
 from .data_preparation import (
     ExperimentWorkerSettings,
     available_workers,
-    generate_fresh,
 )
 
 # The matched control is always retained in assessments, including fresh final queries.
@@ -179,7 +180,7 @@ def assess_worker(
         Path | None,
         int,
         int,
-        tuple[str, ...] | None,
+        tuple[GameMode, ...] | None,
     ],
 ) -> str:
     """Run one rule shard in a process with independently loaded immutable assets."""
@@ -205,7 +206,7 @@ def assess_worker(
         partition,
         output,
         500,
-        modes or (("regular", "collide") if fresh else ("regular",)),
+        modes or (tuple(GameMode) if fresh else (GameMode.REGULAR,)),
         fresh=fresh,
         case_limit=limit or None,
         case_shard=(worker, workers),
@@ -220,7 +221,7 @@ def assess(
     name: str,
     limit: int = 0,
     fresh: Path | None = None,
-    modes: tuple[str, ...] | None = None,
+    modes: tuple[GameMode, ...] | None = None,
 ) -> pl.DataFrame:
     """Run every candidate on the same queries and combine the workers' reports.
 
@@ -233,14 +234,6 @@ def assess(
     reuse any completed results under settings.root / name.
     """
     workers = min(available_workers(settings), limit or settings.workers)
-
-    # Keep completed case results independent of worker assignments on a resumed run.
-    cases = settings.root / name / "cases"
-    cases.mkdir(parents=True, exist_ok=True)
-    for path in (settings.root / name).glob("worker-*/case-*.parquet"):
-        destination = cases / path.name
-        if not destination.exists():
-            path.rename(destination)
 
     # Workers split the cases. Each worker compares all candidates for its cases.
     jobs = [
@@ -448,18 +441,26 @@ def launch(settings: ModelComparisonSettings) -> None:
             "Too few genuinely new rule configurations for final assessment."
         )
     rules_path = root / "fresh-rules.json"
-    freeze_json(
-        rules_path,
-        json.dumps([rule.model_dump(mode="json") for rule in rules], indent=2),
-    )
-    generate_fresh(
-        settings, source_settings.model_copy(update={"rules_path": rules_path}), rules
-    )
+    # The dataset manifest compares parsed rules, including unordered field
+    # selections. Keep the case list in the same order on every restart.
+    if not rules_path.exists():
+        rules_path.write_text(
+            json.dumps([rule.model_dump(mode="json") for rule in rules], indent=2)
+        )
+    source_settings = source_settings.model_copy(update={"rules_path": rules_path})
+    if rule_cases(source_settings) != rules:
+        raise ValueError(
+            f"Different rules already saved at {rules_path}. Choose a new run directory."
+        )
+    generate(source_settings, workers=available_workers(settings))
 
     # The new examples need the same measurements as the original test set.
     destination = root / "fresh-prepared"
     (destination / "data").mkdir(parents=True, exist_ok=True)
-    (destination / "data/tables").symlink_to(data / "tables", target_is_directory=True)
+    if not (destination / "data/tables").exists():
+        (destination / "data/tables").symlink_to(
+            (data / "tables").resolve(), target_is_directory=True
+        )
     prepare_partition(
         settings.model_copy(
             update={"root": destination, "dataset": fresh, "stage": "test"}

@@ -16,6 +16,7 @@ from search_agent.search.generalised_search.scoring.heuristic.learned.data.loade
     CostDataModule,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.data.route_examples import (
+    collect_scored_words,
     sample_goal_rows,
 )
 from search_agent.search.generalised_search.scoring.heuristic.learned.data.storage import (
@@ -73,6 +74,16 @@ def test_directed_landmark_features_and_bounds_survive_storage(
         )
 
 
+def test_teacher_sampling_is_independent_of_batch_iteration_order() -> None:
+    """A restarted worker may receive the same candidate set in another order."""
+    first: list[int] = []
+    second: list[int] = []
+    candidates = np.arange(500)
+    collect_scored_words(first, np.random.default_rng(42), candidates)
+    collect_scored_words(second, np.random.default_rng(42), candidates[::-1])
+    assert first == second and len(first) == 256
+
+
 def test_reverse_search_labels_and_recorded_comparisons_are_actual_moves() -> None:
     """Every generated label matches the profile; ranking partners really share an edge."""
     graph = ig.Graph(
@@ -81,7 +92,7 @@ def test_reverse_search_labels_and_recorded_comparisons_are_actual_moves() -> No
         directed=True,
     )
     sources, labels, cohorts, partners, parents = sample_goal_rows(
-        graph, 3, np.arange(12), np.ones(12, dtype=bool), 32, np.random.default_rng(42)
+        graph, goal=3, count=32, rng=np.random.default_rng(42)
     )
     exact = np.asarray(graph.distances(source=[3], mode="in")[0])[sources]
     assert np.array_equal(labels, np.where(np.isfinite(exact), exact, -1))

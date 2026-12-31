@@ -1,6 +1,6 @@
 """Measure one serving bundle on the production CPU with read-only live database queries.
 
-Run this entry point in a separate resource-limited container. It compares normal
+Run this entry point in a separate resource-limited container. It compares regular
 learned serving with saved-link alternatives, validates returned links, samples
 graph snapshot parity and records search latency. It does not publish a model or
 modify the running application. HTTP transport is outside the measured operation.
@@ -9,7 +9,6 @@ modify the running application. HTTP transport is outside the measured operation
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -25,11 +24,17 @@ from pydantic import (
     NonNegativeFloat,
     NonNegativeInt,
     PositiveInt,
+    TypeAdapter,
 )
 from pydantic_settings import BaseSettings, CliApp, SettingsConfigDict
+from search_agent.db import GameMode
 from search_agent.db.connections import ASYNC_ENGINE, ASYNC_SESSION_MAKER
 from search_agent.search.assembly import build_learned_search
-from search_agent.search.benchmark import BenchmarkCase, BenchmarkReference
+from search_agent.search.benchmark import (
+    BenchmarkCase,
+    BenchmarkReference,
+    result_paths,
+)
 from search_agent.search.benchmark import measure_query as measure_search_query
 from search_agent.search.contracts import (
     CollideSearchResult,
@@ -44,8 +49,10 @@ from search_agent.search.generalised_search.link_lookup.database_lookup import (
     DatabaseLinkLookup,
 )
 from search_agent.search.generalised_search.scoring import UniformCostScorer
+from search_agent.search.graph.artifacts import GRAPH_TAGGED_DIRECTORY
 
 from ..serving.config import (
+    TABLES_DIRECTORY,
     ServingManifest,
 )
 
@@ -61,7 +68,7 @@ class ProductionCase(BaseModel):
     """Source dictionary word."""
     target: str
     """Fixed destination or second Collide root."""
-    mode: Literal["regular", "collide"]
+    mode: GameMode
     """Directed destination search or two outgoing routes to a common word."""
     constraints: EdgeConstraints
     """Dictionary fields, contextual POS and word-form selection."""
@@ -176,7 +183,7 @@ async def measure_admitted_query(
         else BenchmarkReference(status="unreachable")
     )
     query = BenchmarkCase(
-        identifier=f"{case.mode}:{case.start}:{case.target}",
+        identifier=f"{case.mode.value}:{case.start}:{case.target}",
         start=case.start,
         target=case.target,
         mode=case.mode,
@@ -207,19 +214,22 @@ async def measure_admitted_query(
 async def measure(settings: ProductionSettings) -> None:
     """Load one bundle, execute legal live queries and record process memory/latency."""
     started = time.perf_counter()
+    # Reject invalid modes before opening large files or querying the database.
+    cases = TypeAdapter(list[ProductionCase]).validate_json(settings.cases.read_bytes())
+    manifest = ServingManifest.model_validate_json(settings.manifest.read_bytes())
+
+    # Use the word list selected by the model. Its row numbers identify the
+    # words at either end of each saved link.
+    directory = settings.manifest.parent
     snapshot = ArrayGraph.load(
-        settings.manifest.parent / "nodes.parquet",
-        settings.manifest.parent / "tables/tagged",
+        manifest.nodes.resolve(directory),
+        directory / TABLES_DIRECTORY / GRAPH_TAGGED_DIRECTORY,
     )
-    cases = [
-        ProductionCase.model_validate(case)
-        for case in json.loads(settings.cases.read_text())
-    ]
 
     # Construct one chosen implementation, with identical learned weights in both link tests.
     match settings.method:
         case "compact":
-            if any(case.mode != "regular" for case in cases):
+            if any(case.mode != GameMode.REGULAR for case in cases):
                 raise ValueError(
                     "Compact bidirectional BFS supports regular queries only."
                 )
@@ -247,13 +257,11 @@ async def measure(settings: ProductionSettings) -> None:
 
             operation: ProductionOperation = compact_operation
         case "collide-snapshot":
-            if any(case.mode != "collide" for case in cases):
+            if any(case.mode != GameMode.COLLIDE for case in cases):
                 raise ValueError(
                     "The model-free Collide check requires Collide queries."
                 )
-            policy = ServingManifest.model_validate_json(
-                settings.manifest.read_text()
-            ).search.collide
+            policy = manifest.search.collide
             if policy.ordering != "uniform_cost":
                 raise ValueError(
                     "This check requires the selected uniform-cost Collide policy."
@@ -297,9 +305,7 @@ async def measure(settings: ProductionSettings) -> None:
                 case: ProductionCase,
             ) -> RegularSearchResult | CollideSearchResult | None:
                 """Call the public algorithm with its own mode and the fixed resource limits."""
-                search = (
-                    algorithm.regular if case.mode == "regular" else algorithm.collide
-                )
+                search = algorithm.for_mode(case.mode)
                 return await search(
                     case.start,
                     case.target,
@@ -359,9 +365,7 @@ async def measure(settings: ProductionSettings) -> None:
         result = row.result
         legal = True
         if result is not None:
-            paths = [result.start_path]
-            if isinstance(result, CollideSearchResult):
-                paths.append(result.target_path)
+            paths = result_paths(result)
             sources = {word for path in paths for word in path[:-1]}
             async with ASYNC_SESSION_MAKER() as session:
                 edges = await DatabaseLinkLookup(session).bind_constraints(

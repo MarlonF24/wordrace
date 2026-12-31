@@ -19,8 +19,10 @@ import numpy as np
 import polars as pl
 import torch
 from pydantic import BaseModel, ConfigDict, Field
+from search_agent.db import GameMode
 from search_agent.search.benchmark import BenchmarkReference
-from search_agent.search.contracts import SearchPolicies
+from search_agent.search.contracts import SearchPolicies, SearchPolicy
+from search_agent.search.graph.artifacts import GRAPH_NODES_FILENAME
 from search_agent.search.network_analysis.analysis import load_network
 from torch import Tensor
 
@@ -38,8 +40,8 @@ from ..features.graph.lookup import (
 from ..models.bundles import (
     load_inference,
 )
+from .report_tables import read_route_queries
 from .search_execution import (
-    SearchPolicy,
     VertexHeuristic,
     search_case,
 )
@@ -267,7 +269,7 @@ def route_report(
     partition: int,
     output: Path,
     budget: int,
-    modes: tuple[str, ...] = ("regular",),
+    modes: tuple[GameMode, ...] = (GameMode.REGULAR,),
     fresh: Path | None = None,
     case_limit: int | None = None,
     include_oracle: bool = False,
@@ -292,7 +294,7 @@ def route_report(
         )
 
     # Restrict the directed-distance diagnostic to its regular-search objective.
-    if include_oracle and modes != ("regular",):
+    if include_oracle and modes != (GameMode.REGULAR,):
         raise ValueError("The directed-cost oracle is a regular-search diagnostic.")
     output.mkdir(parents=True, exist_ok=True)
     config = json.loads(
@@ -331,7 +333,7 @@ def route_report(
             for index, case in enumerate(selected_cases)
             if index % workers == worker
         ]
-    nodes = pl.read_parquet(graph_dir / "nodes.parquet").sort("node_id")
+    nodes = pl.read_parquet(graph_dir / GRAPH_NODES_FILENAME).sort("node_id")
     words = nodes["word"].to_list()
     word_ids = {word: index for index, word in enumerate(words)}
     embeddings = np.load(embeddings_path, mmap_mode="r")
@@ -386,10 +388,16 @@ def route_report(
         case_directory.mkdir(parents=True, exist_ok=True)
         path = case_directory / f"case-{case.identifier}.parquet"
 
-        # Reuse an existing case population to keep comparisons on identical query pairs.
+        # A partial run can resume only if the existing results cover the same modes.
         if path.exists():
-            frames.append(pl.read_parquet(path))
+            previous = read_route_queries(path)
+            if set(previous["mode"]) != set(modes):
+                raise ValueError(
+                    f"{path} covers different game modes. Choose a new output directory."
+                )
+            frames.append(previous)
             continue
+
         directory = fresh / "test" if fresh else root / "data" / case.stage
         rows = torch.load(directory / "examples.pt", weights_only=True)
         labels = torch.load(directory / "dataset.pt", mmap=True, weights_only=True)[
@@ -431,16 +439,16 @@ def route_report(
         # Only Collide needs two forward BFS arrays per query. Regular labels already exist.
         oracles, costs_to_target = {}, {}
         for (source, target), row in queries:
-            values = {"regular": float(labels[row])}
+            values = {GameMode.REGULAR: float(labels[row])}
 
             # Compute the exact common-descendant cost for the Collide reference.
-            if "collide" in modes:
+            if GameMode.COLLIDE in modes:
                 path_costs = np.asarray(
                     graph.distances(source=[source, target], mode="out"),
                     dtype=np.float32,
                 )
                 meeting = float((path_costs[0] + path_costs[1]).min())
-                values["collide"] = meeting if np.isfinite(meeting) else -1
+                values[GameMode.COLLIDE] = meeting if np.isfinite(meeting) else -1
 
             # Cache reverse distances for repeated regular-search targets.
             if include_oracle and target not in costs_to_target:
@@ -467,7 +475,7 @@ def route_report(
         for name, candidate, model in experiments:
             for mode in modes:
                 policy = (
-                    getattr(candidate.search, mode)
+                    candidate.search.for_mode(mode)
                     if candidate is not None
                     else SearchPolicy(ordering="uniform_cost")
                 )
@@ -533,7 +541,7 @@ def route_report(
                             if case.stage == "training"
                             else "unseen_rules"
                         ),
-                        mode=mode,
+                        mode=mode.value,
                         source=source,
                         target=target,
                         exact=exact,

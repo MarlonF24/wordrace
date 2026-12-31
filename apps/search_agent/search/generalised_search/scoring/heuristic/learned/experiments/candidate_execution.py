@@ -26,6 +26,7 @@ from ..evaluation.search_evaluation import (
     load_candidate,
 )
 from ..serving.config import (
+    TABLES_DIRECTORY,
     SavedFile,
     ServingManifest,
 )
@@ -92,7 +93,7 @@ def export_candidate(
         shutil.copyfile(graph_dir / filename, output / filename)
 
     # Skip optional tables when the model never reads those measurements.
-    tables = output / "tables"
+    tables = output / TABLES_DIRECTORY
     if not tables.exists():
         features = candidate.features
         unused_tables: list[str] = []

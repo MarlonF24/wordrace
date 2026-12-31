@@ -16,6 +16,7 @@ from typing import NamedTuple
 import igraph as ig
 import numpy as np
 import torch
+from search_agent.db import GameMode
 from search_agent.search.benchmark import BenchmarkReference
 from search_agent.search.contracts import (
     CollideSearchPolicy,
@@ -55,6 +56,7 @@ from ..models.common import (
 from ..models.outputs import (
     INFERENCE_BATCH_SIZE,
 )
+from .report_tables import route_measurements
 
 # Reuse the immutable default when callers leave search ordering unspecified.
 DEFAULT_SEARCH_POLICY = SearchPolicy()
@@ -265,7 +267,7 @@ async def search_case(
     target: int,
     heuristic: Callable[[np.ndarray, int], np.ndarray],
     budget: int,
-    mode: str,
+    mode: GameMode,
     seconds: float,
     policy: SearchPolicy = DEFAULT_SEARCH_POLICY,
     observer: Callable[[np.ndarray], None] | None = None,
@@ -277,19 +279,35 @@ async def search_case(
 ) -> dict[str, object]:
     """Time one regular or Collide search and check the returned moves.
 
-    Supply a graph whose outgoing edges already follow the chosen rules
-    and direction. Both sides share budget expansions and seconds of search
-    time. An optional observer receives candidate IDs before we score them.
-    This lets training collect examples the search actually encountered.
+    Args:
+        graph: Graph already filtered to the allowed links and direction.
+        words: Dictionary spelling for each vertex ID.
+        word_ids: Inverse mapping from spellings to those IDs.
+        source: Vertex ID where the first side starts.
+        target: Fixed destination or the other starting ID in Collide.
+        heuristic: Estimate costs for a batch of IDs and a destination ID.
+        budget: How many words both sides together may read links for.
+        mode: Use regular for a fixed destination or collide for a shared word.
+        seconds: Time allowed for the search after preparing both sides.
+        policy: How to use estimates when deciding which paths to try.
+        observer: If supplied, receive candidate IDs before scoring. Training
+            uses this to collect words encountered by search.
+        lookup_constraints: Rules used to prepare the graph. By default assume
+            outgoing links to lemmas with all sections and parts of speech enabled.
+        is_admissible: Whether estimates never exceed the cheapest remaining cost.
+        is_consistent: Whether an estimate can drop by at most the cost of a move.
+            Leave both guarantees off unless they hold for every word.
+        reference: Known result for the same query. Omit to skip cost comparison.
 
-    Leave is_admissible and is_consistent false unless the final estimates
-    satisfy the corresponding guarantees in BoundHeuristic. A few accurate
-    predictions cannot establish either guarantee for all possible words.
+    Returns:
+        Measurements for one report row, including errors or missing routes.
+        A successful comparable route also reports how many extra moves it took.
     """
     from search_agent.search.benchmark import (
         BenchmarkCase,
         BenchmarkTelemetry,
         measure_query,
+        result_paths,
     )
 
     # Keep one expansion allowance and one first-solution clock across both frontiers.
@@ -333,14 +351,14 @@ async def search_case(
     )
 
     # A regular run keeps the target fixed. Collide can expand both ends.
-    if mode == "regular":
+    if mode == GameMode.REGULAR:
         search = GeneralisedShortestPathSearch.one_way(
             scorer,
             link_lookup=lookup,
             max_cost=float("inf"),
             solution_callback=record_solution,
         )
-    elif mode == "collide":
+    elif mode == GameMode.COLLIDE:
         search = GeneralisedShortestPathSearch.collide(
             scorer,
             link_lookup=lookup,
@@ -362,16 +380,19 @@ async def search_case(
     async def validate(
         case: BenchmarkCase, result: RegularSearchResult | CollideSearchResult
     ) -> bool:
-        """Check returned moves against the exact projected graph outside the measured operation."""
+        """Check every returned click after the timed operation.
+
+        Args:
+            case: The query whose rules have already been applied to the graph.
+            result: Returned route in click order for each side.
+
+        Returns:
+            Whether the graph contains a link for every consecutive word pair.
+        """
         del case
-        paths = (
-            (result.start_path, result.target_path)
-            if isinstance(result, CollideSearchResult)
-            else (result.start_path,)
-        )
         return all(
             graph.are_adjacent(word_ids[left], word_ids[right])
-            for path in paths
+            for path in result_paths(result)
             for left, right in pairwise(path)
         )
 
@@ -387,7 +408,7 @@ async def search_case(
 
     # Common measurement preserves errors and validates endpoints consistently across backends.
     case = BenchmarkCase(
-        identifier=f"{source}-{target}-{mode}",
+        identifier=f"{source}-{target}-{mode.value}",
         start=words[source],
         target=words[target],
         mode=mode,
@@ -403,18 +424,4 @@ async def search_case(
         max_expansions=budget,
         timeout_seconds=seconds,
     )
-    return {
-        "first_solution_seconds": measurement.first_solution_seconds,
-        "scored_words": measurement.scored_words,
-        "success": measurement.success,
-        "length": measurement.length,
-        "expansions": measurement.expansions,
-        "seconds": measurement.elapsed_seconds,
-        "feature_seconds": measurement.feature_seconds,
-        "inference_seconds": measurement.inference_seconds,
-        "error": measurement.error,
-        "status": measurement.status,
-        "extra_moves": measurement.extra_cost,
-        "max_expansions": measurement.max_expansions,
-        "timeout_seconds": measurement.timeout_seconds,
-    }
+    return route_measurements(measurement)

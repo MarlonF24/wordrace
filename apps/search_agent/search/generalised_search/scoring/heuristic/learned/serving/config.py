@@ -15,6 +15,9 @@ from ..features.graph.lookup import (
     GraphFeatureSettings,
 )
 
+TABLES_DIRECTORY = "tables"
+"""Directory next to the serving manifest that holds word features and links."""
+
 
 class SavedFile(BaseModel):
     """Locate a file and verify that it has the contents selected for serving."""
@@ -38,7 +41,7 @@ class ServingManifest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     format_version: Literal[3] = 3
-    """Version of the general-serving manifest schema."""
+    """Version of the file that describes a model and its inputs."""
     model: SavedFile
     """Neural bundle, including the semantic names of its input columns."""
     nodes: SavedFile
@@ -49,4 +52,4 @@ class ServingManifest(BaseModel):
     """Reference count and use of exact rule-filtered local measurements.
     None describes the rule-only baseline and requires no graph inputs."""
     search: SearchPolicies = Field(default_factory=SearchPolicies)
-    """Selected regular/Collide ordering for this one fitted model."""
+    """How the search ranks paths in each game mode when using this model."""

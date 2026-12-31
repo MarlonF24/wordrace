@@ -1,10 +1,14 @@
-"""Provide graph inputs for arbitrary rule masks using two shared background graphs.
+"""Describe the two words in a search so a model can estimate the moves left.
 
-A rule mask is the selection of dictionary fields and parts of speech allowed by
-`EdgeConstraints`. A background graph contains all fields and parts of speech for
-one word-form setting. Reference words are fixed vertices whose distances help
-describe positions in that background graph. Local measurements count neighbours
-that remain legal under the particular request's rules.
+For training, pairs() accepts a list of word pairs. During a search, bind_target()
+keeps the target fixed and reuses measurements as the search tries new words.
+Both paths produce the same columns in the same order.
+
+Some columns describe the whole dictionary. For example, each word has a
+distance to a set of fixed reference words, called landmarks. Those distances
+use all dictionary sections and parts of speech. Other columns depend on the
+game. If only nouns are allowed, a link to a verb does not add to the number
+of legal next words.
 """
 
 from __future__ import annotations
@@ -23,8 +27,10 @@ from search_agent.search.graph.adjacency import (
     TaggedNeighbours,
     allowed_tags,
 )
+from search_agent.search.graph.artifacts import GRAPH_TAGGED_DIRECTORY
 
 from .index import (
+    WORD_FORMS,
     GraphFeatureIndex,
     endpoint_graph_feature_columns,
 )
@@ -168,24 +174,29 @@ class GraphFeatureLookup:
         outgoing: TaggedNeighbours,
         settings: GraphFeatureSettings,
     ) -> None:
-        """Bind fixed graph tables and a validated input specification."""
+        """Use the same word IDs for every set of rules.
+
+        Args:
+            raw: Distances and connections for the words as displayed.
+            lemma: Corresponding measurements for their base forms.
+            incoming: Links ending at each word, including the rules for each link.
+            outgoing: Links leaving each word.
+            settings: Reference count and measurements the model expects.
+                Use load() to open the optional files for relation counts or paths.
+
+        Raises:
+            ValueError: The two graphs differ in size or lack enough reference words.
+        """
         # Both forms must address the same dictionary words by vertex ID.
         if len(raw.local) != len(lemma.local):
             raise ValueError("Background graphs must share the same vertex IDs.")
         raw.schema(settings.landmarks)
         lemma.schema(settings.landmarks)
-        self.raw, self.lemma = raw, lemma
-        """raw: Distances to/from fixed reference words and groups of mutually
-        reachable words in the background graph for displayed words.
-
-        lemma: The same measurements for word base forms, such as eat for eats."""
-        self.incoming, self.outgoing, self.settings = incoming, outgoing, settings
-        """incoming: Tagged reverse adjacency, memory mapped rather than fully copied.
-
-        outgoing: Tagged forward adjacency, using the same joint-tag definition.
-
-        settings: Number of reference words and whether to count neighbours allowed
-        by the current rules. See `GraphFeatureSettings`."""
+        self.raw = raw
+        self.lemma = lemma
+        self.incoming = incoming
+        self.outgoing = outgoing
+        self.settings = settings
         self.relations: RelationHistograms | None = None
         """Optional labeled-relation histograms used by selected features."""
         self.paths: PathWitnesses | None = None
@@ -197,16 +208,28 @@ class GraphFeatureLookup:
     def load(
         cls, directory: Path, settings: GraphFeatureSettings
     ) -> GraphFeatureLookup:
-        """Read shared indices and map compact adjacency files produced during preparation."""
+        """Open the graph files required by a model.
+
+        Args:
+            directory: Folder containing the saved measurements and tagged links.
+            settings: Select the first requested reference words and optional tables.
+
+        Returns:
+            A lookup that can serve many searches using different rules.
+
+        Raises:
+            ValueError: The tables disagree about the number of words, which
+                reference words were selected or how many are available.
+        """
         # Both numerical features and traversal read the same validated adjacency format.
         incoming, outgoing = (
-            TaggedNeighbours.load(directory / "tagged", direction)
+            TaggedNeighbours.load(directory / GRAPH_TAGGED_DIRECTORY, direction)
             for direction in ("in", "out")
         )
         # Retain the requested reference prefix and verify the shared vertex count.
         raw, lemma = (
             _load_background(directory / f"{name}.npz", settings.landmarks)
-            for name in ("raw", "lemma")
+            for name in WORD_FORMS
         )
 
         # Require adjacency vertex IDs to address the same rows as the background measurements.
@@ -240,36 +263,68 @@ class GraphFeatureLookup:
         return self.settings.column_names()
 
     def pairs(self, pairs: np.ndarray, rules: LinkLookupConstraints) -> np.ndarray:
-        """Compute identical training/serving inputs for any mask, including empty selections."""
-        # Background values deliberately keep their unrestricted-graph meaning.
-        index = self.lemma if rules.lemmatized else self.raw
-        background = index.pairs(pairs, self.settings.landmarks)
-        blocks = [background]
+        """Describe pairs that may have different targets but share the same rules.
 
-        # Append distinct allowed-neighbor measurements for both endpoints.
+        Args:
+            pairs: Two columns of word IDs, start then target. A missing word has ID -1.
+            rules: Word form, link direction and allowed fields and parts of speech.
+
+        Returns:
+            One row per pair in input order. See schema() for the column names.
+        """
+        # Count each side's legal links under this particular set of rules.
+        local = None
         if self.settings.filtered_local:
-            values = self.local_values(pairs.ravel(), allowed_tags(rules)).reshape(
-                len(pairs), 2, -1
-            )
-            blocks.extend((values[:, 0], values[:, 1]))
+            counts = self.local_values(pairs.ravel(), allowed_tags(rules))
+            local = counts.reshape(len(pairs), 2 * len(ALLOWED_NEIGHBOUR_FEATURE_NAMES))
 
-        # Append relation-count summaries for both endpoints under the same game rules.
+        # Different targets can have different sets of nearby words.
+        nearby = (
+            self.neighbourhood.pairs(pairs, rules)
+            if self.settings.target_neighbourhood
+            else None
+        )
+        return self._rows(pairs, rules, local, nearby)
+
+    def _rows(
+        self,
+        pairs: np.ndarray,
+        rules: LinkLookupConstraints,
+        local: np.ndarray | None,
+        nearby: np.ndarray | None,
+    ) -> np.ndarray:
+        """Put model inputs in the same order for training and live searches.
+
+        Args:
+            pairs: Start and target IDs for each row.
+            rules: Game rules used for the measurements that depend on allowed links.
+            local: Counts and zero flags for both words, if requested.
+            nearby: Measurements around each target, if requested.
+
+        Returns:
+            The columns declared by GraphFeatureSettings.column_names().
+        """
+        # Only the word form chooses the background graph. Filtering that
+        # graph by the current rules would change the meaning of the distances.
+        index = self.lemma if rules.lemmatized else self.raw
+        blocks = [index.pairs(pairs, self.settings.landmarks)]
+        if local is not None:
+            blocks.append(local)
+
+        # A link can appear under two fields. Count it under each field even
+        # though the local count above includes the destination just once.
         if self.relations is not None:
-            values = self.relations.values(pairs.ravel(), rules).reshape(
-                len(pairs), 2, -1
-            )
-            blocks.extend((values[:, 0], values[:, 1]))
+            values = self.relations.values(pairs.ravel(), rules)
+            blocks.append(values.reshape(len(pairs), 2 * self.relations.width()))
 
-        # Append witness bounds and availability indicators for each source/target pair.
+        # A saved path gives an upper bound only when every step is legal.
         if self.paths is not None:
             blocks.append(
                 self.paths.values(pairs, rules, self.settings.witness_references)
             )
-
-        # Append target-neighborhood measurements when included in this feature schema.
-        if self.settings.target_neighbourhood:
-            blocks.append(self.neighbourhood.pairs(pairs, rules))
-        return np.column_stack(blocks).astype(np.float32)
+        if nearby is not None:
+            blocks.append(nearby)
+        return np.column_stack(blocks).astype(np.float32, copy=False)
 
     def local_values(self, vertices: np.ndarray, allowed: np.ndarray) -> np.ndarray:
         """Describe each vertex's distinct permitted incoming/outgoing neighbours."""
@@ -282,12 +337,18 @@ class GraphFeatureLookup:
     def bind_target(
         self, target: int, rules: LinkLookupConstraints
     ) -> Callable[[np.ndarray], np.ndarray]:
-        """Reuse per-word measurements within one query, including the fixed target.
+        """Prepare to score many starting words against a single target.
 
-        The returned callable accepts source vertex IDs. Its columns match pairs().
-        Caches live for this query's rules/target and are discarded with the callable.
+        Args:
+            target: Word ID to reach, or -1 if the dictionary lacks the target.
+            rules: Rules kept fixed throughout this search.
+
+        Returns:
+            A function accepting an array of starting IDs. Its rows match
+            pairs() for the same words. Discarding the function releases the
+            stored measurements for this target and these rules.
         """
-        index = self.lemma if rules.lemmatized else self.raw
+        # Prepare the allowed links and the target's surroundings once per query.
         allowed = allowed_tags(rules)
         neighbourhood = (
             self.neighbourhood.bind_target(target, rules)
@@ -314,43 +375,30 @@ class GraphFeatureLookup:
             return np.stack([local_cache[int(vertex)] for vertex in vertices])
 
         def predict(sources: np.ndarray) -> np.ndarray:
-            """Construct the common graph row from cached endpoint measurements."""
+            """Return one row per starting ID in the caller's order."""
             pairs = np.column_stack((sources, np.full(len(sources), target)))
-            blocks = [index.pairs(pairs, self.settings.landmarks)]
-
-            # Reuse the bound target measurements while looking up each requested source.
+            local = None
             if self.settings.filtered_local:
-                blocks.extend(
-                    (
-                        gather(sources),
-                        np.repeat(gather(np.array([target])), len(sources), axis=0),
-                    )
+                # The target can appear again as a candidate. Share the same
+                # cache for both sides, including repeated sources in one batch.
+                local = gather(pairs.ravel()).reshape(
+                    len(sources), 2 * len(ALLOWED_NEIGHBOUR_FEATURE_NAMES)
                 )
 
-            # Align relation summaries with the requested source rows and the fixed target.
-            if self.relations is not None:
-                values = self.relations.values(pairs.ravel(), rules).reshape(
-                    len(sources), 2, -1
-                )
-                blocks.extend((values[:, 0], values[:, 1]))
-
-            # Append witness measurements using the already prepared target references.
-            if self.paths is not None:
-                blocks.append(
-                    self.paths.values(pairs, rules, self.settings.witness_references)
-                )
-
-            # Append the prepared neighborhood comparison for this source batch.
-            if neighbourhood is not None:
-                blocks.append(neighbourhood(sources))
-            return np.column_stack(blocks).astype(np.float32)
+            nearby = neighbourhood(sources) if neighbourhood is not None else None
+            return self._rows(pairs, rules, local, nearby)
 
         return predict
 
 
 @dataclass
 class RelationHistograms:
-    """Memory-map counts of labeled relations for arbitrary rule projections."""
+    """Count links by dictionary field and part of speech for a set of game rules.
+
+    For example, a noun linked from both a definition and a synonym list
+    counts twice when both sections are allowed. The tables store each
+    combination separately so excluding synonyms removes just that occurrence.
+    """
 
     incoming: np.ndarray
     """Counts indexed by vertex, word form, field and POS for incoming links."""
@@ -385,7 +433,16 @@ class RelationHistograms:
         )
 
     def values(self, vertices: np.ndarray, rules: EdgeConstraints) -> np.ndarray:
-        """Project joint labels through the selected mask, then log-transform counts."""
+        """Count allowed links into and out of each word.
+
+        Args:
+            vertices: Word IDs in the requested order. Missing IDs are negative.
+            rules: Which word form, fields and parts of speech to count.
+
+        Returns:
+            One row per ID in names() order. Each value is log(1 + count).
+            A missing word receives a row of zeros.
+        """
         safe = vertices.clip(0)
         mask = allowed_tags(rules).reshape(RELATION_TAG_SHAPE)[int(rules.lemmatized)]
         blocks = []
@@ -399,8 +456,13 @@ class RelationHistograms:
         return result
 
 
-def prepare_relation_histograms(tables: Path, vertices: int) -> None:
-    """Convert tagged adjacency into compact per-vertex joint-label counts once."""
+def prepare_relation_histograms(tables: Path) -> None:
+    """Count each kind of link into and out of each word.
+
+    Args:
+        tables: Directory containing the saved dictionary links. Write counts
+            under relations, skipping directions that already have a complete file.
+    """
     output = tables / "relations"
     output.mkdir(exist_ok=True)
     width = int(np.prod(RELATION_TAG_SHAPE))
@@ -410,8 +472,11 @@ def prepare_relation_histograms(tables: Path, vertices: int) -> None:
         path = output / f"{direction}.npy"
         if path.exists():
             continue
-        offsets = np.load(tables / "tagged" / f"{direction}_offsets.npy", mmap_mode="r")
-        tags = np.load(tables / "tagged" / f"{direction}_tags.npy", mmap_mode="r")
+
+        # Each word has two boundaries. The end of one word's links starts the next.
+        links = TaggedNeighbours.load(tables / GRAPH_TAGGED_DIRECTORY, direction)
+        offsets, tags = links.offsets, links.tags
+        vertices = len(offsets) - 1
         temporary = path.with_suffix(".building.npy")
         counts = np.lib.format.open_memmap(
             temporary,
