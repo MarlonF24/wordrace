@@ -69,7 +69,7 @@
     {
       "id": 2,
       "title": "Search ready?",
-      "description": "Result of the worker’s latest health check. A failed check leaves attempts available for later.",
+      "description": "Could the game history worker reach the search API on its last check? A failed check leaves attempts available for later.",
       "type": "stat",
       "gridPos": {
         "x": 9,
@@ -84,7 +84,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "wordrace_worker_search_ready",
+          "expr": "wordrace_game_history_worker_search_ready",
           "legendFormat": "",
           "instant": true,
           "range": false
@@ -126,7 +126,7 @@
     {
       "id": 3,
       "title": "Jobs ready",
-      "description": "Evaluations a worker could claim now. Excludes work in progress, delayed retries and blocked positions.",
+      "description": "Positions the game history worker can check now. Excludes work in progress, delayed retries and blocked positions.",
       "type": "stat",
       "gridPos": {
         "x": 14,

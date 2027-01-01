@@ -1,4 +1,4 @@
-/** Explain saved search progress to players and share retry rules with the worker.
+/** Explain saved search progress to players and share retry rules with the game history worker.
  * These functions describe the current result. The worker decides when to run the next search.
  */
 

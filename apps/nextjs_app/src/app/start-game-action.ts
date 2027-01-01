@@ -10,7 +10,7 @@ import { getPlayerIdFromCookie } from '@/lib/server/player-cookie';
  *
  * Return a message when creation fails. On success, redirect the browser
  * straight to the new game. createGame saves the starting-pair analysis job
- * in its transaction; the evaluation worker processes it independently.
+ * in its transaction; the game history worker processes it independently.
  *
  * @param gameData - Words and player-selected settings; saved game IDs and ownership are ignored.
  * @returns An error message on creation failure; success redirects instead of returning.

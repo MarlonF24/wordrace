@@ -5,7 +5,7 @@ object. The command replaces that service's file in .runtime and prints
 its path for GitHub Actions. Learned search also reports the directory
 where the workflow should download the model. Empty input clears previous
 overrides. The deployment script applies the file when it recreates the
-application. Web settings also apply to its evaluation worker.
+application. Web settings also apply to its game history worker.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ RUNTIME_CONFIG_DIRECTORY = Path(".runtime")
 # The web server and its worker must use the same database, dictionary
 # version and search service. Each workflow writes one file for its group.
 SERVICES_BY_APPLICATION = {
-    "nextjs_app": ("nextjs_app", "nextjs_evaluations"),
+    "nextjs_app": ("nextjs_app", "game_history_worker"),
     "search_agent_app": ("search_agent_app",),
 }
 ENVIRONMENT_VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -69,7 +69,7 @@ def _environment_text(name: str, value: object) -> str:
 def render_runtime_config(
     service: str, raw_settings: str, *, model_revision: str = ""
 ) -> tuple[Path, Path | None]:
-    """Replace one application's environment override, including its evaluation worker.
+    """Replace one application's environment override, including its game history worker.
 
     The file contains only the settings from this call. Omitting a key removes
     its previous override. Blank input writes an empty environment mapping.
@@ -77,7 +77,7 @@ def render_runtime_config(
 
     Args:
         service: Name of the application being deployed, nextjs_app or search_agent_app.
-            The web deployment also sets the environment of nextjs_evaluations.
+            The web deployment also sets the environment of game_history_worker.
         raw_settings: JSON object mapping environment variable names to
             strings, finite numbers or booleans. Names must match
             `[A-Za-z_][A-Za-z0-9_]*`. Values become strings and each dollar

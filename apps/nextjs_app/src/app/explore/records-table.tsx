@@ -20,13 +20,11 @@ const columns = column.columns([
             <div>
                 <div className="font-(family-name:--font-space-grotesk) text-lg font-bold">
                     {row.original.definition.startWord}
-                    <span className="mx-2 text-muted-foreground">
-                        {GAME_MODES[row.original.definition.mode].arrow}
-                    </span>
+                    <span className="mx-2 text-muted-foreground">{GAME_MODES[row.original.definition.mode].arrow}</span>
                     {row.original.definition.targetWord}
                 </div>
                 {row.original.playedByYou && (
-                    <span className="text-xs text-muted-foreground">You have played this pair</span>
+                    <span className="text-xs text-muted-foreground">You tried this challenge</span>
                 )}
             </div>
         ),
@@ -39,21 +37,34 @@ const columns = column.columns([
             </span>
         ),
     }),
+    column.accessor('bestFinish', {
+        header: 'Best player finish',
+        cell: ({ row, getValue }) => {
+            const moves = getValue();
+            if (moves === null) return <span className="text-muted-foreground">No verified finish</span>;
+
+            // Count everyone who finished under these rules, including longer routes.
+            const players = row.original.completedPlayers;
+            return (
+                <div className="space-y-1">
+                    <Badge variant="success">
+                        {moves} {moves === 1 ? 'move' : 'moves'}
+                    </Badge>
+                    <p className="text-xs text-muted-foreground">
+                        {players} {players === 1 ? 'player' : 'players'} finished
+                    </p>
+                </div>
+            );
+        },
+    }),
     column.display({
         id: 'rules',
         header: 'Rules',
-        cell: ({ row }) => <RulesSummary rules={row.original.definition} />,
-    }),
-    column.accessor('completedPlayers', {
-        header: 'Verified finishes',
-        cell: ({ getValue }) =>
-            getValue() ? (
-                <Badge variant="success">
-                    {getValue()} {getValue() === 1 ? 'player' : 'players'}
-                </Badge>
-            ) : (
-                <span className="text-muted-foreground">None verified yet</span>
-            ),
+        cell: ({ row }) => (
+            <div className="min-w-52">
+                <RulesSummary rules={row.original.definition} />
+            </div>
+        ),
     }),
     column.display({ id: 'play', header: 'Play', cell: ({ row }) => <ReplayButton rules={row.original.definition} /> }),
 ]);
@@ -66,7 +77,7 @@ const columns = column.columns([
 export function RecordsTable({ records }: { records: DistanceRecord[] }) {
     const table = useTable({ features, columns, data: records, getRowId: (row) => row.id });
     return (
-        <Table>
+        <Table className="max-sm:[&_td]:px-2 max-sm:[&_th]:px-2">
             <TableHeader>
                 {table.getHeaderGroups().map((group) => (
                     <TableRow key={group.id}>

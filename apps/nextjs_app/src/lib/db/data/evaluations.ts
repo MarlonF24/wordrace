@@ -1,9 +1,9 @@
 /**
  * Save the number of moves remaining at each position in a race.
  *
- * Starting a race creates the first job. Once the player finishes, the
+ * Starting a race creates the first job. After a finish, the game history
  * worker attaches jobs to the other positions. A job can serve many games
- * with the same words, rules and dictionary. Only the worker runs searches.
+ * with the same words, rules and dictionary. The search API calculates the distances.
  */
 import { and, count, eq, gte, lt, lte, or, isNull, inArray, notInArray, sql } from 'drizzle-orm';
 import { EVALUATION_LEASE_MS, SETTINGS } from '@/settings';

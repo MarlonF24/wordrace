@@ -1,6 +1,6 @@
 'use server';
 
-/** Save analysis requests for the cookie owner; the evaluation worker executes the searches. */
+/** Save analysis requests for the cookie owner; the game history worker executes the searches. */
 import { revalidatePath } from 'next/cache';
 import { getPlayerIdFromCookie } from '@/lib/server/player-cookie';
 import { getPlayerRace } from '@/lib/db/data/service';

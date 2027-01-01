@@ -1,8 +1,8 @@
 # Monitor WordRace
 
 Open the WordRace dashboard to see whether players can get hints, how often
-search reuses an answer and whether the worker is keeping up with saved races.
-Prometheus reads measurements from the web app, worker and search API every
+search reuses an answer and whether the game history worker is keeping up with saved races.
+Prometheus reads measurements from the web app, game history worker and search API every
 15 seconds. Grafana displays the history. You don't need to create an account
 or import a dashboard.
 
@@ -34,7 +34,7 @@ application metrics ports are reachable only within the Compose network.
 ## Read the dashboard
 
 Allow a couple of collection intervals after startup. The first panel should
-show **Up** for `web`, `worker` and `search`. This checks that Prometheus can
+show **Up** for `web`, `Game history` and `search`. This checks that Prometheus can
 read their metrics. The worker also asks the search API whether it can accept
 work. **Search ready?** shows the result of that check.
 
@@ -58,7 +58,7 @@ answer but the cache could not save it for later.
 ### Are hints slow or unavailable?
 
 In **Time waiting for search**, `web` measures live hint requests and
-`worker` measures checks of saved positions. Each point estimates the time
+`Game history` measures checks of saved positions. Each point estimates the time
 within which 95% of requests ended over the preceding five minutes. This
 includes the network round trip, response checks and failed requests. Gaps
 are expected when nobody asks for a hint. A handful of requests gives a
@@ -69,14 +69,14 @@ succeed (`ok`) even if the solver ran out of time (`incomplete`). A reply for
 an unconfirmed dictionary version is marked `unconfirmed`. Timeouts at the
 caller, network failures and malformed replies count as `error`.
 
-### Is the worker falling behind?
+### Is the game history worker falling behind?
 
 **Jobs ready** counts evaluations the worker could claim right now. Several
 races can share one evaluation. Jobs already in progress, waiting to retry,
 blocked by a dictionary mismatch or out of automatic attempts are excluded.
 If the count keeps growing, check **Search ready?**, then compare worker
 response times with CPU and memory use. For individual jobs, see the
-[database and log checks](deployment.md#check-search-and-worker-activity).
+[database and log checks](deployment.md#check-search-and-game-history-activity).
 
 **Races** counts starts and finishes once the database saves them. Replaying
 a race counts as another start. Starts and finishes during an hour can refer

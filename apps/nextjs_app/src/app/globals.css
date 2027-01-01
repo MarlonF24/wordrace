@@ -370,6 +370,20 @@ body {
   background-image: radial-gradient(#ffffff16 1px, transparent 1px);
   background-size: 22px 22px;
 }
+/* Let the table's existing horizontal scroll area handle both directions.
+   A second scrolling parent would separate the sticky headings from the rows. */
+.explore-results > [data-slot="table-container"],
+.explore-results > ul {
+  max-height: 60dvh;
+  overflow: auto;
+}
+.explore-results thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--muted);
+  box-shadow: 0 2px var(--border);
+}
 .explore-tab {
   display: inline-flex;
   align-items: center;

@@ -25,7 +25,7 @@ test.skipIf(process.env.WORDRACE_DATABASE_TESTS !== '1')(
                         { status: searchReady ? 'ok' : 'starting' },
                         { status: searchReady ? 200 : 503 }
                     );
-                // The web worker must use the route-free endpoint, never the solver route APIs.
+                // The game history worker must use the route-free endpoint, never the solver route APIs.
                 if (new URL(request.url).pathname !== '/distance')
                     return new Response('Wrong endpoint', { status: 404 });
                 searchCalls++;
@@ -182,14 +182,19 @@ test.skipIf(process.env.WORDRACE_DATABASE_TESTS !== '1')(
             const records = await getDistanceRecords(readExplorationFilters({ word: origin }), playerId);
             expect(records).toHaveLength(1);
             expect(records[0].completedPlayers).toBe(1);
+            expect(records[0].bestFinish).toBe(1);
             expect(records[0].distance).toBe(1);
             expect(Object.keys(records[0]).sort()).toEqual([
+                'bestFinish',
                 'completedPlayers',
                 'definition',
                 'distance',
                 'id',
                 'playedByYou',
             ]);
+            // The final position has a verified distance of zero, but nobody
+            // started a game there. It must not appear as a second public pair.
+            expect(await getDistanceRecords(readExplorationFilters({ word: target }), playerId)).toHaveLength(1);
             expect(await getPersonalHistory(readExplorationFilters({ word: origin }), otherPlayerId)).toHaveLength(0);
 
             // Filtering applies to the complete saved history, with independently known ordering.
@@ -267,18 +272,17 @@ test.skipIf(process.env.WORDRACE_DATABASE_TESTS !== '1')(
             responseDistance = 3;
             responseStatus = 'route_found';
             expect(await processEvaluations(1, [game.evaluationId])).toBe(1);
-            const [estimate] = await db
-                .select()
-                .from(evaluationTable)
-                .where(eq(evaluationTable.id, game.evaluationId));
+            const [estimate] = await db.select().from(evaluationTable).where(eq(evaluationTable.id, game.evaluationId));
             expect(estimate.status).toBe('route_found');
             expect(estimate.distance).toBe(3);
             expect(await getDistanceRecords(readExplorationFilters({ word: origin }), playerId)).toHaveLength(0);
 
             // Continuing after a dictionary-version change preserves the route without certifying it.
             const { challengeForGame } = await import('@/lib/challenges');
-            const [older] = await db.insert(evaluationTable)
-                .values(challengeForGame(repeated, 'older-snapshot')).returning();
+            const [older] = await db
+                .insert(evaluationTable)
+                .values(challengeForGame(repeated, 'older-snapshot'))
+                .returning();
             evaluationIds.push(older.id);
             await db.update(gameTable).set({ evaluationId: older.id }).where(eq(gameTable.id, repeated.id));
 
@@ -321,6 +325,85 @@ test.skipIf(process.env.WORDRACE_DATABASE_TESTS !== '1')(
                 .where(and(eq(gamePlayerLink.gameId, repeated.id), eq(gamePlayerLink.playerId, playerId)));
             await purgeDeletedGames(gameIds);
             expect((await getPlayerRace(repeated.id, otherPlayerId))?.found).toBe(true);
+
+            // Distinct rules can give the same pair different minima. The
+            // longer minimum wins even when only the easier game has a finish.
+            const easier = await createGame(playerId, settings);
+            gameIds.push(easier.id);
+            evaluationIds.push(easier.evaluationId);
+            const harder = await createGame(otherPlayerId, { ...settings, lemmatise: false });
+            gameIds.push(harder.id);
+            evaluationIds.push(harder.evaluationId);
+            await addRaceStep(easier.id, playerId, token);
+            for (const [race, distance] of [
+                [easier, 1],
+                [harder, 3],
+            ] as const) {
+                await db
+                    .update(evaluationTable)
+                    .set({ status: 'exact', distance, graphId: 'integration-snapshot' })
+                    .where(eq(evaluationTable.id, race.evaluationId));
+            }
+            const publicPair = readExplorationFilters({ word: origin });
+            const grouped = await getDistanceRecords(publicPair, playerId);
+            expect(grouped).toHaveLength(1);
+            expect(grouped[0]).toMatchObject({
+                distance: 3,
+                bestFinish: null,
+                completedPlayers: 0,
+                playedByYou: false,
+            });
+            const variants = await getDistanceRecords({ ...publicPair, allRules: true }, playerId);
+            expect(variants.map((row) => row.distance)).toEqual([3, 1]);
+
+            // Filter before ranking. A hidden winner must not hide a matching alternative.
+            for (const filter of [{ mine: true }, { completed: true }, { form: 'lemma' as const }]) {
+                const matching = await getDistanceRecords({ ...publicPair, ...filter }, playerId);
+                expect(matching).toHaveLength(1);
+                expect(matching[0]).toMatchObject({ distance: 1, bestFinish: 1, playedByYou: true });
+            }
+
+            // The first visible game wins a tie, regardless of when its analysis ran.
+            await db
+                .update(gameTable)
+                .set({ createdAt: new Date(0) })
+                .where(eq(gameTable.id, easier.id));
+            await db.update(evaluationTable).set({ distance: 1 }).where(eq(evaluationTable.id, harder.evaluationId));
+            expect((await getDistanceRecords(publicPair, playerId))[0].id).toBe(easier.evaluationId);
+
+            // Make the reverse direction playable. In Regular it earns its own
+            // row. In Collide, both orders share the same finish statistics.
+            const reverseToken = { ...token, word: origin, lemma: origin };
+            await db
+                .update(dictionary)
+                .set({
+                    lexicalEntries: [
+                        { pos: 'noun', senses: [{ lexicalFields: { glosses: [reverseToken] }, children: [] }] },
+                    ],
+                })
+                .where(eq(dictionary.word, target));
+            const reversed = { ...settings, startWord: target, targetWord: origin };
+            for (const choices of [
+                reversed,
+                { ...settings, mode: 'collide' },
+                { ...reversed, mode: 'collide' },
+            ] as const) {
+                const attempt = await createGame(otherPlayerId, choices);
+                gameIds.push(attempt.id);
+                evaluationIds.push(attempt.evaluationId);
+                await db
+                    .update(evaluationTable)
+                    .set({ status: 'exact', distance: 1, graphId: 'integration-snapshot' })
+                    .where(eq(evaluationTable.id, attempt.evaluationId));
+                if (choices.mode === 'collide' && choices.startWord === target) {
+                    await addRaceStep(attempt.id, otherPlayerId, reverseToken);
+                }
+            }
+            const bothModes = await getDistanceRecords(publicPair, playerId);
+            expect(bothModes.filter((row) => row.definition.mode === 'regular')).toHaveLength(2);
+            const collide = bothModes.filter((row) => row.definition.mode === 'collide');
+            expect(collide).toHaveLength(1);
+            expect(collide[0]).toMatchObject({ bestFinish: 1, completedPlayers: 1 });
         } finally {
             // Remove dependants before parents; never truncate, cascade or touch source dictionary tables.
             if (gameIds.length) {

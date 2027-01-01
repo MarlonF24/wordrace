@@ -105,7 +105,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
                 "nextjs_app", '{"DICTIONARY_GRAPH_ID": "snapshot"}'
             )
             services = json.loads(output.read_text())["services"]
-            self.assertEqual(services["nextjs_app"], services["nextjs_evaluations"])
+            self.assertEqual(services["nextjs_app"], services["game_history_worker"])
 
     def test_invalid_input_is_rejected_without_overwriting_a_valid_file(self) -> None:
         """Keep the previous Compose file when a setting is invalid."""
@@ -121,7 +121,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
             # Only the web deployment configures the worker. A standalone worker
             # override would leave two files competing to set its environment.
             with self.assertRaises(ValueError):
-                runtime_config.render_runtime_config("nextjs_evaluations", "{}")
+                runtime_config.render_runtime_config("game_history_worker", "{}")
             self.assertEqual(list(Path(directory).iterdir()), [output])
 
             # A bad update must leave the working settings available for the next run.
@@ -177,9 +177,9 @@ class RuntimeConfigurationTests(unittest.TestCase):
                 sum(call.endswith("prometheus grafana") for call in calls), 1
             )
 
-            self.assertTrue(any("stop nextjs_evaluations" in call for call in calls))
+            self.assertTrue(any("stop game_history_worker" in call for call in calls))
             self.assertTrue(
-                any("--no-deps nextjs_evaluations" in call for call in calls)
+                any("--no-deps game_history_worker" in call for call in calls)
             )
 
             # A format-changing migration must finish before the new web process starts.

@@ -19,3 +19,14 @@ test('paging keeps filters and switching views starts over at the first page', (
     const graph = explorationLink(params, { scope: 'mine', view: 'map' });
     expect(graph.query).toEqual({ scope: 'mine', word: 'dog', view: 'map' });
 });
+
+test('changing page size keeps the rule filter and starts over at page one', () => {
+    const params = { page: '3', pageSize: '10', allRules: '1', word: 'dog' };
+    const { query } = explorationLink(params, { pageSize: 50 });
+    expect(readExplorationFilters(query)).toMatchObject({ page: 1, pageSize: 50, allRules: true, word: 'dog' });
+
+    // A hand-edited URL cannot request an unlimited page or choose two sizes.
+    for (const pageSize of ['0', '10000', '10x', ['10', '50']]) {
+        expect(readExplorationFilters({ pageSize }).pageSize).toBe(20);
+    }
+});

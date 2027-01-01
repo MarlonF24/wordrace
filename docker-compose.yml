@@ -78,7 +78,7 @@ services:
       retries: 6
       start_period: 20s
 
-  nextjs_evaluations:
+  game_history_worker:
     image: ${NEXTJS_APP_IMAGE:?Missing NEXTJS_APP_IMAGE environment variable}
     restart: unless-stopped
     environment: *nextjs-environment
@@ -87,7 +87,7 @@ services:
         condition: service_completed_successfully
       search_agent_app:
         condition: service_healthy
-    command: ["bun", "/app/dist/evaluation-worker.mjs"]
+    command: ["bun", "/app/dist/game-history-worker.mjs"]
 
   search_agent_migrate:
     image: ${SEARCH_AGENT_APP_IMAGE:?Missing SEARCH_AGENT_APP_IMAGE environment variable}

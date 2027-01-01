@@ -79,11 +79,11 @@ Open **Explore connections** and choose **Your games** to review this browser's
 saved attempts or their word graph. History browsing works without search.
 Distances and comparisons need the search service and a matching dictionary
 version. The [exploration guide](../../docs/exploration.md) explains how to start
-the evaluation worker, confirm the version and interpret unfinished searches.
+the game history worker, confirm the version and interpret unfinished searches.
 
 For the complete local stack, run `make dev` from the repository root. It applies
 web and search migrations before starting Next.js, Python search and the Bun
-evaluation worker. The worker also completes saved-game deletions after Undo
+game history worker. The worker also completes saved-game deletions after Undo
 expires. When the search graph is not prepared, use the web-only command above
 and follow the sample dictionary workflow.
 
@@ -105,4 +105,4 @@ For the production deployment process, see the [release guide](../../docs/deploy
 
 Open `/explore` for public distance records and this browser's saved journeys.
 The [exploration guide](../../docs/exploration.md) explains how to enable verified
-records, run the evaluation worker, inspect private routes and use the word graph.
+records, run the game history worker, inspect private routes and use the word graph.

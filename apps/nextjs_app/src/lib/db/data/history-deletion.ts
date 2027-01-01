@@ -1,5 +1,5 @@
 /** Delay removal of a player's saved game so the player can undo it.
- * A deleted game disappears from that player's history immediately. The worker
+ * A deleted game disappears from that player's history immediately. The game history worker
  * removes their moves only after the time to undo the deletion has passed.
  * Importing this module does not schedule cleanup. Call purgeDeletedGames to run it.
  */

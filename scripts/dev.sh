@@ -9,7 +9,7 @@ repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 web_directory="$repository_root/apps/nextjs_app"
 search_directory="$repository_root/apps"
 
-# Start the web/search servers and background evaluation worker with the repository's database settings.
+# Start the web/search servers and background game history worker with the repository's database settings.
 # Stop before running migrations if the local configuration is missing.
 if [[ ! -f "$repository_root/.env" ]]; then
     printf 'Create %s from .env.example and set the host database connection first.\n' "$repository_root/.env" >&2
@@ -43,7 +43,7 @@ process_ids+=("$!")
 process_ids+=("$!")
 
 # Let the worker check saved routes and remove deleted games while the servers handle requests.
-(cd "$web_directory" && bun --env-file=../../.env run records:process) &
+(cd "$web_directory" && bun --env-file=../../.env run history:process) &
 process_ids+=("$!")
 
 wait -n "${process_ids[@]}"

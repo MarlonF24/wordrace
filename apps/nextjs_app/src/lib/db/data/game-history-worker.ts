@@ -1,4 +1,4 @@
-/** Run the background process that analyzes saved games and finishes delayed deletions.
+/** Run the game history worker to analyze saved games and finish delayed deletions.
  * Running or importing this script starts processing immediately using SETTINGS.
  * Normally it polls until SIGINT or SIGTERM. With --once it processes due searches
  * until none remain and exits without waiting for future retries; unavailable search
@@ -18,8 +18,8 @@ const once = process.argv.includes('--once');
 // Only the worker queries the queue, once per scrape. An empty queue and
 // an unreachable search API both stop work, so report readiness separately.
 const searchReady = new Gauge({
-    name: 'wordrace_worker_search_ready',
-    help: 'Whether the latest worker poll could reach the search health check.',
+    name: 'wordrace_game_history_worker_search_ready',
+    help: 'Whether the game history worker could reach the search API on its last check.',
     registers: [metrics.registry],
 });
 new Gauge({

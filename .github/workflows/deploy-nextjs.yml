@@ -76,7 +76,7 @@ jobs:
           target: ~/wordrace
           overwrite: true
 
-      - name: Deploy the web app, worker and monitoring
+      - name: Deploy the web app, game history worker and monitoring
         uses: appleboy/ssh-action@v1.2.5
         env:
           REGISTRY: ${{ env.REGISTRY }}

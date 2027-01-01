@@ -44,13 +44,13 @@ using the rules you chose.
 | Play a local race with a small dictionary | [Run the web application](apps/nextjs_app/README.md) |
 | Follow a click from the page to the server | [Game pages and actions](apps/nextjs_app/src/app/README.md) |
 | Understand what gets saved for each player | [Game and dictionary tables](apps/nextjs_app/src/lib/db/README.md) |
-| Browse saved games, verify distances or run the background worker | [Explore records and saved games](docs/exploration.md) |
+| Browse saved games, verify distances or run the game history worker | [Explore records and saved games](docs/exploration.md) |
 | Import entries or change how dictionary text becomes links | [Dictionary processing](apps/nextjs_app/src/lib/db/dictionary/README.md) |
 | Run the search service or understand a route hint | [Search API and algorithms](apps/search_agent/README.md) |
 | Prepare the files the search service reads | [Build a compact graph](apps/search_agent/search/graph/compact/README.md) |
 | Train a model or interpret an experiment | [Learning to guide search](apps/search_agent/search/generalised_search/scoring/heuristic/learned/README.md) |
 | Publish data, migrate a database or deploy a service | [Deployment guide](docs/deployment.md) |
-| Check race activity, search speed, cache hits or the worker queue | [Monitoring guide](docs/monitoring.md) |
+| Check race activity, search speed, cache hits or pending game analyses | [Monitoring guide](docs/monitoring.md) |
 
 ## What happens when you click a word
 

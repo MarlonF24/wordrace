@@ -34,11 +34,11 @@ done
 if [[ "$SERVICE_NAME" == "nextjs_app" ]]; then
     # Both processes write saved games. Stop them before changing the tables
     # so neither can use the old format. A failed migration leaves both stopped.
-    "${compose[@]}" stop nextjs_evaluations
+    "${compose[@]}" stop game_history_worker
     "${compose[@]}" stop nextjs_app
     "${compose[@]}" run --rm --no-deps nextjs_migrate
     "${compose[@]}" up -d --wait --wait-timeout 120 --no-deps nextjs_app
-    "${compose[@]}" up -d --no-deps nextjs_evaluations
+    "${compose[@]}" up -d --no-deps game_history_worker
     "${compose[@]}" up -d --no-deps caddy
 
     # Both services read their configuration at startup. Recreating them

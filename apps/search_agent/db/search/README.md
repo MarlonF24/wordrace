@@ -7,7 +7,7 @@ reuse it. The `search` schema also holds the word vectors some models use
 to estimate how close two words are. Neither table stores players or games.
 
 To see how often a request uses a saved answer, follow
-[Check search and worker activity](../../../../docs/deployment.md#check-search-and-worker-activity).
+[Check search and game history activity](../../../../docs/deployment.md#check-search-and-game-history-activity).
 Counting saved rows tells you how many answers exist. One row can serve
 many requests.
 
@@ -60,7 +60,7 @@ fail before returning the answer.
 
 ## Apply or reverse the migration
 
-Stop the search API and evaluation worker before upgrading their database schema.
+Stop the search API and game history worker before upgrading their database schema.
 Run the following command from the repository’s `apps` directory.
 
 ```sh

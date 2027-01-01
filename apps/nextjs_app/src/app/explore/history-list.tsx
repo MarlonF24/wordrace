@@ -49,7 +49,9 @@ export function HistoryList({ races }: { races: PersonalRace[] }) {
                     <div className="flex flex-wrap items-center gap-4 sm:justify-end">
                         <p className="tabular-nums text-2xl font-bold">
                             {race.moves}
-                            <span className="ml-1 text-xs font-sans font-normal">moves</span>
+                            <span className="ml-1 text-xs font-sans font-normal">
+                                {race.moves === 1 ? 'move' : 'moves'}
+                            </span>
                         </p>
                         <Link
                             className="text-sm font-bold underline underline-offset-4"

@@ -19,17 +19,47 @@ were enough. It tells us nothing about whether you could have done it in
 three. The search service tries to find the shortest route and rule out
 anything shorter.
 
-A starting pair can appear in the public table even before anyone finishes.
-It needs a verified minimum for the site's current dictionary and at least
-one game that is still visible. Playing the same pair with the same rules
-adds another attempt to the same record. The completion count includes each
-player once, and only if they finished under one dictionary version. Turn on the completion
-filter to see pairs someone has finished.
+A pair can appear as soon as someone **starts a game** and search proves
+the minimum for the current dictionary. At least one saved attempt must
+still be visible. The game history worker also checks positions along completed routes.
+Those checks stay private unless someone starts a separate game with those
+words. The public table never loads the moves from a player's route.
 
-The public table shows the words, rules, distance and completion count.
-It does not load other players' moves. Trying a public pair starts with
-hints off. Replaying a private game keeps your hint setting. That setting
-does not change which moves are legal.
+### Why do I see only one set of rules?
+
+By default, each pair appears once per game mode. Suppose the shortest
+route takes six moves with definitions alone and four when synonyms are
+also allowed. The table shows the six-move challenge. If two sets of rules
+give the same minimum, the one played first appears.
+
+Open **More filters**, select **Show every rule set** and apply the filters
+to compare both. Filters apply before the table chooses a record. If only
+the four-move challenge has a finish, **Verified finishes only** shows it
+even when the six-move challenge would usually win.
+
+In Regular, dog → cat and cat → dog are separate challenges because links
+may work in just one direction. In Collide, either side can move. Starting
+with cat on the left or on the right counts toward the same record.
+
+### Has a player reached the minimum?
+
+Compare **Minimum** with **Best player finish**. A minimum of four and a
+best finish of six means a four-move route exists and the shortest verified
+player finish took six moves. The player count includes everyone who finished
+under the displayed rules, even if they took longer. Each player counts once.
+Deleted attempts and finishes played across dictionary versions are excluded.
+
+Hints tell you how far you might have to go. They don't change which moves
+are legal, so both columns include games with hints on or off. Trying a
+public pair starts with hints off. **Your games** shows the hint setting
+for each attempt, and replaying that game keeps it.
+
+### Browse a long list
+
+The public records, your saved games and the table of moves in a route review
+have controls above the rows. Choose 10, 20 or 50 **Rows per page**.
+Changing this setting returns to page one and keeps the filters. Scroll inside
+the list to read more rows. Table headings stay visible as you scroll.
 
 ## Follow one move through the system
 
@@ -42,7 +72,7 @@ does not change which moves are legal.
 3. **Get a hint.** With hints on, the browser now asks the web server about
    big → handy. The web server asks for a move count. The words of the
    solution stay with the search service.
-4. **Finish.** A separate process called the evaluation worker finds
+4. **Finish.** A separate process called the game history worker finds
    completed races and requests distances for their recorded positions.
    When both words match, it saves zero without asking search to find a path.
 5. **Review.** Each row shows what you did and how many moves you still
@@ -84,7 +114,7 @@ If the graph lacks a link, search may miss a shorter route.
    and [prepare the compact graph](../apps/search_agent/search/graph/compact/README.md).
    With PostgreSQL running, start the local services with `make dev`. It
    applies the web migrations first, then the search migrations, before
-   starting the servers and the evaluation worker.
+   starting the servers and the game history worker.
 
 2. With the default local port, run `curl http://127.0.0.1:8000/search-info`.
    Check that the loaded graph was exported from the playable dictionary.
@@ -98,10 +128,10 @@ If the graph lacks a link, search may miss a shorter route.
 
    ```sh
    # Check saved games, retry unfinished searches and clean up deleted games.
-   bun --env-file=../../.env run records:process
+   bun --env-file=../../.env run history:process
    ```
 
-   Production Compose includes `nextjs_evaluations`, built from the web image.
+   Production Compose includes `game_history_worker`, built from the web image.
    The deployment script stops this worker before migrations and recreates it
    after the new web process starts. `NEXTJS_RUNTIME_ENV` applies to both the
    web process and worker. Keep credentials in the server configuration.
@@ -120,7 +150,7 @@ uses `VERIFICATION_MAX_EXPANSIONS` (50,000 words by default) and
 The learned and igraph options reuse their usual search settings and do
 not supply a graph ID for public records.
 
-The evaluation worker waits up to `VERIFICATION_REQUEST_TIMEOUT_SECONDS`
+The game history worker waits up to `VERIFICATION_REQUEST_TIMEOUT_SECONDS`
 (default 40 seconds) for an HTTP response. Allow more time than Python
 needs for the search. Include time to read the cache and send the response.
 
@@ -198,7 +228,7 @@ WORDRACE_DATABASE_TESTS=1 bun --env-file=../../.env test src/lib/db/data/records
 
 If a job stops halfway through, restart the worker. Once the reservation
 expires, it can pick up the unfinished position. For a single local pass,
-run `bun --env-file=../../.env run records:process --once` from
+run `bun --env-file=../../.env run history:process --once` from
 `apps/nextjs_app`. It processes jobs that are due now and exits without
 waiting for future retries.
 

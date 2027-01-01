@@ -191,7 +191,7 @@ deployment files can start both workflows. Each workflow updates its own
 `main` tag. Keep the commit-specific image tags for manual rollback.
 
 - [Web deployment](../.github/workflows/deploy-nextjs.yml) stops the web
-  app and its evaluation worker before applying migrations. **Players cannot use the site during
+  app and its game history worker before applying migrations. **Players cannot use the site during
   this step.** If migration fails, both processes stay stopped for inspection.
   On success the script starts the web app, waits for it to respond, then
   starts the worker and ensures Caddy is running. It then recreates
@@ -264,7 +264,7 @@ share their settings so they agree on the database and dictionary version.
 
 | GitHub variable | Application |
 | --- | --- |
-| `NEXTJS_RUNTIME_ENV` | `nextjs_app` and `nextjs_evaluations` |
+| `NEXTJS_RUNTIME_ENV` | `nextjs_app` and `game_history_worker` |
 | `SEARCH_AGENT_RUNTIME_ENV` | `search_agent_app` |
 
 For example, the search-agent map selects the compact graph explicitly:
@@ -318,7 +318,7 @@ Omit the second `--file` if the workflow has never created it. Compose
 then uses the base file and `.env.production`. Use `up -d` to recreate a
 container after changing its environment. A restart keeps the old values.
 
-### Check search and worker activity
+### Check search and game history activity
 
 Start with the [WordRace dashboard](monitoring.md). It displays the share
 of cache lookups that returned a usable answer. The log query below answers
@@ -377,7 +377,7 @@ logs. Search logs may contain solutions, so keep them private.
 ```bash
 # Inspect recent failures and the current CPU and memory use of each container.
 docker compose --env-file .env.production --file docker-compose.yml \
-  logs --since 10m nextjs_evaluations search_agent_app
+  logs --since 10m game_history_worker search_agent_app
 docker compose --env-file .env.production --file docker-compose.yml stats --no-stream
 ```
 
@@ -438,9 +438,25 @@ Never clear migration records and rerun initial table creation against populated
 tables. For a deliberate database rebuild, back up data and restore compatible
 bootstrap dumps after applying the fresh migrations.
 
-## Challenge evaluations
+## Game history worker
 
-The web image also runs `nextjs_evaluations`, a worker for durable search jobs.
+**First deployment after the service rename.** If the host still runs
+`nextjs_evaluations`, stop and remove that container using the old Compose
+file before pushing. Otherwise it can keep processing games alongside the
+new worker. From `~/wordrace` on the host, run the following command.
+
+```bash
+docker compose --env-file .env.production -f docker-compose.yml rm --stop --force nextjs_evaluations
+```
+
+In `.runtime/nextjs_app.compose.json`, change the service key
+`nextjs_evaluations` to `game_history_worker` if present. Both workflows
+read this file, and the search deployment may run before the web workflow
+replaces it. These steps leave saved games and pending jobs in PostgreSQL.
+
+The web image also runs `game_history_worker`. This process asks the search API
+to verify distances, analyzes completed routes and removes deleted games
+after the Undo period expires.
 See [the exploration guide](exploration.md) before setting `DICTIONARY_GRAPH_ID`;
 that setting declares that the compact graph matches the playable dictionary.
 The deployment script stops the worker before web migrations and recreates it

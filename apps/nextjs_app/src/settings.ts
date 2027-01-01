@@ -2,7 +2,7 @@
 
 import { Settings, createSyncSettings, fromEnvironmentSync } from 'tydantic-settings';
 
-/** A worker owns the saved position for one minute. Reserve five seconds to save its answer. */
+/** The game history worker reserves a position for one minute. Reserve five seconds to save its answer. */
 export const EVALUATION_LEASE_MS = 60_000;
 const MAX_VERIFICATION_SECONDS = EVALUATION_LEASE_MS / 1_000 - 5;
 

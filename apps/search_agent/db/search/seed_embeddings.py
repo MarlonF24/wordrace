@@ -180,7 +180,7 @@ def seed_embeddings(settings: EmbeddingSeedSettings) -> None:
                         "The model returned incompatible or nonfinite embeddings."
                     )
 
-                # Use PostgreSQL COPY and pgvector's serializer instead of individual INSERT statements.
+                # Use PostgreSQL COPY and pgvector's serializer instead of individual INSERT statements to avoid the overhead of many round trips and Python-to-SQL conversions.
                 buffer = io.StringIO()
                 csv.writer(buffer).writerows(
                     (word, Vector(vector).to_text())

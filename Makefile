@@ -6,4 +6,4 @@ dev:
 
 # Start the game and its private dashboard. Only production uses Caddy.
 docker-dev:
-	docker compose up --build db nextjs_app search_agent_app nextjs_evaluations prometheus grafana
+	docker compose up --build db nextjs_app search_agent_app game_history_worker prometheus grafana

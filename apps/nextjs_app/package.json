@@ -11,7 +11,7 @@
     "db:migrate": "bun src/lib/db/migrate.ts",
     "db:push": "drizzle-kit push",
     "search:generate-client": "bunx openapi-ts",
-    "records:process": "bun src/lib/db/data/evaluation-worker.ts"
+    "history:process": "bun src/lib/db/data/game-history-worker.ts"
   },
   "dependencies": {
     "@eslint-community/eslint-utils": "^4.9.1",

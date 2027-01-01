@@ -5,7 +5,7 @@ import { Input } from '@/components/ui/input';
 import { NativeSelect } from '@/components/ui/native-select';
 import { LEXICAL_KEY_DISPLAYS } from '@/app/dictionary-sections';
 import { GAME_MODES } from '@/lib/game-modes';
-import { explorationLink, type ExplorationFilters, type ExplorationParams } from '@/lib/exploration-filters';
+import type { ExplorationFilters } from '@/lib/exploration-filters';
 
 /** Let players narrow the results and share the filtered URL.
  * Changing the form key after navigation resets the fields to the URL values.
@@ -24,6 +24,11 @@ export function ExplorationFilterForm({
     personal: boolean;
     showGraph: boolean;
 }) {
+    // Keep active choices visible when a player follows a link or applies a filter.
+    const hasPublicFilter = !personal && (filters.allRules || filters.mine);
+    const showMoreFilters =
+        hasPublicFilter || filters.completed || filters.field !== undefined || filters.form !== 'all';
+
     return (
         <form
             key={JSON.stringify(filters)}
@@ -32,6 +37,7 @@ export function ExplorationFilterForm({
             className="space-y-4 border-b-2 border-border p-4 sm:p-6"
         >
             <input type="hidden" name="scope" value={personal ? 'mine' : 'global'} />
+            <input type="hidden" name="pageSize" value={filters.pageSize} />
             {showGraph && <input type="hidden" name="view" value="map" />}
             <div className="flex flex-wrap items-end gap-3">
                 <label className="grid min-w-40 flex-1 gap-1 text-xs font-bold">
@@ -92,7 +98,7 @@ export function ExplorationFilterForm({
                     </Button>
                 </div>
             </div>
-            <details>
+            <details open={showMoreFilters}>
                 <summary className="w-fit cursor-pointer text-xs font-bold">More filters</summary>
                 <div className="mt-3 flex flex-wrap items-end gap-4">
                     <label className="grid gap-1 text-xs font-bold">
@@ -119,57 +125,19 @@ export function ExplorationFilterForm({
                         {personal ? 'Completed games only' : 'Verified finishes only'}
                     </label>
                     {!personal && (
-                        <label className="flex min-h-10 items-center gap-2 text-sm">
-                            <input type="checkbox" name="mine" value="1" defaultChecked={filters.mine} />
-                            Pairs I have played
-                        </label>
+                        <>
+                            <label className="flex min-h-10 items-center gap-2 text-sm">
+                                <input type="checkbox" name="mine" value="1" defaultChecked={filters.mine} />
+                                Challenges I have played
+                            </label>
+                            <label className="flex min-h-10 items-center gap-2 text-sm">
+                                <input type="checkbox" name="allRules" value="1" defaultChecked={filters.allRules} />
+                                Show every rule set
+                            </label>
+                        </>
                     )}
                 </div>
             </details>
         </form>
-    );
-}
-
-/** Let players move through the results without losing their current filters.
- *
- * @param props.params - Current URL parameters, including the selected view.
- * @param props.page - Current page, starting at one.
- * @param props.hasNext - Whether another page exists within the allowed range.
- * @returns The page number and links to the available adjacent pages.
- */
-export function PageNavigation({
-    params,
-    page,
-    hasNext,
-}: {
-    params: ExplorationParams;
-    page: number;
-    hasNext: boolean;
-}) {
-    return (
-        <nav
-            aria-label="Results pages"
-            className="flex items-center justify-between border-t border-border/20 px-4 py-4 text-sm"
-        >
-            {page > 1 ? (
-                <Button asChild variant="outline" size="sm">
-                    <Link href={explorationLink(params, { page: page - 1 })}>Previous</Link>
-                </Button>
-            ) : (
-                <Button variant="outline" size="sm" disabled>
-                    Previous
-                </Button>
-            )}
-            <span>Page {page}</span>
-            {hasNext ? (
-                <Button asChild variant="outline" size="sm">
-                    <Link href={explorationLink(params, { page: page + 1 })}>Next</Link>
-                </Button>
-            ) : (
-                <Button variant="outline" size="sm" disabled>
-                    Next
-                </Button>
-            )}
-        </nav>
     );
 }

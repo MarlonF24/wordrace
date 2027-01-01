@@ -42,7 +42,7 @@ export function RulesSummary({ rules }: { rules: ChallengeDefinition & { aiHints
                     Allowed parts of speech ·{' '}
                     {allowedPartsOfSpeech.length === WINK_POS_TAGS.length
                         ? 'All types'
-                        : `${allowedPartsOfSpeech.length} types`}
+                        : `${allowedPartsOfSpeech.length} of ${WINK_POS_TAGS.length}`}
                 </summary>
                 <p className="mt-2 leading-relaxed text-muted-foreground">
                     {allowedPartsOfSpeech.map((tag) => WINK_POS_LABELS[tag]).join(', ')}.

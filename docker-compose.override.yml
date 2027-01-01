@@ -13,7 +13,7 @@ services:
     ports:
       - "3000:3000"
 
-  nextjs_evaluations:
+  game_history_worker:
     build:
       context: ./apps/nextjs_app
     image: wordrace-nextjs:development

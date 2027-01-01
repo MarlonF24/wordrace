@@ -3,15 +3,11 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { Globe2, Route, Waypoints, List } from 'lucide-react';
 import { getPlayerIdFromCookie } from '@/lib/server/player-cookie';
-import { getDistanceRecords, getPersonalHistory, HISTORY_PAGE_SIZE } from '@/lib/db/data/exploration';
-import {
-    explorationLink,
-    MAX_HISTORY_PAGE,
-    readExplorationFilters,
-    type ExplorationParams,
-} from '@/lib/exploration-filters';
+import { getDistanceRecords, getPersonalHistory } from '@/lib/db/data/exploration';
+import { explorationLink, readExplorationFilters, type ExplorationParams } from '@/lib/exploration-filters';
 import { buildWordGraph, GRAPH_GAME_LIMIT } from '@/lib/word-graph';
-import { ExplorationFilterForm, PageNavigation } from './filters';
+import { ExplorationFilterForm } from './filters';
+import { PagedResults } from './paged-results';
 import { RecordsTable } from './records-table';
 import { HistoryList } from './history-list';
 import { WordGraph } from './word-graph';
@@ -43,7 +39,7 @@ export default async function ExplorePage({ searchParams }: { searchParams: Prom
         startLinks: race.startLinks,
         targetLinks: race.targetLinks,
     }));
-    const empty = personal ? !history.length : !records.length;
+    const results = personal ? history : records;
     return (
         <main className="explore-page min-h-0 flex-1 overflow-y-auto px-4 py-8 sm:px-7 sm:py-12">
             <div className="mx-auto max-w-6xl">
@@ -85,8 +81,10 @@ export default async function ExplorePage({ searchParams }: { searchParams: Prom
                             </h2>
                             <p className="mt-1 max-w-2xl text-xs leading-relaxed text-muted-foreground">
                                 {personal
-                                    ? 'Saved for this browser. Clearing your player cookie starts a new history; other devices have their own saved games.'
-                                    : 'Ranked by the verified shortest route under each set of rules. Other players’ routes stay private. Regular and Collide are different challenges—filter by mode to compare them.'}
+                                    ? 'Your games are saved for this browser. Clearing your player cookie starts a new history.'
+                                    : filters.allRules
+                                      ? 'Each row shows the fewest moves possible for one starting pair and set of rules.'
+                                      : 'Each pair appears once per mode. If the shortest route takes 4 moves with one set of rules and 6 with another, we show the 6-move challenge. Compare both under More filters.'}
                             </p>
                         </div>
                         {personal && (
@@ -111,7 +109,7 @@ export default async function ExplorePage({ searchParams }: { searchParams: Prom
                         )}
                     </div>
                     <ExplorationFilterForm filters={filters} personal={personal} showGraph={showGraph} />
-                    {empty ? (
+                    {!results.length && (showGraph || filters.page === 1) ? (
                         <div className="grid min-h-64 place-items-center px-6 py-12 text-center">
                             <div>
                                 <Waypoints className="mx-auto mb-4 size-10 text-muted-foreground" />
@@ -140,26 +138,22 @@ export default async function ExplorePage({ searchParams }: { searchParams: Prom
                             races={graphRaces.map(({ id, startWord, targetWord }) => ({ id, startWord, targetWord }))}
                             historyLimited={history.length > GRAPH_GAME_LIMIT}
                         />
-                    ) : personal ? (
-                        <HistoryList races={history.slice(0, HISTORY_PAGE_SIZE)} />
                     ) : (
-                        <RecordsTable records={records.slice(0, HISTORY_PAGE_SIZE)} />
-                    )}
-                    {!showGraph && !empty && (
-                        <PageNavigation
-                            params={params}
-                            page={filters.page}
-                            hasNext={
-                                filters.page < MAX_HISTORY_PAGE &&
-                                (personal ? history : records).length > HISTORY_PAGE_SIZE
-                            }
-                        />
+                        <PagedResults params={params} pagination={filters} hasNext={results.length > filters.pageSize}>
+                            {!results.length ? (
+                                <p className="p-6 text-center">No results on this page. Try an earlier page.</p>
+                            ) : personal ? (
+                                <HistoryList races={history.slice(0, filters.pageSize)} />
+                            ) : (
+                                <RecordsTable records={records.slice(0, filters.pageSize)} />
+                            )}
+                        </PagedResults>
                     )}
                 </section>
                 <p className="mt-6 text-xs leading-relaxed text-foreground/80">
                     {personal
                         ? 'Your graph shows moves you made, including those in unfinished games. Other players’ routes stay private.'
-                        : 'Records rank word pairs by the fewest moves needed under the chosen rules. A pair appears here once search has ruled out every shorter route.'}
+                        : 'Best player finishes include races with and without hints under the rules shown. Routes stay private. Trying a public pair starts a new game with hints off.'}
                 </p>
             </div>
         </main>

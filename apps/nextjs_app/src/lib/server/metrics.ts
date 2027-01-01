@@ -1,4 +1,4 @@
-/** Count committed races and time requests to search in the web server and worker.
+/** Count committed races and time requests to search in the web server and game history worker.
  *
  * Each process keeps its own counters in memory. Prometheus reads them on a
  * separate port and stores the history across application restarts. Never use

@@ -10,14 +10,14 @@ storage:
       size: 512MB
 
 # These ports are private to the Compose network. Each job corresponds
-# to one process, even though web and worker run the same application image.
+# to one process, even though the web app and game history worker run the same application image.
 scrape_configs:
   - job_name: web
     static_configs:
       - targets: ["nextjs_app:9464"]
-  - job_name: worker
+  - job_name: "Game history"
     static_configs:
-      - targets: ["nextjs_evaluations:9464"]
+      - targets: ["game_history_worker:9464"]
   - job_name: search
     static_configs:
       - targets: ["search_agent_app:9464"]

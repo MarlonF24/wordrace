@@ -52,7 +52,7 @@ export async function RecordsPreview() {
                                 </span>
                                 <span className="shrink-0 font-mono text-lg font-bold text-primary">
                                     {record.distance}
-                                    <span className="ml-1 text-[10px]">moves</span>
+                                    <span className="ml-1 text-[10px]">{record.distance === 1 ? 'move' : 'moves'}</span>
                                 </span>
                             </Link>
                         </li>

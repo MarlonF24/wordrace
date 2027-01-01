@@ -25,7 +25,7 @@ export function ReplayButton({
     return (
         <div>
             <Button
-                variant="outline"
+                variant="default"
                 size="sm"
                 disabled={pending}
                 onClick={() =>
