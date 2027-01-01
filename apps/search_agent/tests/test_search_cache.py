@@ -6,12 +6,13 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
+from prometheus_client import REGISTRY
 from sqlalchemy import delete
 from sqlalchemy.dialects.postgresql import insert
 
 from search_agent.db import GameMode
+from search_agent.db.connections import ASYNC_ENGINE
 from search_agent.db.search.result_cache import (
-    _sessions,
     cache_key,
     close_cache,
     read_result,
@@ -53,6 +54,16 @@ def test_connection_failure_leaves_search_available() -> None:
         start_path=("dog", "cat"), status="exact", graph_id="test"
     )
 
+    def failures(operation: str) -> float:
+        """Check that the dashboard distinguishes failed reads from failed writes."""
+        value = REGISTRY.get_sample_value(
+            "wordrace_cache_failures_total", {"operation": operation}
+        )
+        assert value is not None
+        return value
+
+    reads, writes = failures("read"), failures("write")
+
     # The driver can raise a connection error before SQLAlchemy has a session.
     with patch("search_agent.db.search.result_cache._sessions") as sessions:
         sessions.side_effect = ConnectionRefusedError()
@@ -61,6 +72,8 @@ def test_connection_failure_leaves_search_available() -> None:
             asyncio.run(read_result("missing", result_type=RegularSearchResult)) is None
         )
         asyncio.run(write_result("missing", result))
+        assert failures("read") == reads + 1
+        assert failures("write") == writes + 1
 
 
 @pytest.mark.skipif(
@@ -86,10 +99,10 @@ def test_postgres_cache_commits_only_proofs() -> None:
                 stop_reason="proved",
                 graph_id=graph,
             )
-            # Simulate a row written before complete-result validation existed.
-            # A malformed cached success must be a miss and then be replaceable by a valid proof.
-            async with _sessions.begin() as session:
-                await session.execute(
+            # Insert an invalid proof directly, bypassing the cache's writer.
+            # Search should treat it as a miss and replace it with a valid proof.
+            async with ASYNC_ENGINE.begin() as connection:
+                await connection.execute(
                     insert(ExactSearchResult).values(
                         key=key,
                         result={
@@ -104,10 +117,12 @@ def test_postgres_cache_commits_only_proofs() -> None:
             assert await read_result(key, result_type=RegularSearchResult) == proof
         finally:
             # Never truncate shared cache data or touch embeddings and player histories.
-            async with _sessions.begin() as session:
-                await session.execute(
+            async with ASYNC_ENGINE.begin() as connection:
+                await connection.execute(
                     delete(ExactSearchResult).where(ExactSearchResult.key == key)
                 )
+            # Neither pool may keep connections attached to this test's event loop.
+            await ASYNC_ENGINE.dispose()
             await close_cache()
 
     asyncio.run(exercise())

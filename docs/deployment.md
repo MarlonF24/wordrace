@@ -194,7 +194,10 @@ deployment files can start both workflows. Each workflow updates its own
   app and its evaluation worker before applying migrations. **Players cannot use the site during
   this step.** If migration fails, both processes stay stopped for inspection.
   On success the script starts the web app, waits for it to respond, then
-  starts the worker and ensures Caddy is running.
+  starts the worker and ensures Caddy is running. It then recreates
+  Prometheus and Grafana with the files in [monitoring/](../monitoring/).
+  Changes under that directory also trigger this workflow. The metrics
+  history stays in the `prometheus_data` volume.
 - [Search deployment](../.github/workflows/deploy-search-agent.yml) runs
   Alembic and replaces the search service. The web app stays up.
 
@@ -316,6 +319,11 @@ then uses the base file and `.env.production`. Use `up -d` to recreate a
 container after changing its environment. A restart keeps the old values.
 
 ### Check search and worker activity
+
+Start with the [WordRace dashboard](monitoring.md). It displays the share
+of cache lookups that returned a usable answer. The log query below answers
+a slightly different question. It counts every completed search, even if
+the algorithm skipped the cache because it had no fixed dictionary version.
 
 Run these commands from `~/wordrace` on the production host. They read
 the running services and leave the deployment unchanged.

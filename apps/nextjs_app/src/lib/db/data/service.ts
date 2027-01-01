@@ -6,6 +6,7 @@
  * PostgreSQL uses the last word in each list to decide whether the player
  * has finished. See `gamePlayerLink` for the move count and elapsed time.
  */
+import { metrics } from '@/lib/server/metrics';
 import { isUuid } from '@/lib/database-id';
 import { db } from './client';
 import {
@@ -141,7 +142,7 @@ export async function createGame(playerId: string, gameData: GameSettings) {
 
     // Keep dictionary reads outside the transaction. The new race, membership,
     // position and evaluation reference must commit together.
-    return db.transaction(async (transaction) => {
+    const created = await db.transaction(async (transaction) => {
         // Games with the same words, rules and dictionary can reuse the same analysis.
         const evaluationId = await ensureEvaluation(transaction, challengeForGame(race));
         const [game] = await transaction
@@ -167,6 +168,10 @@ export async function createGame(playerId: string, gameData: GameSettings) {
             .values({ gameId: game.id, playerId, startIndex: 0, targetIndex: 0, evaluationId });
         return game;
     });
+
+    // A race starts once the game, membership and first position have all been saved.
+    metrics.races.inc({ mode: created.mode, event: 'started' });
+    return created;
 }
 
 /**
@@ -236,7 +241,7 @@ export async function addRaceStep(
 
     // Lock this membership until the move is validated and saved. Two tabs must
     // validate against successive positions, not both against an outdated entry.
-    return db.transaction(async (transaction) => {
+    const move = await db.transaction(async (transaction) => {
         const visiblePlayer = and(
             eq(gamePlayerLink.gameId, gameId),
             eq(gamePlayerLink.playerId, playerId),
@@ -290,4 +295,8 @@ export async function addRaceStep(
         });
         return { record, newStep, found: updated.found };
     });
+
+    // The membership lock ensures that only one click can finish this race.
+    if (move.found) metrics.races.inc({ mode: game.mode, event: 'finished' });
+    return move;
 }

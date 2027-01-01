@@ -12,6 +12,8 @@ const MAX_VERIFICATION_SECONDS = EVALUATION_LEASE_MS / 1_000 - 5;
  * are used only by server-side modules.
  */
 const settingsSchema = Settings({
+    /** Internal Prometheus port for this process. Omit it to disable the listener. */
+    metricsPort: Settings.Optional(Settings.Number({ minimum: 1, maximum: 65_535 })),
     /** Hostname of the PostgreSQL server used by the web application's database pools. */
     dbHost: Settings.String({ default: 'localhost', minLength: 1 }),
     /** PostgreSQL TCP port, from 1 through 65535. */

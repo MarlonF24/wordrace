@@ -172,6 +172,11 @@ class RuntimeConfigurationTests(unittest.TestCase):
             self.assertTrue(any("--no-deps nextjs_app" in call for call in calls))
             self.assertTrue(any("--no-deps search_agent_app" in call for call in calls))
 
+            # Only the web release uploads and applies the monitoring configuration.
+            self.assertEqual(
+                sum(call.endswith("prometheus grafana") for call in calls), 1
+            )
+
             self.assertTrue(any("stop nextjs_evaluations" in call for call in calls))
             self.assertTrue(
                 any("--no-deps nextjs_evaluations" in call for call in calls)

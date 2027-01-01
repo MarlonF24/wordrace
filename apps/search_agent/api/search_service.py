@@ -5,6 +5,8 @@ no confirmed answer for these words and rules, run the requested search.
 The HTTP handler decides whether to send the paths or just their length.
 """
 
+from prometheus_client import Counter
+
 from search_agent.api.models import SearchRequest
 from search_agent.db.search.result_cache import (
     cache_key,
@@ -16,6 +18,22 @@ from search_agent.search.contracts import (
     CollideSearchResult,
     RegularSearchResult,
     SearchAlgorithms,
+)
+
+CACHE_LOOKUPS = Counter(
+    "wordrace_cache_lookups",
+    "Lookups that supplied a usable answer (hit) or required a search (miss).",
+    ["outcome"],
+)
+# Expose both zeros from startup so a cold cache shows 0% hits even
+# before the first successful lookup.
+CACHE_HITS = CACHE_LOOKUPS.labels("hit")
+CACHE_MISSES = CACHE_LOOKUPS.labels("miss")
+
+SEARCH_RESULTS = Counter(
+    "wordrace_search_results",
+    "Completed searches, including answers reused from the cache.",
+    ["mode", "purpose", "status", "source"],
 )
 
 
@@ -156,8 +174,10 @@ class SearchService:
             or result.graph_id != self.graph_id
             or not _matches_words(request, result)
         ):
+            CACHE_MISSES.inc()
             return key, None
 
+        CACHE_HITS.inc()
         _log_result(request, result, source="cache")
         return key, result
 
@@ -193,6 +213,10 @@ def _log_result(
         result: Validated paths and the reason search stopped.
         source: "cache" for a saved answer or "solver" for a new search.
     """
+    # Use only categories controlled by the service. Words, paths and
+    # free-form stopping reasons must never become metric labels.
+    purpose = "verification" if request.verify else "hint"
+    SEARCH_RESULTS.labels(result.mode.value, purpose, result.status, source).inc()
     logger.info(
         "%s search completed: %s and %s %s; purpose=%s status=%s reason=%s source=%s.",
         result.mode.value.capitalize(),
@@ -201,7 +225,7 @@ def _log_result(
         (result.start_path, result.target_path)
         if isinstance(result, CollideSearchResult)
         else result.start_path,
-        "verification" if request.verify else "hint",
+        purpose,
         result.status,
         result.stop_reason,
         source,

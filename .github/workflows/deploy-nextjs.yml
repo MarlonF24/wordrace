@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - apps/nextjs_app/**
+      - monitoring/**
       - docker-compose.yml
       - Caddyfile
       - scripts/deploy-service.sh
@@ -71,11 +72,11 @@ jobs:
           username: ${{ secrets.ORACLE_USER }}
           key: ${{ secrets.ORACLE_SSH_KEY }}
           fingerprint: ${{ secrets.ORACLE_HOST_FINGERPRINT }}
-          source: docker-compose.yml,Caddyfile,.env.example,scripts/deploy-service.sh,${{ steps.runtime-config.outputs.path }}
+          source: docker-compose.yml,Caddyfile,monitoring,.env.example,scripts/deploy-service.sh,${{ steps.runtime-config.outputs.path }}
           target: ~/wordrace
           overwrite: true
 
-      - name: Deploy only the Next.js service
+      - name: Deploy the web app, worker and monitoring
         uses: appleboy/ssh-action@v1.2.5
         env:
           REGISTRY: ${{ env.REGISTRY }}

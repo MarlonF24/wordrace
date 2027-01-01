@@ -5,7 +5,7 @@
  * worker attaches jobs to the other positions. A job can serve many games
  * with the same words, rules and dictionary. Only the worker runs searches.
  */
-import { and, eq, gte, lt, lte, or, isNull, inArray, notInArray, sql } from 'drizzle-orm';
+import { and, count, eq, gte, lt, lte, or, isNull, inArray, notInArray, sql } from 'drizzle-orm';
 import { EVALUATION_LEASE_MS, SETTINGS } from '@/settings';
 import { challengeForGame, ensureEvaluation } from '@/lib/challenges';
 import { EVALUATION_MAX_ATTEMPTS, BLOCKED_EVALUATION_REASONS } from '@/lib/evaluation-status';
@@ -26,6 +26,17 @@ function eligibleAt(now: Date) {
         or(isNull(evaluationTable.stopReason), notInArray(evaluationTable.stopReason, BLOCKED_EVALUATION_REASONS)),
         sql`${evaluationTable.status} NOT IN ('exact', 'unreachable')`
     );
+}
+
+/** Only jobs with attempts left can run without a player requesting another round. */
+function readyForWorker(now: Date) {
+    return and(eligibleAt(now), lt(evaluationTable.attempts, EVALUATION_MAX_ATTEMPTS));
+}
+
+/** Count positions the worker could claim now. Exclude active leases and jobs waiting to retry. */
+export async function countReadyEvaluations(): Promise<number> {
+    const [row] = await db.select({ jobs: count() }).from(evaluationTable).where(readyForWorker(new Date()));
+    return row.jobs;
 }
 
 /**
@@ -87,8 +98,7 @@ async function claimEvaluation(ids?: readonly string[]) {
             .from(evaluationTable)
             .where(
                 and(
-                    eligibleAt(now),
-                    lt(evaluationTable.attempts, EVALUATION_MAX_ATTEMPTS),
+                    readyForWorker(now),
                     ids ? inArray(evaluationTable.id, [...ids]) : undefined
                 )
             )

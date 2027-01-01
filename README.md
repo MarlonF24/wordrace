@@ -50,6 +50,7 @@ using the rules you chose.
 | Prepare the files the search service reads | [Build a compact graph](apps/search_agent/search/graph/compact/README.md) |
 | Train a model or interpret an experiment | [Learning to guide search](apps/search_agent/search/generalised_search/scoring/heuristic/learned/README.md) |
 | Publish data, migrate a database or deploy a service | [Deployment guide](docs/deployment.md) |
+| Check race activity, search speed, cache hits or the worker queue | [Monitoring guide](docs/monitoring.md) |
 
 ## What happens when you click a word
 
@@ -153,9 +154,10 @@ inside the image. A path on your computer won't be available in the container.
 make docker-dev
 ```
 
-Compose stores the database in the `postgres_data` volume. Rebuilding the
-images or running `docker compose down` preserves it. **Adding `-v` to
-`docker compose down` deletes the volume and its data.**
+Open [Grafana](http://127.0.0.1:3001/) to see the [WordRace dashboard](docs/monitoring.md).
+Compose stores the database in `postgres_data` and the dashboard's history in
+`prometheus_data`. Rebuilding images or running `docker compose down` preserves
+both volumes. **Adding `-v` to `docker compose down` deletes both volumes and their data.**
 
 With either command, the default addresses are [localhost:3000](http://localhost:3000)
 for the game and [localhost:8000/docs](http://localhost:8000/docs) for the API.

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 
+from prometheus_client import Counter
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
@@ -27,6 +28,15 @@ from search_agent.search.contracts import (
 CACHE_FORMAT_VERSION = 1
 """Increase when rule interpretation changes without changing the graph artifact identity."""
 
+
+CACHE_FAILURES = Counter(
+    "wordrace_cache_failures",
+    "Cache exceptions that prevented a read or write while search remained available.",
+    ["operation"],
+)
+# Show zero errors on the dashboard before the first failed lookup.
+CACHE_READ_FAILURES = CACHE_FAILURES.labels("read")
+CACHE_WRITE_FAILURES = CACHE_FAILURES.labels("write")
 
 # Cache lookups read ordinary JSON. They do not need the database connection
 # setup that converts word vectors for the learned model.
@@ -94,6 +104,7 @@ async def read_result[Result: RegularSearchResult](
         result = result_type.model_validate(value)
         return result if result.status in {"exact", "unreachable"} else None
     except SQLAlchemyError, OSError, ValidationError:
+        CACHE_READ_FAILURES.inc()
         logger.warning(
             "Search cache read failed; computing the request normally.", exc_info=True
         )
@@ -126,6 +137,7 @@ async def write_result(key: str, result: RegularSearchResult) -> None:
                 )
             )
     except SQLAlchemyError, OSError:
+        CACHE_WRITE_FAILURES.inc()
         logger.warning(
             "Search cache write failed; returning the computed response.", exc_info=True
         )

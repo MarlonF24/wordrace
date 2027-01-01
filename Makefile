@@ -4,6 +4,6 @@
 dev:
 	./scripts/dev.sh
 
-# Compose starts PostgreSQL, web, search and evaluation processing. Caddy serves deployment traffic.
+# Start the game and its private dashboard. Only production uses Caddy.
 docker-dev:
-	docker compose up --build db nextjs_app search_agent_app nextjs_evaluations
+	docker compose up --build db nextjs_app search_agent_app nextjs_evaluations prometheus grafana

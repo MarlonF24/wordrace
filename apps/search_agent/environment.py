@@ -31,6 +31,8 @@ class SearchServiceSettings(BaseSettings):
     api_host: str = "127.0.0.1"
     """Interface on which the HTTP process listens. 127.0.0.1 accepts
     local connections; deployment configuration can select another interface."""
+    metrics_port: int | None = Field(default=None, ge=1, le=65535)
+    """Optional Prometheus listener on API_HOST. Compose keeps this port internal."""
     api_port: int = 8000
     """HTTP port used when main.serve starts the service."""
     search_algorithm: Literal["uniform_cost", "igraph", "learned"] = "uniform_cost"

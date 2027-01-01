@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from typing import Literal, assert_never
 
 from fastapi import FastAPI
+from prometheus_client import start_http_server
 from pydantic import BaseModel, ConfigDict
 
 from search_agent.api.models import DistanceRequest, DistanceResponse, SearchRequest
@@ -18,6 +19,7 @@ from search_agent.api.search_service import SearchService
 from search_agent.db import GameMode
 from search_agent.db.search.result_cache import close_cache
 from search_agent.environment import ENV
+from search_agent.logger import logger
 from search_agent.search import (
     CollideSearchResult,
     RegularSearchResult,
@@ -102,10 +104,24 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
         interactive, verification, graph_id
     )
 
-    # Close any connections the search cache opened while serving requests.
+    # Keep counters off the API port. Only a running API should answer a scrape.
+    metrics = None
+    if ENV.metrics_port:
+        try:
+            metrics, _ = start_http_server(ENV.metrics_port, addr=ENV.api_host)
+        except OSError:
+            # A port conflict should leave the search API available to players.
+            logger.exception(
+                "Could not serve search metrics on port %s", ENV.metrics_port
+            )
+
     try:
         yield
     finally:
+        # Release the port before another API instance starts in this process.
+        if metrics:
+            metrics.shutdown()
+            metrics.server_close()
         await close_cache()
 
 

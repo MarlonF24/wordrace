@@ -13,6 +13,8 @@ x-database-environment: &database-environment
 
 x-nextjs-environment: &nextjs-environment
   <<: *database-environment
+  # Prometheus reaches each container on its own private port (monitoring/prometheus.yml).
+  METRICS_PORT: &metrics-port 9464
   DATA_SCHEMA: ${DATA_SCHEMA:-public}
   DICT_SCHEMA: ${DICT_SCHEMA:-dictionary}
   DICTIONARY_GRAPH_ID: ${DICTIONARY_GRAPH_ID:-}
@@ -102,6 +104,7 @@ services:
     environment:
       <<: *database-environment
       API_HOST: 0.0.0.0
+      METRICS_PORT: *metrics-port
       API_PORT: ${SEARCH_AGENT_PORT:-8000}
       SEARCH_ALGORITHM: ${SEARCH_ALGORITHM:-uniform_cost}
       SEARCH_GRAPH_DIR: ${SEARCH_GRAPH_DIR:-/app/search_agent/search/graph/compact}
@@ -125,6 +128,32 @@ services:
       retries: 6
       start_period: 20s
 
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    restart: unless-stopped
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    restart: unless-stopped
+    # Anyone on this host can view metrics. Use an SSH tunnel for remote access.
+    ports:
+      - "127.0.0.1:3001:3000"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/wordrace.json
+    volumes:
+      - ./monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+
   caddy:
     image: caddy:2.11.4-alpine
     restart: unless-stopped
@@ -145,5 +174,6 @@ services:
 
 volumes:
   postgres_data:
+  prometheus_data:
   caddy_data:
   caddy_config:

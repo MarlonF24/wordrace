@@ -40,6 +40,10 @@ if [[ "$SERVICE_NAME" == "nextjs_app" ]]; then
     "${compose[@]}" up -d --wait --wait-timeout 120 --no-deps nextjs_app
     "${compose[@]}" up -d --no-deps nextjs_evaluations
     "${compose[@]}" up -d --no-deps caddy
+
+    # Both services read their configuration at startup. Recreating them
+    # applies the uploaded files and keeps the history in prometheus_data.
+    "${compose[@]}" up -d --no-deps --force-recreate prometheus grafana
 else
     "${compose[@]}" run --rm --no-deps search_agent_migrate
     "${compose[@]}" up -d --wait --wait-timeout 120 --no-deps search_agent_app

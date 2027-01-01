@@ -43,7 +43,9 @@ test.skipIf(process.env.WORDRACE_DATABASE_TESTS !== '1')(
         const { dictionary } = await import('../dictionary/schema');
         const { playerTable, gameTable, gamePlayerLink, evaluationTable, racePositionTable } = await import('./schema');
         const { createGame, addRaceStep, getPlayerRace } = await import('./service');
-        const { processEvaluations, queueRaceAnalysis, renewEvaluations } = await import('./evaluations');
+        const { countReadyEvaluations, processEvaluations, queueRaceAnalysis, renewEvaluations } =
+            await import('./evaluations');
+        const { metrics } = await import('@/lib/server/metrics');
         const { getDistanceRecords, getPersonalHistory } = await import('./exploration');
         const { and, eq, inArray } = await import('drizzle-orm');
         const { pool } = await import('../pool');
@@ -89,6 +91,7 @@ test.skipIf(process.env.WORDRACE_DATABASE_TESTS !== '1')(
             expect(await getPlayerRace('missing-game', playerId)).toBeUndefined();
 
             // Concurrent starts share an evaluation even when only one player requests hints.
+            const readyBeforeStart = await countReadyEvaluations();
             const [game, repeated] = await Promise.all([
                 createGame(playerId, settings),
                 createGame(playerId, { ...settings, aiHintsEnabled: true }),
@@ -96,6 +99,7 @@ test.skipIf(process.env.WORDRACE_DATABASE_TESTS !== '1')(
             gameIds.push(game.id, repeated.id);
             evaluationIds.push(game.evaluationId);
             expect(repeated.evaluationId).toBe(game.evaluationId);
+            expect(await countReadyEvaluations()).toBe(readyBeforeStart + 1);
 
             // Starting search must not consume any challenge's retry budget.
             expect(await processEvaluations(1, [game.evaluationId])).toBeNull();
@@ -124,6 +128,13 @@ test.skipIf(process.env.WORDRACE_DATABASE_TESTS !== '1')(
             expect(concurrent.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
             expect((await getPlayerRace(game.id, playerId))?.linkCount).toBe(1);
             await expect(addRaceStep(game.id, playerId, token)).rejects.toThrow('already complete');
+
+            // Count committed races, even when they share a job. Only the winning tab finished one.
+            const report = await metrics.registry.metrics();
+            expect(report).toContain('wordrace_race_events_total{mode="regular",event="started"} 2');
+            expect(report).toContain('wordrace_race_events_total{mode="regular",event="finished"} 1');
+            expect(report).not.toContain(origin);
+            expect(report).not.toContain(playerId);
 
             // Completion queues one evaluation per actual position, reusing the initial job.
             await queueRaceAnalysis(game.id, playerId);
@@ -235,6 +246,11 @@ test.skipIf(process.env.WORDRACE_DATABASE_TESTS !== '1')(
                 .where(eq(evaluationTable.id, game.evaluationId));
             expect(malformed.status).toBe('offline');
             expect(malformed.distance).toBeNull();
+
+            // A valid answer for another dictionary and an invalid reply need different fixes.
+            const requests = await metrics.registry.metrics();
+            expect(requests).toContain('wordrace_distance_request_seconds_count{outcome="unconfirmed"} 1');
+            expect(requests).toContain('wordrace_distance_request_seconds_count{outcome="error"} 1');
 
             // The first position is part of every race. Another player
             // with no positions in this race cannot renew its starting job.

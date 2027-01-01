@@ -3,6 +3,7 @@
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from prometheus_client import REGISTRY
 from pytest import LogCaptureFixture
 
 from search_agent.api.controller import app
@@ -64,6 +65,17 @@ def test_api_preserves_assessments_and_loaded_snapshot_identity(
         """Retain only proofs, matching the database cache contract."""
         if result.status in {"exact", "unreachable"}:
             cached[key] = result
+
+    # Other tests can share this process. Count only lookups made by these requests.
+    def lookups(outcome: str) -> float:
+        """Read the same counter that Prometheus collects from the search process."""
+        value = REGISTRY.get_sample_value(
+            "wordrace_cache_lookups_total", {"outcome": outcome}
+        )
+        assert value is not None
+        return value
+
+    hits, misses = lookups("hit"), lookups("miss")
 
     # Startup owns the reported identity. The endpoint must not reread graph files later.
     with (
@@ -138,6 +150,11 @@ def test_api_preserves_assessments_and_loaded_snapshot_identity(
         assert repaired["start_path"] == ["dog", "cat"]
         assert client.post("/distance", json=payload).json()["distance"] == 1
         assert calls[4:] == [("regular", True)]
+
+        # Only the four reusable answers count as hits. The wrong-word row
+        # required a fifth search and the rejected mode never reached the cache.
+        assert lookups("hit") - hits == 4
+        assert lookups("miss") - misses == 5
 
         assert "purpose=hint status=incomplete reason=expansion_limit" in caplog.text
         assert "purpose=verification status=exact reason=proved" in caplog.text
